@@ -18,7 +18,7 @@
 
 - Accept the archmage and magetypes 0.9.31 stable release.
 
-- Admit archmage/magetypes 0.9.31-beta.1 alongside compatible stable versions; use explicit-token aliases where needed. Formatting, strict library lint and library tests pass (`960d96f6`).
+- Admit archmage/magetypes 0.9.31-beta.1 alongside compatible stable versions; use explicit-token aliases where needed. Formatting, strict library lint and library tests pass (`6fe8ad4f`).
 
 ### QUEUED BREAKING CHANGES
 
@@ -41,16 +41,16 @@ None.
   The three regressions in `tests/animation_palettes.rs` fail on the prior source.
 - Cancellation polls run between histogram, candidate-search, and refinement
   batches, outside pixel loops; subsampling and accumulation order are unchanged
-  (5235cfa). All 48 cases in `output_fingerprint` matched a3e61b8 byte hashes.
+  (f9d41f3). All 48 cases in `output_fingerprint` matched a3e61b8 byte hashes.
 - Interrupted refinement retains the last complete centroid set; uncancellable
-  sRGB-to-OKLab conversion retains its single-buffer path (a3e61b8).
+  sRGB-to-OKLab conversion retains its single-buffer path (937e1c1).
 - Exact-palette scans poll between logical pixel batches and support strided frames
-  (5235cfa). Masking polls at row boundaries; public non-stop signatures remain
+  (f9d41f3). Masking polls at row boundaries; public non-stop signatures remain
   unchanged.
 
 ### Changed
 - **Manifest version corrected to `0.1.4`** — it had regressed to `0.1.2` in
-  `7b16858` ("deps: bump fast-ssim2") after the `v0.1.3` release commit, leaving
+  `6b0dedb` ("deps: bump fast-ssim2") after the `v0.1.3` release commit, leaving
   main claiming an older version than the latest published release. `0.1.4` is
   the next publishable version and what sibling crates (`zengif`) now require
   for the `*_with_stop` APIs.
