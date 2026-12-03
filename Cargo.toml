@@ -38,7 +38,7 @@ imagequant = "4"
 quantizr = "1"
 flate2 = "1"
 butteraugli = "0.9"
-fast-ssim2 = { version = "0.8.0", features = ["imgref"] }
+fast-ssim2 = { version = "0.9.1", features = ["imgref"] }
 png = "0.18"
 zengif = { features = ["quantizr"], version = "0.7.3" }
 zenwebp = { default-features = false, features = ["std", "pixel-types"], version = "0.4.6" }
