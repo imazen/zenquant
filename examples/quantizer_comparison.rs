@@ -18,7 +18,6 @@ use imgref::ImgVec;
 use rgb::{RGB, RGB8};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use zenpng::EncodeConfig;
 use zenquant::{OutputFormat, Quality, QuantizeConfig};
@@ -192,28 +191,27 @@ fn main() {
         num_threads
     );
 
-    // Process images in parallel
-    let results: Arc<Mutex<Vec<ImageResult>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut images = Vec::with_capacity(total);
 
     // Process in chunks of num_threads
     for chunk_start in (0..total).step_by(num_threads) {
         let chunk_end = (chunk_start + num_threads).min(total);
         std::thread::scope(|s| {
+            let mut workers = Vec::with_capacity(chunk_end - chunk_start);
             #[allow(clippy::needless_range_loop)]
             for task_idx in chunk_start..chunk_end {
                 let (corpus_name, path) = &all_tasks[task_idx];
-                let results = Arc::clone(&results);
                 let output_dir = &output_dir;
                 let recalc = &recalc;
 
-                s.spawn(move || {
+                workers.push(s.spawn(move || {
                     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
 
                     let img = match image::open(path) {
                         Ok(img) => img.to_rgb8(),
                         Err(e) => {
                             eprintln!("[{}/{}] {stem}: skipping ({e})", task_idx + 1, total);
-                            return;
+                            return None;
                         }
                     };
 
@@ -308,14 +306,18 @@ fn main() {
                     save_cache(&cache_path, &cache);
                     eprintln!("{log}");
 
-                    results.lock().unwrap().push(image_result);
-                });
+                    Some(image_result)
+                }));
             }
+            images.extend(workers.into_iter().filter_map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            }));
         });
     }
 
-    // Sort results to maintain deterministic order (by group then name)
-    let mut images = Arc::try_unwrap(results).unwrap().into_inner().unwrap();
+    // Stable sort by group and name, using task order for equal keys.
     images.sort_by(|a, b| a.group.cmp(&b.group).then(a.name.cmp(&b.name)));
     report.images = images;
 
