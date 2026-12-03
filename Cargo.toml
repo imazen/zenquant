@@ -45,7 +45,7 @@ zenwebp = { default-features = false, features = ["std", "pixel-types"], version
 almost-enough = "0.4.5"
 imgref = "1"
 codec-corpus = "1"
-color_quant = "1"
+color_quant = "2"
 dssim-core = "3"
 quantette = { version = "0.5", default-features = false, features = ["kmeans", "std"] }
 gif = { version = "0.14", default-features = false, features = ["std"] }
