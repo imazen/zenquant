@@ -72,7 +72,7 @@ pub fn build_histogram(pixels: &[rgb::RGB<u8>], weights: &[f32]) -> Vec<(OKLab, 
 }
 
 /// [`build_histogram`] with a [`stop`](enough::Stop) token: checked every
-/// [`CANCEL_STRIDE`] pixels inside the aggregation loops; a stopped build is
+/// `CANCEL_STRIDE` pixels inside the aggregation loops; a stopped build is
 /// discarded rather than returned partially accumulated.
 pub fn build_histogram_with_stop(
     pixels: &[rgb::RGB<u8>],

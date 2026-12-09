@@ -239,7 +239,7 @@ fn viterbi_scanline_with_labs(
 
 /// Per-scanline Viterbi DP using pre-computed OKLab values.
 ///
-/// Same as [`viterbi_refine`] but skips sRGB→OKLab conversion.
+/// Same as `viterbi_refine` but skips sRGB→OKLab conversion.
 #[allow(clippy::too_many_arguments)]
 pub fn viterbi_refine_with_labs(
     pixels: &[rgb::RGB<u8>],
@@ -271,7 +271,16 @@ pub fn viterbi_refine_with_labs(
         let row_weights = &weights[row_start..row_start + width];
         let row_indices = &mut indices[row_start..row_start + width];
 
-        viterbi_scanline_with_labs(row, row_labs, row_weights, palette, row_indices, lambda, K, &mut bufs);
+        viterbi_scanline_with_labs(
+            row,
+            row_labs,
+            row_weights,
+            palette,
+            row_indices,
+            lambda,
+            K,
+            &mut bufs,
+        );
     }
 }
 
@@ -316,7 +325,11 @@ pub fn viterbi_refine_rgba_with_labs(
                         let seg_pixels: Vec<rgb::RGB<u8>> = (start..x)
                             .map(|sx| {
                                 let p = &pixels[row_start + sx];
-                                rgb::RGB { r: p.r, g: p.g, b: p.b }
+                                rgb::RGB {
+                                    r: p.r,
+                                    g: p.g,
+                                    b: p.b,
+                                }
                             })
                             .collect();
                         let seg_labs = &labs[row_start + start..row_start + x];
@@ -325,8 +338,14 @@ pub fn viterbi_refine_rgba_with_labs(
 
                         bufs.ensure_capacity(seg_len);
                         viterbi_scanline_with_labs(
-                            &seg_pixels, seg_labs, seg_weights, palette,
-                            seg_indices, lambda, K, &mut bufs,
+                            &seg_pixels,
+                            seg_labs,
+                            seg_weights,
+                            palette,
+                            seg_indices,
+                            lambda,
+                            K,
+                            &mut bufs,
                         );
                     }
                     seg_start = None;
