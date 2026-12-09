@@ -78,6 +78,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "linear-srgb"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f0875925502bc058e2420f09a1bf5ec90f27f73837e8ba8f485c999f3933729"
+dependencies = [
+ "archmage",
+ "magemath",
+ "magetypes",
+ "num-traits",
+]
+
+[[package]]
+name = "magemath"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62f25cb4021b6804927a86171a7263361f19bfce90440967c712c042ce444780"
+dependencies = [
+ "archmage",
+ "magetypes",
+]
+
+[[package]]
 name = "magetypes"
 version = "0.9.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -187,7 +209,7 @@ checksum = "440257260e03abacc233712332cd164f59afb98e8385e49ca5a0581ef0c7269d"
 dependencies = [
  "archmage",
  "imgref",
- "linear-srgb",
+ "linear-srgb 0.6.12",
  "magetypes",
  "num-traits",
  "rgb",
@@ -201,7 +223,7 @@ dependencies = [
  "archmage",
  "enough",
  "imgref",
- "linear-srgb",
+ "linear-srgb 0.7.1",
  "magetypes",
  "num-traits",
  "rgb",
@@ -216,7 +238,7 @@ dependencies = [
  "archmage",
  "enough",
  "imgref",
- "linear-srgb",
+ "linear-srgb 0.6.12",
  "magetypes",
  "num-traits",
  "rgb",
