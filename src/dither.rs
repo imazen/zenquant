@@ -577,7 +577,10 @@ pub fn dither_image(
     // Error magnitude threshold — errors beyond this get damped.
     let max_err_sq = 0.005 * dither_strength;
 
-    let adaptive = matches!(mode, DitherMode::Adaptive | DitherMode::SierraLite | DitherMode::Linear);
+    let adaptive = matches!(
+        mode,
+        DitherMode::Adaptive | DitherMode::SierraLite | DitherMode::Linear
+    );
     let use_sierra = mode == DitherMode::SierraLite;
 
     for y in 0..height {
@@ -684,15 +687,44 @@ pub fn dither_image(
             let diffuse_err = diffuse_err_3ch;
 
             if use_sierra {
-                diffuse_kernel_3ch!(forward, x, y, width, height, idx,
-                    lab_buf, diffuse_err, weights, adaptive,
-                    err_l, err_a, err_b,
-                    2.0 / 4.0, 1.0 / 4.0, 1.0 / 4.0);
+                diffuse_kernel_3ch!(
+                    forward,
+                    x,
+                    y,
+                    width,
+                    height,
+                    idx,
+                    lab_buf,
+                    diffuse_err,
+                    weights,
+                    adaptive,
+                    err_l,
+                    err_a,
+                    err_b,
+                    2.0 / 4.0,
+                    1.0 / 4.0,
+                    1.0 / 4.0
+                );
             } else {
-                diffuse_kernel_3ch!(forward, x, y, width, height, idx,
-                    lab_buf, diffuse_err, weights, adaptive,
-                    err_l, err_a, err_b,
-                    7.0 / 16.0, 3.0 / 16.0, 5.0 / 16.0, 1.0 / 16.0);
+                diffuse_kernel_3ch!(
+                    forward,
+                    x,
+                    y,
+                    width,
+                    height,
+                    idx,
+                    lab_buf,
+                    diffuse_err,
+                    weights,
+                    adaptive,
+                    err_l,
+                    err_a,
+                    err_b,
+                    7.0 / 16.0,
+                    3.0 / 16.0,
+                    5.0 / 16.0,
+                    1.0 / 16.0
+                );
             }
         }
     }
@@ -747,7 +779,10 @@ pub fn dither_image_rgba(
     let run_bias = run_priority.bias();
     let linear = mode == DitherMode::Linear;
     let max_err_sq = 0.005 * dither_strength;
-    let adaptive = matches!(mode, DitherMode::Adaptive | DitherMode::SierraLite | DitherMode::Linear);
+    let adaptive = matches!(
+        mode,
+        DitherMode::Adaptive | DitherMode::SierraLite | DitherMode::Linear
+    );
     let use_fallback = !linear && dither_strength > 0.4;
     let use_damping = !linear && dither_strength > 0.3;
     let use_sierra = mode == DitherMode::SierraLite;
@@ -758,7 +793,10 @@ pub fn dither_image_rgba(
             *dst = [src.l, src.a, src.b];
         }
     } else {
-        let rgb_pixels: Vec<rgb::RGB<u8>> = pixels.iter().map(|p| rgb::RGB::new(p.r, p.g, p.b)).collect();
+        let rgb_pixels: Vec<rgb::RGB<u8>> = pixels
+            .iter()
+            .map(|p| rgb::RGB::new(p.r, p.g, p.b))
+            .collect();
         crate::simd::batch_srgb_to_oklab(&rgb_pixels, &mut lab_buf);
     }
 
@@ -829,8 +867,7 @@ pub fn dither_image_rgba(
                     if let Some(prev) = prev_index
                         && prev != transparent_idx
                     {
-                        let d =
-                            current.distance_sq(palette.entries_oklab()[prev as usize]);
+                        let d = current.distance_sq(palette.entries_oklab()[prev as usize]);
                         if d < best_dist + threshold && d < alt_dist {
                             alt_idx = prev;
                             alt_dist = d;
@@ -840,8 +877,7 @@ pub fn dither_image_rgba(
                     if linear && y > 0 {
                         let above = indices[(y - 1) * width + x];
                         if above != transparent_idx {
-                            let d =
-                                current.distance_sq(palette.entries_oklab()[above as usize]);
+                            let d = current.distance_sq(palette.entries_oklab()[above as usize]);
                             if d < best_dist + threshold && d < alt_dist {
                                 alt_idx = above;
                             }
@@ -881,15 +917,46 @@ pub fn dither_image_rgba(
             let diffuse_err = diffuse_err_3ch;
 
             if use_sierra {
-                diffuse_kernel_3ch_opaque!(forward, x, y, width, height, idx,
-                    lab_buf, diffuse_err, weights, adaptive,
-                    pixels, err_l, err_a, err_b,
-                    2.0 / 4.0, 1.0 / 4.0, 1.0 / 4.0);
+                diffuse_kernel_3ch_opaque!(
+                    forward,
+                    x,
+                    y,
+                    width,
+                    height,
+                    idx,
+                    lab_buf,
+                    diffuse_err,
+                    weights,
+                    adaptive,
+                    pixels,
+                    err_l,
+                    err_a,
+                    err_b,
+                    2.0 / 4.0,
+                    1.0 / 4.0,
+                    1.0 / 4.0
+                );
             } else {
-                diffuse_kernel_3ch_opaque!(forward, x, y, width, height, idx,
-                    lab_buf, diffuse_err, weights, adaptive,
-                    pixels, err_l, err_a, err_b,
-                    7.0 / 16.0, 3.0 / 16.0, 5.0 / 16.0, 1.0 / 16.0);
+                diffuse_kernel_3ch_opaque!(
+                    forward,
+                    x,
+                    y,
+                    width,
+                    height,
+                    idx,
+                    lab_buf,
+                    diffuse_err,
+                    weights,
+                    adaptive,
+                    pixels,
+                    err_l,
+                    err_a,
+                    err_b,
+                    7.0 / 16.0,
+                    3.0 / 16.0,
+                    5.0 / 16.0,
+                    1.0 / 16.0
+                );
             }
         }
     }
@@ -944,7 +1011,10 @@ pub fn dither_image_rgba_alpha(
     let run_bias = run_priority.bias();
     let linear = mode == DitherMode::Linear;
     let max_err_sq = 0.005 * dither_strength;
-    let adaptive = matches!(mode, DitherMode::Adaptive | DitherMode::SierraLite | DitherMode::Linear);
+    let adaptive = matches!(
+        mode,
+        DitherMode::Adaptive | DitherMode::SierraLite | DitherMode::Linear
+    );
     let use_fallback = !linear && dither_strength > 0.4;
     let use_damping = !linear && dither_strength > 0.3;
     let use_sierra = mode == DitherMode::SierraLite;
@@ -957,9 +1027,13 @@ pub fn dither_image_rgba_alpha(
             .collect()
     } else {
         let mut rgb_buf = vec![[0.0f32; 3]; pixels.len()];
-        let rgb_pixels: Vec<rgb::RGB<u8>> = pixels.iter().map(|p| rgb::RGB::new(p.r, p.g, p.b)).collect();
+        let rgb_pixels: Vec<rgb::RGB<u8>> = pixels
+            .iter()
+            .map(|p| rgb::RGB::new(p.r, p.g, p.b))
+            .collect();
         crate::simd::batch_srgb_to_oklab(&rgb_pixels, &mut rgb_buf);
-        rgb_buf.into_iter()
+        rgb_buf
+            .into_iter()
             .zip(pixels.iter())
             .map(|([l, a, b], p)| [l, a, b, p.a as f32 / 255.0])
             .collect()
@@ -1042,8 +1116,7 @@ pub fn dither_image_rgba_alpha(
                     if linear && y > 0 {
                         let above = indices[(y - 1) * width + x];
                         if above != transparent_idx {
-                            let d =
-                                current.distance_sq(palette.entries_oklab()[above as usize]);
+                            let d = current.distance_sq(palette.entries_oklab()[above as usize]);
                             if d < best_dist + threshold && d < alt_dist {
                                 alt_idx = above;
                             }
@@ -1086,15 +1159,48 @@ pub fn dither_image_rgba_alpha(
             let diffuse_err = diffuse_err_4ch;
 
             if use_sierra {
-                diffuse_kernel_4ch_opaque!(forward, x, y, width, height, idx,
-                    lab_buf, diffuse_err, weights, adaptive,
-                    pixels, err_l, err_a, err_b, err_al,
-                    2.0 / 4.0, 1.0 / 4.0, 1.0 / 4.0);
+                diffuse_kernel_4ch_opaque!(
+                    forward,
+                    x,
+                    y,
+                    width,
+                    height,
+                    idx,
+                    lab_buf,
+                    diffuse_err,
+                    weights,
+                    adaptive,
+                    pixels,
+                    err_l,
+                    err_a,
+                    err_b,
+                    err_al,
+                    2.0 / 4.0,
+                    1.0 / 4.0,
+                    1.0 / 4.0
+                );
             } else {
-                diffuse_kernel_4ch_opaque!(forward, x, y, width, height, idx,
-                    lab_buf, diffuse_err, weights, adaptive,
-                    pixels, err_l, err_a, err_b, err_al,
-                    7.0 / 16.0, 3.0 / 16.0, 5.0 / 16.0, 1.0 / 16.0);
+                diffuse_kernel_4ch_opaque!(
+                    forward,
+                    x,
+                    y,
+                    width,
+                    height,
+                    idx,
+                    lab_buf,
+                    diffuse_err,
+                    weights,
+                    adaptive,
+                    pixels,
+                    err_l,
+                    err_a,
+                    err_b,
+                    err_al,
+                    7.0 / 16.0,
+                    3.0 / 16.0,
+                    5.0 / 16.0,
+                    1.0 / 16.0
+                );
             }
         }
     }
@@ -1205,10 +1311,25 @@ fn dither_image_ordered(
 
             // FS kernel: diffuse error to neighbors via the existing 3ch function
             // (includes proportional overflow control / gamut clamping)
-            diffuse_kernel_3ch!(forward, x, y, width, height, idx,
-                lab_buf, diffuse_err_3ch, weights, true,
-                err_l, err_a, err_b,
-                7.0 / 16.0, 3.0 / 16.0, 5.0 / 16.0, 1.0 / 16.0);
+            diffuse_kernel_3ch!(
+                forward,
+                x,
+                y,
+                width,
+                height,
+                idx,
+                lab_buf,
+                diffuse_err_3ch,
+                weights,
+                true,
+                err_l,
+                err_a,
+                err_b,
+                7.0 / 16.0,
+                3.0 / 16.0,
+                5.0 / 16.0,
+                1.0 / 16.0
+            );
         }
     }
 
@@ -1241,8 +1362,10 @@ fn dither_image_rgba_ordered(
             *dst = [src.l, src.a, src.b];
         }
     } else {
-        let rgb_pixels: Vec<rgb::RGB<u8>> =
-            pixels.iter().map(|p| rgb::RGB::new(p.r, p.g, p.b)).collect();
+        let rgb_pixels: Vec<rgb::RGB<u8>> = pixels
+            .iter()
+            .map(|p| rgb::RGB::new(p.r, p.g, p.b))
+            .collect();
         crate::simd::batch_srgb_to_oklab_fast(&rgb_pixels, &mut lab_buf);
     }
 
@@ -1315,10 +1438,26 @@ fn dither_image_rgba_ordered(
             let err_a = (current.a - chosen_lab.a) * dither_strength;
             let err_b = (current.b - chosen_lab.b) * dither_strength;
 
-            diffuse_kernel_3ch_opaque!(forward, x, y, width, height, idx,
-                lab_buf, diffuse_err_3ch, weights, true,
-                pixels, err_l, err_a, err_b,
-                7.0 / 16.0, 3.0 / 16.0, 5.0 / 16.0, 1.0 / 16.0);
+            diffuse_kernel_3ch_opaque!(
+                forward,
+                x,
+                y,
+                width,
+                height,
+                idx,
+                lab_buf,
+                diffuse_err_3ch,
+                weights,
+                true,
+                pixels,
+                err_l,
+                err_a,
+                err_b,
+                7.0 / 16.0,
+                3.0 / 16.0,
+                5.0 / 16.0,
+                1.0 / 16.0
+            );
         }
     }
 
@@ -1353,8 +1492,10 @@ fn dither_image_rgba_alpha_ordered(
             .collect()
     } else {
         let mut rgb_buf = vec![[0.0f32; 3]; pixels.len()];
-        let rgb_pixels: Vec<rgb::RGB<u8>> =
-            pixels.iter().map(|p| rgb::RGB::new(p.r, p.g, p.b)).collect();
+        let rgb_pixels: Vec<rgb::RGB<u8>> = pixels
+            .iter()
+            .map(|p| rgb::RGB::new(p.r, p.g, p.b))
+            .collect();
         crate::simd::batch_srgb_to_oklab_fast(&rgb_pixels, &mut rgb_buf);
         rgb_buf
             .into_iter()
@@ -1383,10 +1524,8 @@ fn dither_image_rgba_alpha_ordered(
             let current = OKLab::new(lab_buf[idx][0], lab_buf[idx][1], lab_buf[idx][2]);
             let p = pixels[idx];
 
-            let undithered_nearest = palette.nearest_with_alpha(
-                srgb_to_oklab(p.r, p.g, p.b),
-                p.a as f32 / 255.0,
-            );
+            let undithered_nearest =
+                palette.nearest_with_alpha(srgb_to_oklab(p.r, p.g, p.b), p.a as f32 / 255.0);
             let locked = prev_indices.is_some_and(|pi| undithered_nearest == pi[idx]);
 
             let chosen = if locked {
@@ -1436,10 +1575,27 @@ fn dither_image_rgba_alpha_ordered(
             let err_b = (current.b - chosen_lab.b) * dither_strength;
             let err_al = (current_alpha - chosen_alpha) * dither_strength;
 
-            diffuse_kernel_4ch_opaque!(forward, x, y, width, height, idx,
-                lab_buf, diffuse_err_4ch, weights, true,
-                pixels, err_l, err_a, err_b, err_al,
-                7.0 / 16.0, 3.0 / 16.0, 5.0 / 16.0, 1.0 / 16.0);
+            diffuse_kernel_4ch_opaque!(
+                forward,
+                x,
+                y,
+                width,
+                height,
+                idx,
+                lab_buf,
+                diffuse_err_4ch,
+                weights,
+                true,
+                pixels,
+                err_l,
+                err_a,
+                err_b,
+                err_al,
+                7.0 / 16.0,
+                3.0 / 16.0,
+                5.0 / 16.0,
+                1.0 / 16.0
+            );
         }
     }
 
@@ -1572,7 +1728,10 @@ fn dither_image_rgba_blue_noise(
             *dst = [src.l, src.a, src.b];
         }
     } else {
-        let rgb_pixels: Vec<rgb::RGB<u8>> = pixels.iter().map(|p| rgb::RGB::new(p.r, p.g, p.b)).collect();
+        let rgb_pixels: Vec<rgb::RGB<u8>> = pixels
+            .iter()
+            .map(|p| rgb::RGB::new(p.r, p.g, p.b))
+            .collect();
         crate::simd::batch_srgb_to_oklab(&rgb_pixels, &mut lab_buf);
     }
 
@@ -1672,9 +1831,13 @@ fn dither_image_rgba_alpha_blue_noise(
             .collect()
     } else {
         let mut rgb_buf = vec![[0.0f32; 3]; pixels.len()];
-        let rgb_pixels: Vec<rgb::RGB<u8>> = pixels.iter().map(|p| rgb::RGB::new(p.r, p.g, p.b)).collect();
+        let rgb_pixels: Vec<rgb::RGB<u8>> = pixels
+            .iter()
+            .map(|p| rgb::RGB::new(p.r, p.g, p.b))
+            .collect();
         crate::simd::batch_srgb_to_oklab(&rgb_pixels, &mut rgb_buf);
-        rgb_buf.into_iter()
+        rgb_buf
+            .into_iter()
             .zip(pixels.iter())
             .map(|([l, a, b], p)| [l, a, b, p.a as f32 / 255.0])
             .collect()
