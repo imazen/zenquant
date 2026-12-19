@@ -8,7 +8,7 @@
 
 None.
 
-## [0.2.0]
+## [0.2.0] - 2026-12-19
 
 ### Breaking changes
 
@@ -26,6 +26,12 @@ None.
 - Use fused OKLab conversion and palette distances across CPU tiers. WebAssembly
   checks whether relaxed multiply-add fuses once, then selects the hardware or
   software path before each batch. This can change palette bytes.
+
+### Changed
+
+- Refreshed the 0.2.0 quick start and linked the full usage guide and historical
+  benchmark results.
+- Updated the comparison examples to use pixel views with fast-ssim2 0.9.
 
 ## [0.1.4] - 2026-12-09
 
