@@ -57,11 +57,11 @@ fn fused_madd<T: F32x8Convert, const RELAXED_FUSES: bool>(
     b: f32x8<T>,
     c: f32x8<T>,
 ) -> f32x8<T> {
+    #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
     if RELAXED_FUSES {
-        a.mul_add_relaxed(b, c)
-    } else {
-        a.mul_add_fused(b, c)
+        return a.mul_add_relaxed(b, c);
     }
+    a.mul_add_fused(b, c)
 }
 
 // ============================================================================
@@ -225,11 +225,11 @@ fn srgb_to_oklab_8x<T: F32x8Convert, const RELAXED_FUSES: bool>(
         )
     };
     let cube_root = |value: f32x8<T>| {
+        #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
         if RELAXED_FUSES {
-            value.cbrt::<{ OKLAB_ROOT.backend_dependent().bits() }>()
-        } else {
-            value.cbrt::<{ OKLAB_ROOT.bits() }>()
+            return value.cbrt::<{ OKLAB_ROOT.backend_dependent().bits() }>();
         }
+        value.cbrt::<{ OKLAB_ROOT.bits() }>()
     };
 
     // Linear sRGB to LMS, then LMS^(1/3) to OKLab.
@@ -620,6 +620,40 @@ mod tests {
         assert_eq!(
             actual.map(|pixel| pixel.map(f32::to_bits)),
             scalar.map(|pixel| pixel.map(f32::to_bits)),
+        );
+    }
+
+    #[test]
+    fn scalar_palette_search_keeps_first_index_on_ties() {
+        let mut entries = [OKLab::new(0.0, 0.0, 0.0); 10];
+        entries[1] = OKLab::new(0.75, 0.0, 0.0);
+        entries[8] = OKLab::new(0.5, 0.0, 0.0);
+        entries[9] = entries[1];
+        let palette = PaletteSimd::from_oklab_slice(&entries, 0);
+        let queries = [
+            OKLab::new(0.625, 0.0, 0.0),
+            entries[9],
+            entries[8],
+            entries[0],
+        ];
+        let expected = [1, 1, 8, 0];
+        let mut scalar = [0; 4];
+        let mut dispatched = [0; 4];
+
+        palette_nearest_batch_dispatch_scalar(
+            archmage::ScalarToken,
+            &palette,
+            &queries,
+            &mut scalar,
+        );
+        palette.nearest_batch(&queries, &mut dispatched);
+        assert_eq!(scalar, expected);
+        assert_eq!(dispatched, expected);
+        assert_eq!(
+            queries.map(|color| {
+                palette_nearest_dispatch_scalar(archmage::ScalarToken, &palette, color)
+            }),
+            expected,
         );
     }
 
