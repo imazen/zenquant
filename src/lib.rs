@@ -7,14 +7,17 @@
 //! # Quick start
 //!
 //! ```
-//! use zenquant::{QuantizeConfig, OutputFormat};
+//! use zenquant::{OutputFormat, QuantizeConfig, RGB};
 //!
-//! # let pixels = vec![rgb::RGB::new(128u8, 64, 32); 64];
-//! let config = QuantizeConfig::new(OutputFormat::Png);
-//! let result = zenquant::quantize(&pixels, 8, 8, &config).unwrap();
+//! fn main() -> zenquant::Result<()> {
+//!     let pixels = [RGB::new(255, 0, 0), RGB::new(0, 0, 255)];
+//!     let config = QuantizeConfig::new(OutputFormat::Png);
+//!     let indexed = zenquant::quantize(&pixels, 2, 1, &config)?;
 //!
-//! let palette = result.palette();   // &[[u8; 3]]
-//! let indices = result.indices();   // &[u8]
+//!     assert_eq!(indexed.palette().len(), 2);
+//!     assert_eq!(indexed.indices().len(), pixels.len());
+//!     Ok(())
+//! }
 //! ```
 //!
 //! # Features

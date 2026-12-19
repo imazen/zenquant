@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### QUEUED BREAKING CHANGES
+
+None.
+
 ## [0.2.0]
 
 ### Breaking changes
