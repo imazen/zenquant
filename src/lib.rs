@@ -2686,11 +2686,15 @@ mod with_stop_entry_point_tests {
             ));
             let mut frames = err.frames();
             let origin = frames.next().and_then(|frame| frame.location()).unwrap();
-            assert!(origin.file().ends_with("src/dither.rs"), "{origin}");
+            let source_is = |path: &str, filename| {
+                let mut parts = path.rsplit(['/', '\\']);
+                parts.next() == Some(filename) && parts.next() == Some("src")
+            };
+            assert!(source_is(origin.file(), "dither.rs"), "{origin}");
             assert!(frames.any(|frame| {
                 frame
                     .location()
-                    .is_some_and(|site| site.file().ends_with("src/lib.rs"))
+                    .is_some_and(|site| source_is(site.file(), "lib.rs"))
             }));
             assert_eq!(stop.0.load(Ordering::Relaxed), 2);
         }
