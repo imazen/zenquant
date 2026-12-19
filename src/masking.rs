@@ -1,4 +1,6 @@
 extern crate alloc;
+use whereat::ResultAtExt;
+
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -6,6 +8,7 @@ use alloc::vec::Vec;
 use num_traits::Float;
 
 use crate::oklab::srgb_to_oklab_l_fast;
+use crate::{Result, error::check_stop};
 
 /// Compute per-pixel AQ masking weights from an RGB image.
 ///
@@ -26,13 +29,13 @@ pub fn compute_masking_weights_with_stop(
     width: usize,
     height: usize,
     stop: &dyn enough::Stop,
-) -> Result<Vec<f32>, enough::StopReason> {
+) -> Result<Vec<f32>> {
     let luminance = extract_luminance(pixels);
-    let contrast = compute_local_contrast(&luminance, width, height, stop)?;
+    let contrast = compute_local_contrast(&luminance, width, height, stop).at()?;
     let block_w = width.div_ceil(4);
     let block_h = height.div_ceil(4);
-    let block_masking = erode_to_blocks(&contrast, width, height, block_w, block_h, stop)?;
-    let per_pixel = upscale_bilinear(&block_masking, block_w, block_h, width, height, stop)?;
+    let block_masking = erode_to_blocks(&contrast, width, height, block_w, block_h, stop).at()?;
+    let per_pixel = upscale_bilinear(&block_masking, block_w, block_h, width, height, stop).at()?;
     Ok(masking_to_weights(&per_pixel))
 }
 
@@ -56,13 +59,13 @@ pub fn compute_masking_weights_from_labs_with_stop(
     width: usize,
     height: usize,
     stop: &dyn enough::Stop,
-) -> Result<Vec<f32>, enough::StopReason> {
+) -> Result<Vec<f32>> {
     let luminance: Vec<f32> = labs.iter().map(|lab| lab.l).collect();
-    let contrast = compute_local_contrast(&luminance, width, height, stop)?;
+    let contrast = compute_local_contrast(&luminance, width, height, stop).at()?;
     let block_w = width.div_ceil(4);
     let block_h = height.div_ceil(4);
-    let block_masking = erode_to_blocks(&contrast, width, height, block_w, block_h, stop)?;
-    let per_pixel = upscale_bilinear(&block_masking, block_w, block_h, width, height, stop)?;
+    let block_masking = erode_to_blocks(&contrast, width, height, block_w, block_h, stop).at()?;
+    let per_pixel = upscale_bilinear(&block_masking, block_w, block_h, width, height, stop).at()?;
     Ok(masking_to_weights(&per_pixel))
 }
 
@@ -84,13 +87,13 @@ pub fn compute_masking_weights_rgba_with_stop(
     width: usize,
     height: usize,
     stop: &dyn enough::Stop,
-) -> Result<Vec<f32>, enough::StopReason> {
+) -> Result<Vec<f32>> {
     let luminance = extract_luminance_rgba(pixels);
-    let contrast = compute_local_contrast(&luminance, width, height, stop)?;
+    let contrast = compute_local_contrast(&luminance, width, height, stop).at()?;
     let block_w = width.div_ceil(4);
     let block_h = height.div_ceil(4);
-    let block_masking = erode_to_blocks(&contrast, width, height, block_w, block_h, stop)?;
-    let per_pixel = upscale_bilinear(&block_masking, block_w, block_h, width, height, stop)?;
+    let block_masking = erode_to_blocks(&contrast, width, height, block_w, block_h, stop).at()?;
+    let per_pixel = upscale_bilinear(&block_masking, block_w, block_h, width, height, stop).at()?;
     Ok(masking_to_weights(&per_pixel))
 }
 
@@ -120,12 +123,12 @@ fn compute_local_contrast(
     width: usize,
     height: usize,
     stop: &dyn enough::Stop,
-) -> Result<Vec<f32>, enough::StopReason> {
+) -> Result<Vec<f32>> {
     let mut contrast = vec![0.0f32; luminance.len()];
 
     for y in 0..height {
         if y % ROW_CANCEL_STRIDE == 0 {
-            stop.check()?;
+            check_stop(stop)?;
         }
         for x in 0..width {
             let idx = y * width + x;
@@ -173,7 +176,7 @@ fn erode_to_blocks(
     block_w: usize,
     block_h: usize,
     stop: &dyn enough::Stop,
-) -> Result<Vec<f32>, enough::StopReason> {
+) -> Result<Vec<f32>> {
     const WEIGHTS: [f32; 4] = [0.40, 0.25, 0.20, 0.15];
 
     let mut blocks = vec![0.0f32; block_w * block_h];
@@ -181,7 +184,7 @@ fn erode_to_blocks(
     for by in 0..block_h {
         // One block row covers 4 pixel rows — quarter the pixel-row stride.
         if by % (ROW_CANCEL_STRIDE / 4) == 0 {
-            stop.check()?;
+            check_stop(stop)?;
         }
         for bx in 0..block_w {
             // Gather all contrast values in this 4x4 block (max 16 values)
@@ -231,12 +234,12 @@ fn upscale_bilinear(
     width: usize,
     height: usize,
     stop: &dyn enough::Stop,
-) -> Result<Vec<f32>, enough::StopReason> {
+) -> Result<Vec<f32>> {
     let mut output = vec![0.0f32; width * height];
 
     for y in 0..height {
         if y % ROW_CANCEL_STRIDE == 0 {
-            stop.check()?;
+            check_stop(stop)?;
         }
         for x in 0..width {
             // Map pixel center to block grid coordinates

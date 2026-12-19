@@ -36,7 +36,7 @@ fn cancelled_stop_returns_cancelled_error() {
     let stop = almost_enough::Stopper::cancelled();
     let result = zenquant::quantize_rgba_with_stop(&pixels, width, height, &config, &stop);
 
-    match result {
+    match result.as_ref().map_err(whereat::At::error) {
         Err(QuantizeError::Cancelled(_)) => {}
         other => panic!("expected Err(QuantizeError::Cancelled(_)), got {other:?}"),
     }

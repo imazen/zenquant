@@ -1,3 +1,5 @@
+use whereat::ResultAtExt;
+
 extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -7,27 +9,32 @@ use num_traits::Float;
 
 use crate::oklab::{OKLab, OKLabA};
 
-/// Sampled-pixel stride between `should_stop()` checks inside the per-pixel
+/// Sampled-pixel stride between stop checks inside the per-pixel
 /// k-means assignment passes — same cadence as `CANCEL_STRIDE` in `joint.rs`.
 const CANCEL_STRIDE: usize = 8192;
 
 /// Batch sRGB→OKLab conversion split into ~1M-pixel chunks so `stop` is
 /// consulted between them — a single-shot SIMD pass over multi-megapixel
 /// inputs otherwise goes ~50ms+ without a poll. Elementwise, so chunking is
-/// exact. Returns `None` when stopped.
-fn batch_oklab_with_stop(pixels: &[rgb::RGB<u8>], stop: &dyn enough::Stop) -> Option<Vec<OKLab>> {
+/// exact. Propagates cancellation before starting the next chunk.
+fn batch_oklab_with_stop(
+    pixels: &[rgb::RGB<u8>],
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<OKLab>> {
     const CHUNK: usize = 1 << 20;
-    if !stop.may_stop() || pixels.len() <= CHUNK {
-        return Some(crate::simd::batch_srgb_to_oklab_vec(pixels));
+    if !stop.may_stop() {
+        return Ok(crate::simd::batch_srgb_to_oklab_vec(pixels));
+    }
+    if pixels.len() <= CHUNK {
+        crate::error::check_stop(stop)?;
+        return Ok(crate::simd::batch_srgb_to_oklab_vec(pixels));
     }
     let mut labs = Vec::with_capacity(pixels.len());
     for chunk in pixels.chunks(CHUNK) {
+        crate::error::check_stop(stop)?;
         labs.extend_from_slice(&crate::simd::batch_srgb_to_oklab_vec(chunk));
-        if stop.should_stop() {
-            return None;
-        }
     }
-    Some(labs)
+    Ok(labs)
 }
 
 // Old median cut kept for comparison tests only.
@@ -197,7 +204,8 @@ pub fn median_cut(histogram: Vec<(OKLab, f32)>, max_colors: usize, refine: bool)
     if refine {
         // Collect all histogram entries for refinement
         let all_entries: Vec<(OKLab, f32)> = boxes.into_iter().flat_map(|b| b.entries).collect();
-        palette = kmeans_refine(palette, &all_entries, &enough::Unstoppable);
+        palette = kmeans_refine(palette, &all_entries, &enough::Unstoppable)
+            .expect("unstoppable refinement");
     }
 
     palette
@@ -209,7 +217,7 @@ fn kmeans_refine(
     mut centroids: Vec<OKLab>,
     entries: &[(OKLab, f32)],
     stop: &dyn enough::Stop,
-) -> Vec<OKLab> {
+) -> crate::Result<Vec<OKLab>> {
     const MAX_ITERS: usize = 32;
     const CONVERGENCE_THRESHOLD: f32 = 1e-6; // max centroid movement² to stop
 
@@ -219,9 +227,7 @@ fn kmeans_refine(
         // Cooperative cancellation at the iteration boundary, and inside the
         // per-entry pass at CANCEL_STRIDE cadence — one iteration over a large
         // histogram is tens of ms of nearest-centroid lookups.
-        if stop.should_stop() {
-            break;
-        }
+        crate::error::check_stop(stop)?;
         let mut sums_l = vec![0.0f32; k];
         let mut sums_a = vec![0.0f32; k];
         let mut sums_b = vec![0.0f32; k];
@@ -229,9 +235,7 @@ fn kmeans_refine(
 
         // Assign each entry to nearest centroid
         for chunk in entries.chunks(CANCEL_STRIDE) {
-            if stop.should_stop() {
-                return centroids;
-            }
+            crate::error::check_stop(stop)?;
             for &(lab, w) in chunk {
                 let nearest = find_nearest(&centroids, lab);
                 sums_l[nearest] += lab.l * w;
@@ -260,7 +264,7 @@ fn kmeans_refine(
         }
     }
 
-    centroids
+    Ok(centroids)
 }
 
 // =====================================================================
@@ -500,7 +504,8 @@ pub fn wu_quantize(histogram: Vec<(OKLab, f32)>, max_colors: usize, refine: bool
     if refine {
         // wu_quantize is test-only (production uses farthest_point_quantize),
         // so there is no caller token to thread here.
-        palette = kmeans_refine(palette, &histogram, &enough::Unstoppable);
+        palette = kmeans_refine(palette, &histogram, &enough::Unstoppable)
+            .expect("unstoppable refinement");
     }
 
     palette
@@ -519,14 +524,14 @@ pub fn farthest_point_seed(
     histogram: &[(OKLab, f32)],
     k: usize,
     stop: &dyn enough::Stop,
-) -> Vec<OKLab> {
+) -> crate::Result<Vec<OKLab>> {
     if histogram.is_empty() || k == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let n = histogram.len();
     if n <= k {
-        return histogram.iter().map(|(lab, _)| *lab).collect();
+        return Ok(histogram.iter().map(|(lab, _)| *lab).collect());
     }
 
     // min_dist[i] = minimum distance² from entry i to any chosen centroid
@@ -548,11 +553,8 @@ pub fn farthest_point_seed(
     }
 
     for _ in 1..k {
-        // Cooperative cancellation at the seed boundary: return the centroids
-        // seeded so far. A short palette is still a valid palette.
-        if stop.should_stop() {
-            break;
-        }
+        // Check for cancellation at each seed boundary.
+        crate::error::check_stop(stop)?;
         // Pick entry with max weighted min-distance: sqrt(weight) * min_dist
         let mut best_idx = 0;
         let mut best_score = -1.0f32;
@@ -576,7 +578,7 @@ pub fn farthest_point_seed(
         }
     }
 
-    centroids
+    Ok(centroids)
 }
 
 /// Quantize using farthest-point seeding + histogram-level k-means refinement.
@@ -587,19 +589,19 @@ pub fn farthest_point_quantize(
     histogram: Vec<(OKLab, f32)>,
     max_colors: usize,
     stop: &dyn enough::Stop,
-) -> Vec<OKLab> {
+) -> crate::Result<Vec<OKLab>> {
     if histogram.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if histogram.len() <= max_colors {
         // Few histogram entries — use them all as seeds but still run k-means
         // refinement so centroids snap to weighted means of their Voronoi cells.
         let seeds: Vec<OKLab> = histogram.iter().map(|(lab, _)| *lab).collect();
-        return kmeans_refine(seeds, &histogram, stop);
+        return kmeans_refine(seeds, &histogram, stop).at();
     }
 
-    let centroids = farthest_point_seed(&histogram, max_colors, stop);
-    kmeans_refine(centroids, &histogram, stop)
+    let centroids = farthest_point_seed(&histogram, max_colors, stop).at()?;
+    kmeans_refine(centroids, &histogram, stop).at()
 }
 
 // =====================================================================
@@ -645,13 +647,13 @@ pub fn wu_quantize_alpha(
     max_colors: usize,
     refine: bool,
     stop: &dyn enough::Stop,
-) -> Vec<OKLabA> {
+) -> crate::Result<Vec<OKLabA>> {
     if histogram.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     if histogram.len() <= max_colors {
-        return histogram.into_iter().map(|(laba, _)| laba).collect();
+        return Ok(histogram.into_iter().map(|(laba, _)| laba).collect());
     }
 
     let n = histogram.len();
@@ -692,11 +694,8 @@ pub fn wu_quantize_alpha(
     let mut best_sorted: Vec<usize> = Vec::with_capacity(n);
 
     while boxes.len() < max_colors {
-        // Cooperative cancellation at the split boundary: stop subdividing and
-        // build the palette from the boxes produced so far.
-        if stop.should_stop() {
-            break;
-        }
+        // Check for cancellation before splitting the next box.
+        crate::error::check_stop(stop)?;
         let best = boxes
             .iter()
             .enumerate()
@@ -898,10 +897,10 @@ pub fn wu_quantize_alpha(
         .collect();
 
     if refine {
-        palette = kmeans_refine_alpha(palette, &histogram, stop);
+        palette = kmeans_refine_alpha(palette, &histogram, stop).at()?;
     }
 
-    palette
+    Ok(palette)
 }
 
 /// Refine centroids against original pixel data.
@@ -928,10 +927,8 @@ pub fn refine_against_pixels(
     iterations: usize,
     max_samples: usize,
     stop: &dyn enough::Stop,
-) -> Vec<OKLab> {
-    let Some(labs) = batch_oklab_with_stop(pixels, stop) else {
-        return centroids;
-    };
+) -> crate::Result<Vec<OKLab>> {
+    let labs = batch_oklab_with_stop(pixels, stop).at()?;
     refine_against_pixels_from_labs(
         centroids,
         pixels,
@@ -941,6 +938,7 @@ pub fn refine_against_pixels(
         max_samples,
         stop,
     )
+    .at()
 }
 
 /// Pixel-level k-means refinement using pre-computed OKLab values.
@@ -955,17 +953,15 @@ pub fn refine_against_pixels_from_labs(
     iterations: usize,
     max_samples: usize,
     stop: &dyn enough::Stop,
-) -> Vec<OKLab> {
+) -> crate::Result<Vec<OKLab>> {
     let k = centroids.len();
     if k == 0 {
-        return centroids;
+        return Ok(centroids);
     }
 
     let n = pixels.len();
 
-    if stop.should_stop() {
-        return centroids;
-    }
+    crate::error::check_stop(stop)?;
 
     // Pre-compute grid OKLab values once (4096 entries, avoids 4096 srgb_to_oklab per iteration)
     let grid_labs = precompute_nn_grid();
@@ -990,13 +986,8 @@ pub fn refine_against_pixels_from_labs(
     const OFFSET_PRIME: usize = 7;
 
     for iter in 0..iterations {
-        // Cooperative cancellation: bail at the iteration boundary, returning
-        // the best centroids refined so far. The per-pixel pass below also
-        // polls at CANCEL_STRIDE cadence — one pass over a large frame is
-        // tens of ms, too long to leave dark.
-        if stop.should_stop() {
-            break;
-        }
+        // Poll before each iteration and in batches during pixel assignment.
+        crate::error::check_stop(stop)?;
         if iter > 0 {
             // Incremental rebuild: neighbors first (need current centroids),
             // then cache (needs updated neighbors for seeded search).
@@ -1022,9 +1013,7 @@ pub fn refine_against_pixels_from_labs(
         let mut i = offset;
         while i < n {
             // Only commit centroids after a complete assignment pass.
-            if stop.should_stop() {
-                return centroids;
-            }
+            crate::error::check_stop(stop)?;
             let band_end = i
                 .saturating_add(stride.saturating_mul(CANCEL_STRIDE))
                 .min(n);
@@ -1091,7 +1080,7 @@ pub fn refine_against_pixels_from_labs(
         }
     }
 
-    centroids
+    Ok(centroids)
 }
 
 /// Refine centroids against original RGBA pixel data.
@@ -1104,28 +1093,20 @@ pub fn refine_against_pixels_rgba(
     iterations: usize,
     max_samples: usize,
     stop: &dyn enough::Stop,
-) -> Vec<OKLab> {
+) -> crate::Result<Vec<OKLab>> {
     // Batch-convert RGB channels, then zero out transparent pixels.
-    // Each conversion is an O(pixels) pass — check between them so a stop
-    // returns the seed centroids instead of waiting out the whole prologue.
+    // The conversion helper polls before processing the RGB buffer.
     let rgb_pixels: Vec<rgb::RGB<u8>> = pixels
         .iter()
         .map(|p| rgb::RGB::new(p.r, p.g, p.b))
         .collect();
-    if stop.should_stop() {
-        return centroids;
-    }
-    let Some(mut labs) = batch_oklab_with_stop(&rgb_pixels, stop) else {
-        return centroids;
-    };
+    let mut labs = batch_oklab_with_stop(&rgb_pixels, stop).at()?;
     for (lab, pixel) in labs.iter_mut().zip(pixels.iter()) {
         if pixel.a == 0 {
             *lab = OKLab::new(0.0, 0.0, 0.0);
         }
     }
-    if stop.should_stop() {
-        return centroids;
-    }
+    crate::error::check_stop(stop)?;
     refine_against_pixels_rgba_from_labs(
         centroids,
         pixels,
@@ -1135,6 +1116,7 @@ pub fn refine_against_pixels_rgba(
         max_samples,
         stop,
     )
+    .at()
 }
 
 /// Pixel-level k-means refinement for RGBA using pre-computed OKLab values.
@@ -1150,17 +1132,15 @@ pub fn refine_against_pixels_rgba_from_labs(
     iterations: usize,
     max_samples: usize,
     stop: &dyn enough::Stop,
-) -> Vec<OKLab> {
+) -> crate::Result<Vec<OKLab>> {
     let k = centroids.len();
     if k == 0 {
-        return centroids;
+        return Ok(centroids);
     }
 
     let n = pixels.len();
 
-    if stop.should_stop() {
-        return centroids;
-    }
+    crate::error::check_stop(stop)?;
 
     // Pre-compute grid OKLab values once (4096 entries)
     let grid_labs = precompute_nn_grid();
@@ -1177,13 +1157,8 @@ pub fn refine_against_pixels_rgba_from_labs(
     const OFFSET_PRIME: usize = 7;
 
     for iter in 0..iterations {
-        // Cooperative cancellation: bail at the iteration boundary, returning
-        // the best centroids refined so far. The per-pixel pass below also
-        // polls at CANCEL_STRIDE cadence — one pass over a large frame is
-        // tens of ms, too long to leave dark.
-        if stop.should_stop() {
-            break;
-        }
+        // Poll before each iteration and in batches during pixel assignment.
+        crate::error::check_stop(stop)?;
         if iter > 0 {
             rebuild_neighbors_incremental(&centroids, &old_centroids, &mut neighbors);
             rebuild_nn_cache_seeded(&centroids, &grid_labs, &mut nn_cache, &neighbors);
@@ -1206,9 +1181,7 @@ pub fn refine_against_pixels_rgba_from_labs(
         let mut i = offset;
         while i < n {
             // Only commit centroids after a complete assignment pass.
-            if stop.should_stop() {
-                return centroids;
-            }
+            crate::error::check_stop(stop)?;
             let band_end = i
                 .saturating_add(stride.saturating_mul(CANCEL_STRIDE))
                 .min(n);
@@ -1275,7 +1248,7 @@ pub fn refine_against_pixels_rgba_from_labs(
         }
     }
 
-    centroids
+    Ok(centroids)
 }
 
 /// Find the index of the nearest centroid to a given color.
@@ -1454,7 +1427,7 @@ fn kmeans_refine_alpha(
     mut centroids: Vec<OKLabA>,
     entries: &[(OKLabA, f32)],
     stop: &dyn enough::Stop,
-) -> Vec<OKLabA> {
+) -> crate::Result<Vec<OKLabA>> {
     const MAX_ITERS: usize = 32;
     const CONVERGENCE_THRESHOLD: f32 = 1e-6;
 
@@ -1464,9 +1437,7 @@ fn kmeans_refine_alpha(
         // Cooperative cancellation at the iteration boundary, and inside the
         // per-entry pass at CANCEL_STRIDE cadence — one iteration over a large
         // histogram is tens of ms of nearest-centroid lookups.
-        if stop.should_stop() {
-            break;
-        }
+        crate::error::check_stop(stop)?;
         let mut sums_l = vec![0.0f32; k];
         let mut sums_a = vec![0.0f32; k];
         let mut sums_b = vec![0.0f32; k];
@@ -1474,9 +1445,7 @@ fn kmeans_refine_alpha(
         let mut weights = vec![0.0f32; k];
 
         for chunk in entries.chunks(CANCEL_STRIDE) {
-            if stop.should_stop() {
-                return centroids;
-            }
+            crate::error::check_stop(stop)?;
             for &(laba, w) in chunk {
                 let nearest = find_nearest_alpha(&centroids, laba);
                 sums_l[nearest] += laba.lab.l * w;
@@ -1506,7 +1475,7 @@ fn kmeans_refine_alpha(
         }
     }
 
-    centroids
+    Ok(centroids)
 }
 
 /// Refine alpha-aware centroids against original RGBA pixel data.
@@ -1518,10 +1487,10 @@ pub fn refine_against_pixels_alpha(
     iterations: usize,
     max_samples: usize,
     stop: &dyn enough::Stop,
-) -> Vec<OKLabA> {
+) -> crate::Result<Vec<OKLabA>> {
     let k = centroids.len();
     if k == 0 {
-        return centroids;
+        return Ok(centroids);
     }
 
     let n = pixels.len();
@@ -1531,12 +1500,7 @@ pub fn refine_against_pixels_alpha(
         .iter()
         .map(|p| rgb::RGB::new(p.r, p.g, p.b))
         .collect();
-    if stop.should_stop() {
-        return centroids;
-    }
-    let Some(labs) = batch_oklab_with_stop(&rgb_pixels, stop) else {
-        return centroids;
-    };
+    let labs = batch_oklab_with_stop(&rgb_pixels, stop).at()?;
     let labas: Vec<OKLabA> = labs
         .iter()
         .zip(pixels.iter())
@@ -1557,13 +1521,8 @@ pub fn refine_against_pixels_alpha(
     let mut assignments = vec![0u8; n];
 
     for iter in 0..iterations {
-        // Cooperative cancellation: bail at the iteration boundary, returning
-        // the best centroids refined so far. The per-pixel pass below also
-        // polls at CANCEL_STRIDE cadence — one pass over a large frame is
-        // tens of ms, too long to leave dark.
-        if stop.should_stop() {
-            break;
-        }
+        // Poll before each iteration and in batches during pixel assignment.
+        crate::error::check_stop(stop)?;
         let mut sums_l = vec![0.0f64; k];
         let mut sums_a = vec![0.0f64; k];
         let mut sums_b = vec![0.0f64; k];
@@ -1581,9 +1540,7 @@ pub fn refine_against_pixels_alpha(
         let mut i = offset;
         while i < n {
             // Only commit centroids after a complete assignment pass.
-            if stop.should_stop() {
-                return centroids;
-            }
+            crate::error::check_stop(stop)?;
             let band_end = i
                 .saturating_add(stride.saturating_mul(CANCEL_STRIDE))
                 .min(n);
@@ -1636,7 +1593,7 @@ pub fn refine_against_pixels_alpha(
         }
     }
 
-    centroids
+    Ok(centroids)
 }
 
 /// Find nearest centroid in 4D OKLabA space.
@@ -1730,22 +1687,19 @@ mod cancellation_tests {
     fn farthest_point_quantize_honors_stop() {
         const K: usize = 8;
 
-        // Cancelled: the seed loop breaks after the first centroid (picked
-        // before the loop), so only one centroid comes back instead of K.
         let stopped = farthest_point_quantize(spread_histogram(), K, &AlwaysStop);
-        assert_eq!(
-            stopped.len(),
-            1,
-            "a cancelled farthest-point seed must stop after the first centroid"
-        );
+        assert!(matches!(
+            stopped.unwrap_err().error(),
+            crate::QuantizeError::Cancelled(_)
+        ));
 
-        let full = farthest_point_quantize(spread_histogram(), K, &enough::Unstoppable);
+        let full = farthest_point_quantize(spread_histogram(), K, &enough::Unstoppable).unwrap();
         assert_eq!(full.len(), K, "an uncancelled run must produce K centroids");
 
         // K-1 polls from the seed loop plus at least one from the refine loop.
         // Dropping the refine poll leaves exactly K-1 and fails this bound.
         let counting = CountingStop::new();
-        farthest_point_quantize(spread_histogram(), K, &counting);
+        farthest_point_quantize(spread_histogram(), K, &counting).unwrap();
         assert!(
             counting.polls() >= K,
             "expected at least {K} polls ({} seed + >=1 refine), got {}",
@@ -1761,21 +1715,21 @@ mod cancellation_tests {
         const K: usize = 8;
 
         let stopped = wu_quantize_alpha(spread_histogram_alpha(), K, true, &AlwaysStop);
-        assert_eq!(
-            stopped.len(),
-            1,
-            "a cancelled split loop must leave a single box"
-        );
+        assert!(matches!(
+            stopped.unwrap_err().error(),
+            crate::QuantizeError::Cancelled(_)
+        ));
 
-        let full = wu_quantize_alpha(spread_histogram_alpha(), K, true, &enough::Unstoppable);
+        let full =
+            wu_quantize_alpha(spread_histogram_alpha(), K, true, &enough::Unstoppable).unwrap();
         assert_eq!(full.len(), K, "an uncancelled run must produce K centroids");
 
         // Same histogram and max_colors both times, so the split loop polls the
         // same number of times; the extra polls can only come from the refine.
         let with_refine = CountingStop::new();
-        wu_quantize_alpha(spread_histogram_alpha(), K, true, &with_refine);
+        wu_quantize_alpha(spread_histogram_alpha(), K, true, &with_refine).unwrap();
         let without_refine = CountingStop::new();
-        wu_quantize_alpha(spread_histogram_alpha(), K, false, &without_refine);
+        wu_quantize_alpha(spread_histogram_alpha(), K, false, &without_refine).unwrap();
         assert!(
             without_refine.polls() >= 2,
             "the split loop must poll per split, got {}",
@@ -1800,10 +1754,10 @@ mod cancellation_tests {
 
         let stopped =
             refine_against_pixels(start.clone(), &px, &weights, 8, usize::MAX, &AlwaysStop);
-        assert_eq!(
-            stopped, start,
-            "a cancelled refine must return the input centroids untouched"
-        );
+        assert!(matches!(
+            stopped.unwrap_err().error(),
+            crate::QuantizeError::Cancelled(_)
+        ));
 
         let ran = refine_against_pixels(
             start.clone(),
@@ -1812,7 +1766,8 @@ mod cancellation_tests {
             8,
             usize::MAX,
             &enough::Unstoppable,
-        );
+        )
+        .unwrap();
         assert_ne!(
             ran, start,
             "test setup is only meaningful if an uncancelled refine moves the centroids"
@@ -1827,10 +1782,10 @@ mod cancellation_tests {
 
         let stopped =
             refine_against_pixels_rgba(start.clone(), &px, &weights, 8, usize::MAX, &AlwaysStop);
-        assert_eq!(
-            stopped, start,
-            "a cancelled RGBA refine must return the input centroids untouched"
-        );
+        assert!(matches!(
+            stopped.unwrap_err().error(),
+            crate::QuantizeError::Cancelled(_)
+        ));
 
         let ran = refine_against_pixels_rgba(
             start.clone(),
@@ -1839,7 +1794,8 @@ mod cancellation_tests {
             8,
             usize::MAX,
             &enough::Unstoppable,
-        );
+        )
+        .unwrap();
         assert_ne!(
             ran, start,
             "test setup is only meaningful if an uncancelled refine moves the centroids"
@@ -1857,10 +1813,10 @@ mod cancellation_tests {
 
         let stopped =
             refine_against_pixels_alpha(start.clone(), &px, &weights, 8, usize::MAX, &AlwaysStop);
-        assert_eq!(
-            stopped, start,
-            "a cancelled alpha refine must return the input centroids untouched"
-        );
+        assert!(matches!(
+            stopped.unwrap_err().error(),
+            crate::QuantizeError::Cancelled(_)
+        ));
 
         let ran = refine_against_pixels_alpha(
             start.clone(),
@@ -1869,7 +1825,8 @@ mod cancellation_tests {
             8,
             usize::MAX,
             &enough::Unstoppable,
-        );
+        )
+        .unwrap();
         assert_ne!(
             ran, start,
             "test setup is only meaningful if an uncancelled refine moves the centroids"
@@ -2078,13 +2035,16 @@ mod interrupted_refinement_tests {
     }
 
     #[test]
-    fn incomplete_histogram_assignment_keeps_previous_centroids() {
+    fn incomplete_histogram_assignment_reports_cancellation() {
         let seed = vec![OKLab::new(0.5, 0.0, 0.0)];
         let entries: Vec<_> = (0..16384)
             .map(|i| (OKLab::new(if i < 8192 { 0.1 } else { 0.9 }, 0.0, 0.0), 1.0))
             .collect();
         let got = kmeans_refine(seed.clone(), &entries, &StopAfter(AtomicUsize::new(2)));
-        assert_eq!(got, seed);
+        assert!(matches!(
+            got.unwrap_err().error(),
+            crate::QuantizeError::Cancelled(_)
+        ));
         let seed_alpha = vec![OKLabA {
             lab: seed[0],
             alpha: 1.0,
@@ -2093,11 +2053,10 @@ mod interrupted_refinement_tests {
             .iter()
             .map(|&(lab, w)| (OKLabA { lab, alpha: 1.0 }, w))
             .collect();
-        let got = kmeans_refine_alpha(
-            seed_alpha.clone(),
-            &entries_alpha,
-            &StopAfter(AtomicUsize::new(2)),
-        );
-        assert_eq!(got, seed_alpha);
+        let got = kmeans_refine_alpha(seed_alpha, &entries_alpha, &StopAfter(AtomicUsize::new(2)));
+        assert!(matches!(
+            got.unwrap_err().error(),
+            crate::QuantizeError::Cancelled(_)
+        ));
     }
 }

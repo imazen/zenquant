@@ -1,4 +1,6 @@
 extern crate alloc;
+use whereat::ResultAtExt;
+
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -7,6 +9,32 @@ use crate::metric::MpeAccumulator;
 use crate::oklab::{OKLab, oklab_to_srgb, srgb_to_oklab};
 use crate::palette::Palette;
 use crate::remap::RunPriority;
+
+const POLL_PIXELS: usize = 8192;
+
+struct RowPoll {
+    next_row: usize,
+    stride: usize,
+}
+
+impl RowPoll {
+    fn new(width: usize, stop: &dyn enough::Stop) -> Self {
+        Self {
+            next_row: if stop.may_stop() { 0 } else { usize::MAX },
+            stride: (POLL_PIXELS / width.max(1)).max(1),
+        }
+    }
+
+    #[inline]
+    #[track_caller]
+    fn check(&mut self, row: usize, stop: &dyn enough::Stop) -> crate::Result<()> {
+        if row == self.next_row {
+            crate::error::check_stop(stop)?;
+            self.next_row += self.stride;
+        }
+        Ok(())
+    }
+}
 
 /// Dithering mode.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -510,7 +538,8 @@ pub fn dither_image(
     pixels: &[rgb::RGB<u8>],
     params: &DitherParams<'_>,
     mut mpe_acc: Option<&mut MpeAccumulator>,
-) -> Vec<u8> {
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<u8>> {
     let DitherParams {
         width,
         height,
@@ -523,24 +552,22 @@ pub fn dither_image(
         precomputed_labs,
     } = *params;
     if mode == DitherMode::None {
-        let indices = simple_remap(pixels, palette);
-        if let Some(ref mut acc) = mpe_acc {
-            let oklab_pal = palette.entries_oklab();
-            for (i, (pixel, &idx)) in pixels.iter().zip(indices.iter()).enumerate() {
-                let orig = srgb_to_oklab(pixel.r, pixel.g, pixel.b);
-                let chosen = oklab_pal[idx as usize];
-                acc.accumulate(i, orig, chosen, weights[i]);
-            }
+        let indices = simple_remap(pixels, palette, stop).at()?;
+        if let Some(acc) = mpe_acc {
+            measure_remap(pixels, &indices, params, acc, stop, |pixel| {
+                Some([pixel.r, pixel.g, pixel.b])
+            })
+            .at()?;
         }
-        return indices;
+        return Ok(indices);
     }
 
     if mode == DitherMode::BlueNoise {
-        return dither_image_blue_noise(pixels, params, mpe_acc);
+        return dither_image_blue_noise(pixels, params, mpe_acc, stop).at();
     }
 
     if mode == DitherMode::Ordered {
-        return dither_image_ordered(pixels, params, mpe_acc);
+        return dither_image_ordered(pixels, params, mpe_acc, stop).at();
     }
 
     let run_bias = run_priority.bias();
@@ -583,7 +610,9 @@ pub fn dither_image(
     );
     let use_sierra = mode == DitherMode::SierraLite;
 
+    let mut poll = RowPoll::new(width, stop);
     for y in 0..height {
+        poll.check(y, stop)?;
         // Serpentine: even rows L→R, odd rows R→L. Linear: always L→R.
         let forward = linear || y % 2 == 0;
         let mut prev_index: Option<u8> = None;
@@ -729,7 +758,7 @@ pub fn dither_image(
         }
     }
 
-    indices
+    Ok(indices)
 }
 
 /// Apply serpentine Floyd-Steinberg dithering for RGBA images.
@@ -738,7 +767,8 @@ pub fn dither_image_rgba(
     pixels: &[rgb::RGBA<u8>],
     params: &DitherParams<'_>,
     mut mpe_acc: Option<&mut MpeAccumulator>,
-) -> Vec<u8> {
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<u8>> {
     let DitherParams {
         width,
         height,
@@ -753,27 +783,22 @@ pub fn dither_image_rgba(
     let transparent_idx = palette.transparent_index().unwrap_or(0);
 
     if mode == DitherMode::None {
-        let indices = simple_remap_rgba(pixels, palette, transparent_idx);
-        if let Some(ref mut acc) = mpe_acc {
-            let oklab_pal = palette.entries_oklab();
-            for (i, (pixel, &idx)) in pixels.iter().zip(indices.iter()).enumerate() {
-                if pixel.a == 0 {
-                    continue;
-                }
-                let orig = srgb_to_oklab(pixel.r, pixel.g, pixel.b);
-                let chosen = oklab_pal[idx as usize];
-                acc.accumulate(i, orig, chosen, weights[i]);
-            }
+        let indices = simple_remap_rgba(pixels, palette, transparent_idx, stop).at()?;
+        if let Some(acc) = mpe_acc {
+            measure_remap(pixels, &indices, params, acc, stop, |pixel| {
+                (pixel.a != 0).then_some([pixel.r, pixel.g, pixel.b])
+            })
+            .at()?;
         }
-        return indices;
+        return Ok(indices);
     }
 
     if mode == DitherMode::BlueNoise {
-        return dither_image_rgba_blue_noise(pixels, params, mpe_acc);
+        return dither_image_rgba_blue_noise(pixels, params, mpe_acc, stop).at();
     }
 
     if mode == DitherMode::Ordered {
-        return dither_image_rgba_ordered(pixels, params, mpe_acc);
+        return dither_image_rgba_ordered(pixels, params, mpe_acc, stop).at();
     }
 
     let run_bias = run_priority.bias();
@@ -807,7 +832,9 @@ pub fn dither_image_rgba(
         compute_dither_map(&lab_buf, width, height)
     };
 
+    let mut poll = RowPoll::new(width, stop);
     for y in 0..height {
+        poll.check(y, stop)?;
         let forward = linear || y % 2 == 0;
         let mut prev_index: Option<u8> = None;
 
@@ -961,7 +988,7 @@ pub fn dither_image_rgba(
         }
     }
 
-    indices
+    Ok(indices)
 }
 
 /// Alpha-aware serpentine dithering: error diffusion includes alpha channel.
@@ -970,7 +997,8 @@ pub fn dither_image_rgba_alpha(
     pixels: &[rgb::RGBA<u8>],
     params: &DitherParams<'_>,
     mut mpe_acc: Option<&mut MpeAccumulator>,
-) -> Vec<u8> {
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<u8>> {
     let DitherParams {
         width,
         height,
@@ -985,27 +1013,22 @@ pub fn dither_image_rgba_alpha(
     let transparent_idx = palette.transparent_index().unwrap_or(0);
 
     if mode == DitherMode::None {
-        let indices = simple_remap_rgba_alpha(pixels, palette, transparent_idx);
-        if let Some(ref mut acc) = mpe_acc {
-            let oklab_pal = palette.entries_oklab();
-            for (i, (pixel, &idx)) in pixels.iter().zip(indices.iter()).enumerate() {
-                if pixel.a == 0 {
-                    continue;
-                }
-                let orig = srgb_to_oklab(pixel.r, pixel.g, pixel.b);
-                let chosen = oklab_pal[idx as usize];
-                acc.accumulate(i, orig, chosen, weights[i]);
-            }
+        let indices = simple_remap_rgba_alpha(pixels, palette, transparent_idx, stop).at()?;
+        if let Some(acc) = mpe_acc {
+            measure_remap(pixels, &indices, params, acc, stop, |pixel| {
+                (pixel.a != 0).then_some([pixel.r, pixel.g, pixel.b])
+            })
+            .at()?;
         }
-        return indices;
+        return Ok(indices);
     }
 
     if mode == DitherMode::BlueNoise {
-        return dither_image_rgba_alpha_blue_noise(pixels, params, mpe_acc);
+        return dither_image_rgba_alpha_blue_noise(pixels, params, mpe_acc, stop).at();
     }
 
     if mode == DitherMode::Ordered {
-        return dither_image_rgba_alpha_ordered(pixels, params, mpe_acc);
+        return dither_image_rgba_alpha_ordered(pixels, params, mpe_acc, stop).at();
     }
 
     let run_bias = run_priority.bias();
@@ -1046,7 +1069,9 @@ pub fn dither_image_rgba_alpha(
         compute_dither_map_4(&lab_buf, width, height)
     };
 
+    let mut poll = RowPoll::new(width, stop);
     for y in 0..height {
+        poll.check(y, stop)?;
         let forward = linear || y % 2 == 0;
         let mut prev_index: Option<u8> = None;
 
@@ -1205,7 +1230,7 @@ pub fn dither_image_rgba_alpha(
         }
     }
 
-    indices
+    Ok(indices)
 }
 
 // ---------------------------------------------------------------------------
@@ -1222,7 +1247,8 @@ fn dither_image_ordered(
     pixels: &[rgb::RGB<u8>],
     params: &DitherParams<'_>,
     mut mpe_acc: Option<&mut MpeAccumulator>,
-) -> Vec<u8> {
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<u8>> {
     let DitherParams {
         width,
         height,
@@ -1248,7 +1274,9 @@ fn dither_image_ordered(
 
     let mut indices = vec![0u8; pixels.len()];
 
+    let mut poll = RowPoll::new(width, stop);
     for y in 0..height {
+        poll.check(y, stop)?;
         let forward = y % 2 == 0;
         let mut prev_index: Option<u8> = None;
 
@@ -1333,7 +1361,7 @@ fn dither_image_ordered(
         }
     }
 
-    indices
+    Ok(indices)
 }
 
 /// Fast OKLab Floyd-Steinberg dithering for RGBA images (binary transparency).
@@ -1341,7 +1369,8 @@ fn dither_image_rgba_ordered(
     pixels: &[rgb::RGBA<u8>],
     params: &DitherParams<'_>,
     mut mpe_acc: Option<&mut MpeAccumulator>,
-) -> Vec<u8> {
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<u8>> {
     let DitherParams {
         width,
         height,
@@ -1371,7 +1400,9 @@ fn dither_image_rgba_ordered(
 
     let mut indices = vec![0u8; pixels.len()];
 
+    let mut poll = RowPoll::new(width, stop);
     for y in 0..height {
+        poll.check(y, stop)?;
         let forward = y % 2 == 0;
         let mut prev_index: Option<u8> = None;
 
@@ -1461,7 +1492,7 @@ fn dither_image_rgba_ordered(
         }
     }
 
-    indices
+    Ok(indices)
 }
 
 /// Fast OKLab Floyd-Steinberg dithering for RGBA with full alpha quantization.
@@ -1469,7 +1500,8 @@ fn dither_image_rgba_alpha_ordered(
     pixels: &[rgb::RGBA<u8>],
     params: &DitherParams<'_>,
     mut mpe_acc: Option<&mut MpeAccumulator>,
-) -> Vec<u8> {
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<u8>> {
     let DitherParams {
         width,
         height,
@@ -1506,7 +1538,9 @@ fn dither_image_rgba_alpha_ordered(
 
     let mut indices = vec![0u8; pixels.len()];
 
+    let mut poll = RowPoll::new(width, stop);
     for y in 0..height {
+        poll.check(y, stop)?;
         let forward = y % 2 == 0;
         let mut prev_index: Option<u8> = None;
 
@@ -1599,7 +1633,7 @@ fn dither_image_rgba_alpha_ordered(
         }
     }
 
-    indices
+    Ok(indices)
 }
 
 // ---------------------------------------------------------------------------
@@ -1615,7 +1649,8 @@ fn dither_image_blue_noise(
     pixels: &[rgb::RGB<u8>],
     params: &DitherParams<'_>,
     mut mpe_acc: Option<&mut MpeAccumulator>,
-) -> Vec<u8> {
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<u8>> {
     let DitherParams {
         width,
         height,
@@ -1645,7 +1680,9 @@ fn dither_image_blue_noise(
     let noise_l = dither_strength * 0.15;
     let noise_ab = dither_strength * 0.06;
 
+    let mut poll = RowPoll::new(width, stop);
     for y in 0..height {
+        poll.check(y, stop)?;
         let mut prev_index: Option<u8> = None;
 
         for x in 0..width {
@@ -1699,7 +1736,7 @@ fn dither_image_blue_noise(
         }
     }
 
-    indices
+    Ok(indices)
 }
 
 /// Blue noise dithering for RGBA images with binary transparency.
@@ -1708,7 +1745,8 @@ fn dither_image_rgba_blue_noise(
     pixels: &[rgb::RGBA<u8>],
     params: &DitherParams<'_>,
     mut mpe_acc: Option<&mut MpeAccumulator>,
-) -> Vec<u8> {
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<u8>> {
     let DitherParams {
         width,
         height,
@@ -1741,7 +1779,9 @@ fn dither_image_rgba_blue_noise(
     let noise_l = dither_strength * 0.15;
     let noise_ab = dither_strength * 0.06;
 
+    let mut poll = RowPoll::new(width, stop);
     for y in 0..height {
+        poll.check(y, stop)?;
         let mut prev_index: Option<u8> = None;
 
         for x in 0..width {
@@ -1801,7 +1841,7 @@ fn dither_image_rgba_blue_noise(
         }
     }
 
-    indices
+    Ok(indices)
 }
 
 /// Blue noise dithering for RGBA images with full alpha channel.
@@ -1810,7 +1850,8 @@ fn dither_image_rgba_alpha_blue_noise(
     pixels: &[rgb::RGBA<u8>],
     params: &DitherParams<'_>,
     mut mpe_acc: Option<&mut MpeAccumulator>,
-) -> Vec<u8> {
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<u8>> {
     let DitherParams {
         width,
         height,
@@ -1850,7 +1891,9 @@ fn dither_image_rgba_alpha_blue_noise(
     let noise_ab = dither_strength * 0.06;
     let noise_alpha = dither_strength * 0.10;
 
+    let mut poll = RowPoll::new(width, stop);
     for y in 0..height {
+        poll.check(y, stop)?;
         let mut prev_index: Option<u8> = None;
 
         for x in 0..width {
@@ -1909,7 +1952,7 @@ fn dither_image_rgba_alpha_blue_noise(
         }
     }
 
-    indices
+    Ok(indices)
 }
 
 /// Simple nearest-color remap for alpha-aware palettes.
@@ -1917,37 +1960,34 @@ pub(crate) fn simple_remap_rgba_alpha(
     pixels: &[rgb::RGBA<u8>],
     palette: &Palette,
     transparent_idx: u8,
-) -> Vec<u8> {
-    pixels
-        .iter()
-        .map(|p| {
-            if p.a == 0 {
-                transparent_idx
-            } else {
-                let lab = srgb_to_oklab(p.r, p.g, p.b);
-                let alpha = p.a as f32 / 255.0;
-                palette.nearest_with_alpha(lab, alpha)
-            }
-        })
-        .collect()
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<u8>> {
+    map_indices(pixels, stop, |p| {
+        if p.a == 0 {
+            transparent_idx
+        } else {
+            let lab = srgb_to_oklab(p.r, p.g, p.b);
+            let alpha = p.a as f32 / 255.0;
+            palette.nearest_with_alpha(lab, alpha)
+        }
+    })
+    .at()
 }
 
 /// Simple nearest-color remap without dithering.
-/// Uses the sRGB nearest-neighbor cache if available.
-pub(crate) fn simple_remap(pixels: &[rgb::RGB<u8>], palette: &Palette) -> Vec<u8> {
+pub(crate) fn simple_remap(
+    pixels: &[rgb::RGB<u8>],
+    palette: &Palette,
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<u8>> {
     if palette.has_nn_cache() {
-        pixels
-            .iter()
-            .map(|p| palette.nearest_cached(p.r, p.g, p.b))
-            .collect()
+        map_indices(pixels, stop, |p| palette.nearest_cached(p.r, p.g, p.b)).at()
     } else {
-        pixels
-            .iter()
-            .map(|p| {
-                let lab = srgb_to_oklab(p.r, p.g, p.b);
-                palette.nearest(lab)
-            })
-            .collect()
+        map_indices(pixels, stop, |p| {
+            let lab = srgb_to_oklab(p.r, p.g, p.b);
+            palette.nearest(lab)
+        })
+        .at()
     }
 }
 
@@ -1955,18 +1995,58 @@ pub(crate) fn simple_remap_rgba(
     pixels: &[rgb::RGBA<u8>],
     palette: &Palette,
     transparent_idx: u8,
-) -> Vec<u8> {
-    pixels
-        .iter()
-        .map(|p| {
-            if p.a == 0 {
-                transparent_idx
-            } else {
-                let lab = srgb_to_oklab(p.r, p.g, p.b);
-                palette.nearest(lab)
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<u8>> {
+    map_indices(pixels, stop, |p| {
+        if p.a == 0 {
+            transparent_idx
+        } else {
+            let lab = srgb_to_oklab(p.r, p.g, p.b);
+            palette.nearest(lab)
+        }
+    })
+    .at()
+}
+
+fn measure_remap<P>(
+    pixels: &[P],
+    indices: &[u8],
+    params: &DitherParams<'_>,
+    acc: &mut MpeAccumulator,
+    stop: &dyn enough::Stop,
+    rgb: impl Fn(&P) -> Option<[u8; 3]>,
+) -> crate::Result<()> {
+    let colors = params.palette.entries_oklab();
+    let may_stop = stop.may_stop();
+    for (batch, indices) in indices.chunks(POLL_PIXELS).enumerate() {
+        if may_stop {
+            crate::error::check_stop(stop)?;
+        }
+        let start = batch * POLL_PIXELS;
+        for (i, (pixel, &idx)) in (start..).zip(pixels[start..].iter().zip(indices)) {
+            if let Some([r, g, b]) = rgb(pixel) {
+                let original = srgb_to_oklab(r, g, b);
+                acc.accumulate(i, original, colors[idx as usize], params.weights[i]);
             }
-        })
-        .collect()
+        }
+    }
+    Ok(())
+}
+
+fn map_indices<P>(
+    pixels: &[P],
+    stop: &dyn enough::Stop,
+    mut nearest: impl FnMut(&P) -> u8,
+) -> crate::Result<Vec<u8>> {
+    if !stop.may_stop() {
+        return Ok(pixels.iter().map(nearest).collect());
+    }
+    let mut indices = Vec::with_capacity(pixels.len());
+    for chunk in pixels.chunks(POLL_PIXELS) {
+        crate::error::check_stop(stop)?;
+        indices.extend(chunk.iter().map(&mut nearest));
+    }
+    Ok(indices)
 }
 
 #[cfg(test)]
@@ -2008,7 +2088,7 @@ mod tests {
             prev_indices: None,
             precomputed_labs: None,
         };
-        let indices = dither_image(&pixels, &params, None);
+        let indices = dither_image(&pixels, &params, None, &enough::Unstoppable).unwrap();
         assert_eq!(indices.len(), 64);
         for &idx in &indices {
             assert!((idx as usize) < palette.len());
@@ -2039,7 +2119,7 @@ mod tests {
             prev_indices: None,
             precomputed_labs: None,
         };
-        let indices = dither_image(&pixels, &params, None);
+        let indices = dither_image(&pixels, &params, None, &enough::Unstoppable).unwrap();
         assert_eq!(indices.len(), width * height);
         for &idx in &indices {
             assert!((idx as usize) < palette.len());
@@ -2070,7 +2150,7 @@ mod tests {
             prev_indices: None,
             precomputed_labs: None,
         };
-        let indices = dither_image(&pixels, &params, None);
+        let indices = dither_image(&pixels, &params, None, &enough::Unstoppable).unwrap();
         assert_eq!(indices.len(), width * height);
         for &idx in &indices {
             assert!((idx as usize) < palette.len());

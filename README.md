@@ -25,7 +25,7 @@ quantette's k-means mode leads on per-pixel metrics (highest SSIMULACRA2, lowest
 
 ```toml
 [dependencies]
-zenquant = "0.1.4"
+zenquant = "0.2"
 rgb = "0.8.53"     # input pixels are typed: &[rgb::RGB<u8>] / &[rgb::RGBA<u8>]
 ```
 
@@ -58,9 +58,9 @@ byte buffer:
 
 ```rust
 pub fn quantize(pixels: &[rgb::RGB<u8>], width: usize, height: usize, config: &QuantizeConfig)
-    -> Result<QuantizeResult, QuantizeError>;
+    -> zenquant::Result<QuantizeResult>;
 pub fn quantize_rgba(pixels: &[rgb::RGBA<u8>], width: usize, height: usize, config: &QuantizeConfig)
-    -> Result<QuantizeResult, QuantizeError>;
+    -> zenquant::Result<QuantizeResult>;
 ```
 
 The element types `rgb::RGB<u8>` / `rgb::RGBA<u8>` are re-exported as
@@ -169,10 +169,12 @@ for frame_pixels in &frame_data {
             let ssim2 = result.ssimulacra2_estimate().unwrap();
             // encode as indexed
         }
-        Err(QuantizeError::QualityNotMet { min_ssim2, achieved_ssim2 }) => {
-            // this frame needs truecolor (wanted `min_ssim2`, got `achieved_ssim2`)
-        }
-        Err(e) => panic!("{e}"),
+        Err(error) => match error.error() {
+            QuantizeError::QualityNotMet { min_ssim2, achieved_ssim2 } => {
+                // this frame needs truecolor (wanted `min_ssim2`, got `achieved_ssim2`)
+            }
+            _ => panic!("{error}"),
+        },
     }
 }
 ```
@@ -207,10 +209,12 @@ let config = QuantizeConfig::new(OutputFormat::Png)
 
 match zenquant::quantize(&pixels, width, height, &config) {
     Ok(result) => { /* quality met, use indexed */ }
-    Err(QuantizeError::QualityNotMet { min_ssim2, achieved_ssim2 }) => {
-        // Fall back to truecolor for this frame
-    }
-    Err(e) => { /* other error */ }
+    Err(error) => match error.error() {
+        QuantizeError::QualityNotMet { min_ssim2, achieved_ssim2 } => {
+            // Fall back to truecolor for this frame
+        }
+        _ => { /* other error */ }
+    },
 }
 ```
 
@@ -256,14 +260,21 @@ let config = QuantizeConfig::new(OutputFormat::Png)
 // .with_max_pixels(None)                     // disable the cap entirely
 
 match zenquant::quantize(&pixels, width, height, &config) {
-    Err(QuantizeError::TooManyPixels { pixels, max }) => {
-        // width * height (`pixels`) exceeded `max`
-    }
-    _ => {}
+    Err(error) => match error.error() {
+        QuantizeError::TooManyPixels { pixels, max } => {
+            // width * height (`pixels`) exceeded `max`
+        }
+        _ => { /* other error */ }
+    },
+    Ok(result) => { /* within the limit */ }
 }
 ```
 
-### Cooperative cancellation
+### Errors and cancellation
+
+Fallible operations return `zenquant::Result<T>` with a `whereat::At<QuantizeError>`
+error. Match on `error.error()` to inspect the variant and keep the trace available
+for logging. The dispatch API exposes the same traced error in `DispatchError::error`.
 
 For long-running quantization (large images at `Quality::Best`), `quantize_with_stop` and `quantize_rgba_with_stop` take an [`enough::Stop`](https://github.com/imazen/enough) token and abort the k-means and Viterbi loops promptly when it fires, returning `QuantizeError::Cancelled`:
 
@@ -273,8 +284,10 @@ use zenquant::{QuantizeConfig, QuantizeError, OutputFormat};
 let stop = /* any &dyn enough::Stop, e.g. a deadline or a shared flag */;
 match zenquant::quantize_with_stop(&pixels, width, height, &config, stop) {
     Ok(result) => { /* finished before cancellation */ }
-    Err(QuantizeError::Cancelled(reason)) => { /* stop fired */ }
-    Err(e) => { /* other error */ }
+    Err(error) => match error.error() {
+        QuantizeError::Cancelled(reason) => { /* stop fired */ }
+        _ => { /* other error */ }
+    },
 }
 ```
 
@@ -331,6 +344,14 @@ The minimum supported Rust version (MSRV) is **1.92**.
 ## AI-Generated Code Notice
 
 Developed with Claude (Anthropic). Not all code manually reviewed. Review critical paths before production use.
+
+### Production Supply Chain
+
+Zenquant uses [linear-srgb], [magemath], [archmage], and [magetypes] for color
+math and SIMD, [enough] for cancellation, and [whereat] for error traces.
+`rgb` and `imgref` provide the public pixel and image view types.
+`num-traits` provides floating-point support for `no_std` builds, and
+`thiserror` derives the error implementation.
 
 ## License & Support
 Dual-licensed: [AGPL-3.0](https://github.com/imazen/zenquant/blob/main/LICENSE-AGPL3) or [commercial](https://github.com/imazen/zenquant/blob/main/LICENSE-COMMERCIAL).

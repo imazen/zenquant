@@ -15,6 +15,8 @@
 //! which closely models actual deflate output for relative ranking.
 
 extern crate alloc;
+use whereat::ResultAtExt;
+
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -176,9 +178,7 @@ struct Candidates {
 /// Tolerance is modulated by AQ weight: smooth areas (weight ~1.0) get tight
 /// tolerance, textured areas (weight ~0.1) get ~10x more freedom.
 ///
-/// Returns `None` if `stop` fires part-way through: a partially-built candidate
-/// set is not a usable input for the DP, so the caller falls back to the
-/// unoptimized indices rather than consuming half a table.
+/// Returns a cancellation error if the stop fires during candidate construction.
 fn build_candidates(
     pixel_oklab: &[OKLab],
     weights: &[f32],
@@ -186,7 +186,7 @@ fn build_candidates(
     initial_indices: &[u8],
     base_tolerance: f32,
     stop: &dyn enough::Stop,
-) -> Option<Candidates> {
+) -> crate::Result<Candidates> {
     let n = pixel_oklab.len();
     let mut indices = vec![[0u8; MAX_CANDIDATES]; n];
     let mut counts = vec![1u8; n];
@@ -199,9 +199,7 @@ fn build_candidates(
     const CANCEL_STRIDE: usize = 8192;
 
     for start in (0..n).step_by(CANCEL_STRIDE) {
-        if stop.should_stop() {
-            return None;
-        }
+        crate::error::check_stop(stop)?;
         for i in start..start.saturating_add(CANCEL_STRIDE).min(n) {
             let seed = initial_indices[i];
             indices[i][0] = seed;
@@ -236,7 +234,7 @@ fn build_candidates(
         }
     }
 
-    Some(Candidates { indices, counts })
+    Ok(Candidates { indices, counts })
 }
 
 // ── DP row optimization ──
@@ -627,7 +625,7 @@ pub(crate) fn optimize_rgb(
     _deflate_effort: u32,
     base_tolerance: f32,
     stop: &dyn enough::Stop,
-) -> Vec<u8> {
+) -> crate::Result<Vec<u8>> {
     let pixel_oklab = crate::simd::batch_srgb_to_oklab_vec(pixels);
 
     optimize_inner(
@@ -641,6 +639,7 @@ pub(crate) fn optimize_rgb(
         base_tolerance,
         stop,
     )
+    .at()
 }
 
 /// Joint deflate+quantization optimization for RGB with pre-computed OKLab.
@@ -655,7 +654,7 @@ pub(crate) fn optimize_rgb_with_labs(
     _deflate_effort: u32,
     base_tolerance: f32,
     stop: &dyn enough::Stop,
-) -> Vec<u8> {
+) -> crate::Result<Vec<u8>> {
     optimize_inner(
         pixel_oklab,
         width,
@@ -667,6 +666,7 @@ pub(crate) fn optimize_rgb_with_labs(
         base_tolerance,
         stop,
     )
+    .at()
 }
 
 /// Joint deflate+quantization optimization for RGBA with pre-computed OKLab.
@@ -681,7 +681,7 @@ pub(crate) fn optimize_rgba_with_labs(
     _deflate_effort: u32,
     base_tolerance: f32,
     stop: &dyn enough::Stop,
-) -> Vec<u8> {
+) -> crate::Result<Vec<u8>> {
     let transparent_index = palette.transparent_index();
 
     optimize_inner(
@@ -695,6 +695,7 @@ pub(crate) fn optimize_rgba_with_labs(
         base_tolerance,
         stop,
     )
+    .at()
 }
 
 /// Core single-pass optimization.
@@ -716,24 +717,21 @@ fn optimize_inner(
     transparent_index: Option<u8>,
     base_tolerance: f32,
     stop: &dyn enough::Stop,
-) -> Vec<u8> {
+) -> crate::Result<Vec<u8>> {
     let n_colors = palette.len();
     let bit_depth = select_bit_depth(n_colors);
     let row_bytes = packed_row_bytes(width, bit_depth);
     let filtered_row_size = row_bytes + 1;
 
-    // Build candidate sets. Cancelling here yields the unoptimized indices,
-    // which are already a valid image — this pass only ever trades bytes.
-    let Some(mut candidates) = build_candidates(
+    let mut candidates = build_candidates(
         pixel_oklab,
         weights,
         palette,
         initial_indices,
         base_tolerance,
         stop,
-    ) else {
-        return initial_indices.to_vec();
-    };
+    )
+    .at()?;
 
     // Pin transparent pixels to their index
     if let Some(ti) = transparent_index {
@@ -781,13 +779,8 @@ fn optimize_inner(
     let mut pending: Option<Pending> = None;
 
     for y in 0..height {
-        // Cooperative cancellation at the scanline boundary — never inside the
-        // per-pixel DP. Rows already committed keep their optimized indices;
-        // the rest keep their initial ones, and the pending-row resolve below
-        // still runs, so the returned indices are always a complete, valid image.
-        if stop.should_stop() {
-            break;
-        }
+        // Poll at the scanline boundary outside the per-pixel DP.
+        crate::error::check_stop(stop)?;
 
         // Compact predictor buffer to bound memory (keeps last 32KB window).
         // Skip when pending snapshots exist — they reference data that compact
@@ -1047,7 +1040,7 @@ fn optimize_inner(
     }
 
     let _ = committed_size; // used for size tracking, final value unused
-    optimized_indices
+    Ok(optimized_indices)
 }
 
 #[cfg(test)]
@@ -1167,15 +1160,15 @@ mod tests {
             7,
             0.01,
             &enough::Unstoppable,
-        );
+        )
+        .unwrap();
 
         assert_eq!(opt_indices.len(), width * height);
         for &idx in &opt_indices {
             assert!((idx as usize) < pal.len(), "invalid index {idx}");
         }
 
-        // An already-stopped token must short-circuit to the unoptimized
-        // indices — never a half-built candidate table.
+        // Cancellation during candidate construction aborts the DP.
         let cancelled = optimize_rgb(
             &pixels,
             width,
@@ -1187,10 +1180,10 @@ mod tests {
             0.01,
             &AlwaysStop,
         );
-        assert_eq!(
-            cancelled, indices,
-            "a stopped joint optimize must return the unoptimized indices unchanged"
-        );
+        assert!(matches!(
+            cancelled.unwrap_err().error(),
+            crate::QuantizeError::Cancelled(_)
+        ));
     }
 
     /// A [`enough::Stop`] that is already cancelled.
@@ -1253,7 +1246,8 @@ mod tests {
         let stop = CountingStop(core::sync::atomic::AtomicUsize::new(0));
         let out = optimize_rgb(
             &pixels, width, height, &weights, &pal, &indices, 7, 0.01, &stop,
-        );
+        )
+        .unwrap();
         assert_eq!(out.len(), width * height);
 
         // 1 poll for the (single-stride) candidate pass + 1 per scanline.

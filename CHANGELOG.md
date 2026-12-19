@@ -4,12 +4,21 @@
 
 ## [Unreleased]
 
-### QUEUED BREAKING CHANGES
+## [0.2.0]
 
-None.
+### Breaking changes
+
+- Fallible quantization, palette construction, and remapping return
+  `zenquant::Result<T>` with `whereat::At<QuantizeError>` as the error.
+  `DispatchError::error` carries the same traced error. Use `error.error()`
+  to match the underlying variant or `error.decompose()` to take ownership of
+  the error and trace. `DispatchError` loses the `UnwindSafe` and
+  `RefUnwindSafe` auto traits.
 
 ### Fixed
 
+- A stop observed during palette refinement, dithering, or scanline optimization
+  aborts the operation and records the cancellation site in the error trace.
 - Use fused OKLab conversion and palette distances across CPU tiers. WebAssembly
   checks whether relaxed multiply-add fuses once, then selects the hardware or
   software path before each batch. This can change palette bytes.

@@ -1,4 +1,26 @@
 use thiserror::Error;
+use whereat::At;
+
+/// The result of a quantization operation with a location-traced error.
+pub type Result<T> = core::result::Result<T, At<QuantizeError>>;
+
+#[inline]
+#[track_caller]
+pub(crate) fn check_stop(stop: &dyn enough::Stop) -> Result<()> {
+    if let Err(reason) = stop.check() {
+        return Err(cancelled_at(reason));
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn cancelled_at(reason: enough::StopReason) -> At<QuantizeError> {
+    At::wrap(QuantizeError::Cancelled(reason))
+        .set_crate_info(crate::at_crate_info())
+        .at()
+}
 
 /// Error returned from palette quantization operations.
 #[derive(Debug, Clone, Error)]

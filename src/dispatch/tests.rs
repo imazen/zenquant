@@ -171,9 +171,16 @@ fn quality_floor_failure_retains_actual_dispatch_but_early_error_does_not() {
     let failure =
         crate::quantize_rgba_with_dispatch(&p, 16, 8, &c, &enough::Unstoppable).unwrap_err();
     assert!(matches!(
-        failure.error,
+        failure.error.error(),
         crate::QuantizeError::QualityNotMet { .. }
     ));
+    assert!(failure.error.frames().next().is_some());
+    assert!(format!("{:?}", failure.error).contains("check quantization quality floor"));
+    assert!(
+        core::error::Error::source(&failure)
+            .and_then(|source| source.downcast_ref::<crate::QuantizeError>())
+            .is_some()
+    );
     let report = failure.dispatch.unwrap();
     assert!(report.metric && report.dither_used && !report.joint_used);
     assert!(

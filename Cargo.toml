@@ -1,6 +1,6 @@
 [package]
 name = "zenquant"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 license = "AGPL-3.0-only OR LicenseRef-Imazen-Commercial"
@@ -24,6 +24,7 @@ archmage = { version = "0.9.33", default-features = false, features = ["macros"]
 magetypes = { version = "0.9.33", default-features = false }
 magemath = { version = "0.1.1", default-features = false }
 enough = { version = "0.4.5", default-features = false }
+whereat = { version = "0.1.5", default-features = false }
 # zennode = { path = "../zennode/zennode", default-features = false, features = ["derive"], optional = true }
 # zenflate is no longer needed — joint uses a vendored LZ77 predictor
 # zenflate = { path = "../zenflate", optional = true, default-features = false, features = ["alloc"] }
@@ -55,7 +56,7 @@ zenpng = { default-features = false, version = "0.1.4" }
 
 [features]
 default = ["std"]
-std = ["linear-srgb/std", "archmage/std", "magetypes/std"]
+std = ["linear-srgb/std", "archmage/std", "magetypes/std", "whereat/std"]
 # zennode = ["dep:zennode"]
 # Joint deflate+quantization optimization for PNG.
 # Uses a vendored LZ77 predictor — no external dependency.

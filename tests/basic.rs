@@ -110,11 +110,15 @@ fn error_zero_dimension() {
     let config = QuantizeConfig::new(OutputFormat::Png);
 
     assert!(matches!(
-        zenquant::quantize(&pixels, 0, 1, &config),
+        zenquant::quantize(&pixels, 0, 1, &config)
+            .as_ref()
+            .map_err(whereat::At::error),
         Err(QuantizeError::ZeroDimension)
     ));
     assert!(matches!(
-        zenquant::quantize(&pixels, 1, 0, &config),
+        zenquant::quantize(&pixels, 1, 0, &config)
+            .as_ref()
+            .map_err(whereat::At::error),
         Err(QuantizeError::ZeroDimension)
     ));
 }
@@ -125,7 +129,9 @@ fn error_dimension_mismatch() {
     let config = QuantizeConfig::new(OutputFormat::Png);
 
     assert!(matches!(
-        zenquant::quantize(&pixels, 4, 4, &config),
+        zenquant::quantize(&pixels, 4, 4, &config)
+            .as_ref()
+            .map_err(whereat::At::error),
         Err(QuantizeError::DimensionMismatch { .. })
     ));
 }
@@ -139,7 +145,9 @@ fn error_invalid_max_colors() {
             2,
             2,
             &QuantizeConfig::new(OutputFormat::Png).with_max_colors(1)
-        ),
+        )
+        .as_ref()
+        .map_err(whereat::At::error),
         Err(QuantizeError::InvalidMaxColors(1))
     ));
     assert!(matches!(
@@ -148,7 +156,9 @@ fn error_invalid_max_colors() {
             2,
             2,
             &QuantizeConfig::new(OutputFormat::Png).with_max_colors(257)
-        ),
+        )
+        .as_ref()
+        .map_err(whereat::At::error),
         Err(QuantizeError::InvalidMaxColors(257))
     ));
 }
