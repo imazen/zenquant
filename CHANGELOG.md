@@ -8,6 +8,12 @@
 
 None.
 
+### Fixed
+
+- Use fused OKLab conversion and palette distances across CPU tiers. WebAssembly
+  checks whether relaxed multiply-add fuses once, then selects the hardware or
+  software path before each batch. This can change palette bytes.
+
 ## [0.1.4] - 2026-12-09
 
 ### Added
