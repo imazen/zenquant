@@ -73,6 +73,10 @@ name = "profile_steps"
 required-features = ["_dev"]
 
 [[example]]
+name = "palette_tier_parity"
+required-features = ["std", "_dev"]
+
+[[example]]
 name = "hist_debug"
 required-features = ["_dev"]
 

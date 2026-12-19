@@ -50,3 +50,38 @@ above ratio one. This is evidence for these generated cells, not a universal
 throughput guarantee or an optimization claim. The plain macro expansion
 contains no reporting statements; an earlier generic-return prototype was
 replaced after its tiny-input cost probe detected a difference.
+
+## CPU kernel parity
+
+On zenquant 0.1.4, AVX2 and scalar dispatch produced different shared GIF
+palettes for the same generated 193×137 RGBA image at `Quality::Best`. Run
+`cargo run --release --example palette_tier_parity --features _dev` on an
+x86-64-v3 host. The example builds both palettes in the same `std` executable
+and fails if their entries differ. The original run found 218 differing entries.
+
+The first divergence is in sRGB-to-OKLab conversion. The AVX2 converter
+uses right-associated fused multiply-add chains for both matrices and
+`cbrt_midp` for the LMS cube roots. The scalar converter evaluates the
+matrices left to right with separate multiply and add operations and uses
+the scalar cube root. Both read the same sRGB lookup table.
+
+The following substitutions were tested in a diagnostic build against the
+unchanged scalar path. All other stages kept their normal AVX2 dispatch.
+
+| AVX2 conversion variant | Different OKLab components | Different palette entries |
+| --- | ---: | ---: |
+| Original | 64,105 | 218 |
+| Unfused matrices, original grouping | 59,957 | 1 |
+| Scalar cube root only | 57,310 | 219 |
+| Unfused matrices and scalar cube root, original grouping | 47,183 | 223 |
+| Unfused matrices and scalar cube root, scalar grouping | 0 | 0 |
+
+FMA accounts for most of the palette mismatch in this fixture. Matching
+the scalar cube root and matrix grouping as well gave exact agreement.
+Palette training makes discrete choices, so fewer differing OKLab components
+can still lead to more differing palette entries. Replacing only the batch
+OKLab converter with the scalar converter also produced the same palette.
+
+In zengif's three-frame check, matching the selected CPU kernel produced
+byte-identical output across `std` and alloc-only builds. The palette
+divergence occurs before zengif's shared-palette RMSE square root.
