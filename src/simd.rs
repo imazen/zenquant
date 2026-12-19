@@ -8,10 +8,61 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use archmage::incant;
+use magemath::{SimdMath, cbrtf::CbrtfOptions};
 use magetypes::simd::backends::F32x8Convert;
 use magetypes::simd::generic::f32x8;
 
-use crate::oklab::{OKLab, srgb_to_oklab};
+use crate::oklab::OKLab;
+
+// The LMS rows use nonnegative coefficients summing to about one. An
+// 8-bit sRGB LUT value is either zero or normal, so no subnormals enter.
+const OKLAB_ROOT: CbrtfOptions = CbrtfOptions::new()
+    .input_range(0.0, 1.01)
+    .reject_subnormals()
+    .assume_in_bounds()
+    .caller();
+
+#[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+fn relaxed_madd_fuses(token: archmage::Wasm128Token) -> bool {
+    use archmage::{SimdToken, Wasm128RelaxedToken};
+    use core::{
+        hint::black_box,
+        sync::atomic::{AtomicU8, Ordering},
+    };
+    use magetypes::simd::generic::f32x4;
+
+    // The engine's rounding choice is fixed per operator. Check admission
+    // outside the loops, including when testable dispatch disables the token.
+    // 0 = untested, 1 = rounds twice, 2 = fuses.
+    static FUSION: AtomicU8 = AtomicU8::new(0);
+    if Wasm128RelaxedToken::summon().is_none() {
+        return false;
+    }
+    match FUSION.load(Ordering::Relaxed) {
+        0 => {
+            // (1 + 2^-12)^2 - (1 + 2^-11) is 2^-24 if fused, 0 otherwise.
+            let x = f32x4::splat_t(token, black_box(1.0 + 1.0 / 4096.0));
+            let c = f32x4::splat_t(token, black_box(-(1.0 + 1.0 / 2048.0)));
+            let fused = x.mul_add_relaxed(x, c).to_array()[0] == 1.0 / 16_777_216.0;
+            FUSION.store(if fused { 2 } else { 1 }, Ordering::Relaxed);
+            fused
+        }
+        state => state == 2,
+    }
+}
+
+#[inline(always)]
+fn fused_madd<T: F32x8Convert, const RELAXED_FUSES: bool>(
+    a: f32x8<T>,
+    b: f32x8<T>,
+    c: f32x8<T>,
+) -> f32x8<T> {
+    if RELAXED_FUSES {
+        a.mul_add_relaxed(b, c)
+    } else {
+        a.mul_add_fused(b, c)
+    }
+}
 
 // ============================================================================
 // Batch sRGB → OKLab conversion
@@ -19,8 +70,8 @@ use crate::oklab::{OKLab, srgb_to_oklab};
 
 /// Convert a slice of sRGB pixels to OKLab, writing `[L, a, b]` triples.
 ///
-/// Uses SIMD (AVX2+FMA or NEON) to process 8 pixels at a time. Remainder
-/// pixels fall back to scalar conversion.
+/// Uses batches of eight lanes, including the padded tail, with one rounding
+/// per multiply-add on every backend.
 pub(crate) fn batch_srgb_to_oklab(pixels: &[rgb::RGB<u8>], out: &mut [[f32; 3]]) {
     assert_eq!(pixels.len(), out.len());
     incant!(
@@ -29,9 +80,7 @@ pub(crate) fn batch_srgb_to_oklab(pixels: &[rgb::RGB<u8>], out: &mut [[f32; 3]])
     );
 }
 
-/// Fast batch conversion — on SIMD builds this is the same as `batch_srgb_to_oklab`
-/// since the SIMD path already uses `cbrt_midp()`. On scalar builds this uses
-/// `fast_cbrt` instead of `f32::cbrt`.
+/// Batch conversion for the fast dither path shares the same OKLab kernel.
 pub(crate) fn batch_srgb_to_oklab_fast(pixels: &[rgb::RGB<u8>], out: &mut [[f32; 3]]) {
     batch_srgb_to_oklab(pixels, out);
 }
@@ -54,7 +103,7 @@ fn batch_srgb_to_oklab_dispatch_v3(
     pixels: &[rgb::RGB<u8>],
     out: &mut [[f32; 3]],
 ) {
-    batch_srgb_to_oklab_generic(token, pixels, out);
+    batch_srgb_to_oklab_generic::<_, false>(token, pixels, out);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -64,7 +113,7 @@ fn batch_srgb_to_oklab_dispatch_neon(
     pixels: &[rgb::RGB<u8>],
     out: &mut [[f32; 3]],
 ) {
-    batch_srgb_to_oklab_generic(token, pixels, out);
+    batch_srgb_to_oklab_generic::<_, false>(token, pixels, out);
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -74,24 +123,31 @@ fn batch_srgb_to_oklab_dispatch_wasm128(
     pixels: &[rgb::RGB<u8>],
     out: &mut [[f32; 3]],
 ) {
-    batch_srgb_to_oklab_generic(token, pixels, out);
+    #[cfg(target_feature = "relaxed-simd")]
+    {
+        if relaxed_madd_fuses(token) {
+            batch_srgb_to_oklab_generic::<_, true>(token, pixels, out);
+        } else {
+            // The scalar backend uses software FMA without another probe.
+            batch_srgb_to_oklab_dispatch_scalar(archmage::ScalarToken, pixels, out);
+        }
+    }
+    #[cfg(not(target_feature = "relaxed-simd"))]
+    batch_srgb_to_oklab_generic::<_, false>(token, pixels, out);
 }
 
 fn batch_srgb_to_oklab_dispatch_scalar(
-    _token: archmage::ScalarToken,
+    token: archmage::ScalarToken,
     pixels: &[rgb::RGB<u8>],
     out: &mut [[f32; 3]],
 ) {
-    for (px, o) in pixels.iter().zip(out.iter_mut()) {
-        let lab = srgb_to_oklab(px.r, px.g, px.b);
-        *o = [lab.l, lab.a, lab.b];
-    }
+    batch_srgb_to_oklab_generic::<_, false>(token, pixels, out);
 }
 
 // --- Generic SIMD implementation ---
 
 #[inline(always)]
-fn batch_srgb_to_oklab_generic<T: F32x8Convert>(
+fn batch_srgb_to_oklab_generic<T: F32x8Convert, const RELAXED_FUSES: bool>(
     token: T,
     pixels: &[rgb::RGB<u8>],
     out: &mut [[f32; 3]],
@@ -113,7 +169,8 @@ fn batch_srgb_to_oklab_generic<T: F32x8Convert>(
             lin_b[i] = linear_srgb::default::srgb_u8_to_linear(px.b);
         }
 
-        let (l_out, a_out, b_out) = srgb_to_oklab_8x(token, lin_r, lin_g, lin_b);
+        let (l_out, a_out, b_out) =
+            srgb_to_oklab_8x::<_, RELAXED_FUSES>(token, lin_r, lin_g, lin_b);
 
         for i in 0..8 {
             out[base + i] = [l_out[i], a_out[i], b_out[i]];
@@ -132,7 +189,8 @@ fn batch_srgb_to_oklab_generic<T: F32x8Convert>(
             lin_g[i] = linear_srgb::default::srgb_u8_to_linear(px.g);
             lin_b[i] = linear_srgb::default::srgb_u8_to_linear(px.b);
         }
-        let (l_out, a_out, b_out) = srgb_to_oklab_8x(token, lin_r, lin_g, lin_b);
+        let (l_out, a_out, b_out) =
+            srgb_to_oklab_8x::<_, RELAXED_FUSES>(token, lin_r, lin_g, lin_b);
         for i in 0..remainder {
             out[base + i] = [l_out[i], a_out[i], b_out[i]];
         }
@@ -142,10 +200,10 @@ fn batch_srgb_to_oklab_generic<T: F32x8Convert>(
 /// SIMD OKLab conversion for 8 pixels at once.
 ///
 /// Takes linearized R, G, B arrays (8 values each), returns L, a, b arrays.
-/// Uses FMA chains for M1 and M2 matrix multiplies, `cbrt_midp()` for cube root.
+/// Uses fused M1 and M2 matrices and the same cube-root graph on every backend.
 #[inline(always)]
 #[allow(clippy::excessive_precision)]
-fn srgb_to_oklab_8x<T: F32x8Convert>(
+fn srgb_to_oklab_8x<T: F32x8Convert, const RELAXED_FUSES: bool>(
     token: T,
     lin_r: [f32; 8],
     lin_g: [f32; 8],
@@ -155,45 +213,33 @@ fn srgb_to_oklab_8x<T: F32x8Convert>(
     let g = f32x8::from_array_t(token, lin_g);
     let b = f32x8::from_array_t(token, lin_b);
 
-    // M1: linear sRGB → LMS (Ottosson's matrix)
-    // Each row: FMA chain = coeff0*r + (coeff1*g + coeff2*b)
-    let lms_l = f32x8::splat_t(token, 0.4122214708).mul_add_relaxed(
-        r,
-        f32x8::splat_t(token, 0.5363325363)
-            .mul_add_relaxed(g, f32x8::splat_t(token, 0.0514459929) * b),
-    );
-    let lms_m = f32x8::splat_t(token, 0.2119034982).mul_add_relaxed(
-        r,
-        f32x8::splat_t(token, 0.6806995451)
-            .mul_add_relaxed(g, f32x8::splat_t(token, 0.1073969566) * b),
-    );
-    let lms_s = f32x8::splat_t(token, 0.0883024619).mul_add_relaxed(
-        r,
-        f32x8::splat_t(token, 0.2817188376)
-            .mul_add_relaxed(g, f32x8::splat_t(token, 0.6299787005) * b),
-    );
+    let dot = |x, y, z, a, b, c| {
+        fused_madd::<_, RELAXED_FUSES>(
+            f32x8::splat_t(token, a),
+            x,
+            fused_madd::<_, RELAXED_FUSES>(
+                f32x8::splat_t(token, b),
+                y,
+                f32x8::splat_t(token, c) * z,
+            ),
+        )
+    };
+    let cube_root = |value: f32x8<T>| {
+        if RELAXED_FUSES {
+            value.cbrt::<{ OKLAB_ROOT.backend_dependent().bits() }>()
+        } else {
+            value.cbrt::<{ OKLAB_ROOT.bits() }>()
+        }
+    };
 
-    // Cube root (~3 ULP precision, sufficient for perceptual color)
-    let l_ = lms_l.cbrt_midp();
-    let m_ = lms_m.cbrt_midp();
-    let s_ = lms_s.cbrt_midp();
+    // Linear sRGB to LMS, then LMS^(1/3) to OKLab.
+    let l = cube_root(dot(r, g, b, 0.4122214708, 0.5363325363, 0.0514459929));
+    let m = cube_root(dot(r, g, b, 0.2119034982, 0.6806995451, 0.1073969566));
+    let s = cube_root(dot(r, g, b, 0.0883024619, 0.2817188376, 0.6299787005));
 
-    // M2: LMS^(1/3) → OKLab (Ottosson's matrix)
-    let ok_l = f32x8::splat_t(token, 0.2104542553).mul_add_relaxed(
-        l_,
-        f32x8::splat_t(token, 0.7936177850)
-            .mul_add_relaxed(m_, f32x8::splat_t(token, -0.0040720468) * s_),
-    );
-    let ok_a = f32x8::splat_t(token, 1.9779984951).mul_add_relaxed(
-        l_,
-        f32x8::splat_t(token, -2.4285922050)
-            .mul_add_relaxed(m_, f32x8::splat_t(token, 0.4505937099) * s_),
-    );
-    let ok_b = f32x8::splat_t(token, 0.0259040371).mul_add_relaxed(
-        l_,
-        f32x8::splat_t(token, 0.7827717662)
-            .mul_add_relaxed(m_, f32x8::splat_t(token, -0.8086757660) * s_),
-    );
+    let ok_l = dot(l, m, s, 0.2104542553, 0.7936177850, -0.0040720468);
+    let ok_a = dot(l, m, s, 1.9779984951, -2.4285922050, 0.4505937099);
+    let ok_b = dot(l, m, s, 0.0259040371, 0.7827717662, -0.8086757660);
 
     (ok_l.to_array(), ok_a.to_array(), ok_b.to_array())
 }
@@ -327,7 +373,7 @@ impl PaletteSimd {
 #[cfg(all(any(feature = "_dev", test), target_arch = "x86_64"))]
 #[archmage::arcane]
 fn palette_nearest_dispatch_v3(token: archmage::X64V3Token, pal: &PaletteSimd, color: OKLab) -> u8 {
-    palette_nearest_generic(token, pal, color)
+    palette_nearest_generic::<_, false>(token, pal, color)
 }
 
 /// Smallest palette at which the NEON tier is measured to BEAT the scalar tier.
@@ -369,9 +415,9 @@ fn palette_nearest_dispatch_neon(
     color: OKLab,
 ) -> u8 {
     if pal.num_entries < NEON_MIN_PALETTE_ENTRIES {
-        return palette_nearest_generic(archmage::ScalarToken, pal, color);
+        return palette_nearest_generic::<_, false>(archmage::ScalarToken, pal, color);
     }
-    palette_nearest_generic(token, pal, color)
+    palette_nearest_generic::<_, false>(token, pal, color)
 }
 
 #[cfg(all(any(feature = "_dev", test), target_arch = "wasm32"))]
@@ -381,7 +427,16 @@ fn palette_nearest_dispatch_wasm128(
     pal: &PaletteSimd,
     color: OKLab,
 ) -> u8 {
-    palette_nearest_generic(token, pal, color)
+    #[cfg(target_feature = "relaxed-simd")]
+    {
+        if relaxed_madd_fuses(token) {
+            palette_nearest_generic::<_, true>(token, pal, color)
+        } else {
+            palette_nearest_dispatch_scalar(archmage::ScalarToken, pal, color)
+        }
+    }
+    #[cfg(not(target_feature = "relaxed-simd"))]
+    palette_nearest_generic::<_, false>(token, pal, color)
 }
 
 #[cfg(any(feature = "_dev", test))]
@@ -390,7 +445,7 @@ fn palette_nearest_dispatch_scalar(
     pal: &PaletteSimd,
     color: OKLab,
 ) -> u8 {
-    palette_nearest_generic(token, pal, color)
+    palette_nearest_generic::<_, false>(token, pal, color)
 }
 
 // --- Batch nearest entry points (one dispatch per batch) ---
@@ -403,9 +458,7 @@ fn palette_nearest_batch_dispatch_v3(
     labs: &[OKLab],
     out: &mut [u8],
 ) {
-    for (&color, o) in labs.iter().zip(out.iter_mut()) {
-        *o = palette_nearest_generic(token, pal, color);
-    }
+    palette_nearest_batch::<_, false>(token, pal, labs, out);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -417,14 +470,10 @@ fn palette_nearest_batch_dispatch_neon(
     out: &mut [u8],
 ) {
     if pal.num_entries < NEON_MIN_PALETTE_ENTRIES {
-        for (&color, o) in labs.iter().zip(out.iter_mut()) {
-            *o = palette_nearest_generic(archmage::ScalarToken, pal, color);
-        }
+        palette_nearest_batch_dispatch_scalar(archmage::ScalarToken, pal, labs, out);
         return;
     }
-    for (&color, o) in labs.iter().zip(out.iter_mut()) {
-        *o = palette_nearest_generic(token, pal, color);
-    }
+    palette_nearest_batch::<_, false>(token, pal, labs, out);
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -435,9 +484,16 @@ fn palette_nearest_batch_dispatch_wasm128(
     labs: &[OKLab],
     out: &mut [u8],
 ) {
-    for (&color, o) in labs.iter().zip(out.iter_mut()) {
-        *o = palette_nearest_generic(token, pal, color);
+    #[cfg(target_feature = "relaxed-simd")]
+    {
+        if relaxed_madd_fuses(token) {
+            palette_nearest_batch::<_, true>(token, pal, labs, out);
+        } else {
+            palette_nearest_batch_dispatch_scalar(archmage::ScalarToken, pal, labs, out);
+        }
     }
+    #[cfg(not(target_feature = "relaxed-simd"))]
+    palette_nearest_batch::<_, false>(token, pal, labs, out);
 }
 
 fn palette_nearest_batch_dispatch_scalar(
@@ -446,8 +502,18 @@ fn palette_nearest_batch_dispatch_scalar(
     labs: &[OKLab],
     out: &mut [u8],
 ) {
+    palette_nearest_batch::<_, false>(token, pal, labs, out);
+}
+
+#[inline(always)]
+fn palette_nearest_batch<T: F32x8Convert, const RELAXED_FUSES: bool>(
+    token: T,
+    pal: &PaletteSimd,
+    labs: &[OKLab],
+    out: &mut [u8],
+) {
     for (&color, o) in labs.iter().zip(out.iter_mut()) {
-        *o = palette_nearest_generic(token, pal, color);
+        *o = palette_nearest_generic::<_, RELAXED_FUSES>(token, pal, color);
     }
 }
 
@@ -474,7 +540,11 @@ fn palette_nearest_batch_dispatch_scalar(
 ///    That is what made the old `idx < pal.num_entries` guard removable rather
 ///    than something to reproduce.
 #[inline(always)]
-fn palette_nearest_generic<T: F32x8Convert>(token: T, pal: &PaletteSimd, color: OKLab) -> u8 {
+fn palette_nearest_generic<T: F32x8Convert, const RELAXED_FUSES: bool>(
+    token: T,
+    pal: &PaletteSimd,
+    color: OKLab,
+) -> u8 {
     let ql = f32x8::splat_t(token, color.l);
     let qa = f32x8::splat_t(token, color.a);
     let qb = f32x8::splat_t(token, color.b);
@@ -502,7 +572,8 @@ fn palette_nearest_generic<T: F32x8Convert>(token: T, pal: &PaletteSimd, color: 
         let dl = ql - pl;
         let da = qa - pa;
         let db = qb - pb;
-        let dist = dl.mul_add_relaxed(dl, da.mul_add_relaxed(da, db * db));
+        let dist =
+            fused_madd::<_, RELAXED_FUSES>(dl, dl, fused_madd::<_, RELAXED_FUSES>(da, da, db * db));
 
         let improves = dist.simd_lt(best_d);
         best_i = f32x8::blend(improves, idx, best_i);
@@ -536,6 +607,21 @@ mod tests {
     use super::*;
     use crate::oklab;
     use crate::palette::{Palette, PaletteSortStrategy};
+
+    #[test]
+    fn batch_conversion_matches_scalar_bits() {
+        let pixels: Vec<_> = (0..33)
+            .map(|i| rgb::RGB::new((7 * i) as u8, (13 * i) as u8, (19 * i) as u8))
+            .collect();
+        let mut actual = [[0.0; 3]; 33];
+        let mut scalar = [[0.0; 3]; 33];
+        batch_srgb_to_oklab(&pixels, &mut actual);
+        batch_srgb_to_oklab_dispatch_scalar(archmage::ScalarToken, &pixels, &mut scalar);
+        assert_eq!(
+            actual.map(|pixel| pixel.map(f32::to_bits)),
+            scalar.map(|pixel| pixel.map(f32::to_bits)),
+        );
+    }
 
     #[test]
     fn batch_conversion_black_white_primaries() {
@@ -780,8 +866,9 @@ mod tier_equality_tests {
                     },
                 ];
                 for c in probes {
-                    let via_neon = palette_nearest_generic(neon, &pal, c);
-                    let via_scalar = palette_nearest_generic(archmage::ScalarToken, &pal, c);
+                    let via_neon = palette_nearest_generic::<_, false>(neon, &pal, c);
+                    let via_scalar =
+                        palette_nearest_generic::<_, false>(archmage::ScalarToken, &pal, c);
                     assert_eq!(
                         via_neon, via_scalar,
                         "backend disagreement at n={n} for {c:?}"

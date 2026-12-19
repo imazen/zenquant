@@ -53,13 +53,12 @@ replaced after its tiny-input cost probe detected a difference.
 
 ## CPU kernel parity
 
-On zenquant 0.1.4, AVX2 and scalar dispatch produced different shared GIF
-palettes for the same generated 193×137 RGBA image at `Quality::Best`. Run
-`cargo run --release --example palette_tier_parity --features _dev` on an
-x86-64-v3 host. The example builds both palettes in the same `std` executable
-and fails if their entries differ. The original run found 218 differing entries.
+Run `cargo run --release --example palette_tier_parity --features _dev` on an
+x86-64-v3 host to compare the palette and remapped indices for a generated
+193×137 RGBA image at `Quality::Best` in one `std` executable. On zenquant
+0.1.4 the original palette check found 218 differing entries.
 
-The first divergence is in sRGB-to-OKLab conversion. The AVX2 converter
+The first divergence was in sRGB-to-OKLab conversion. The 0.1.4 AVX2 converter
 uses right-associated fused multiply-add chains for both matrices and
 `cbrt_midp` for the LMS cube roots. The scalar converter evaluates the
 matrices left to right with separate multiply and add operations and uses
@@ -85,3 +84,9 @@ OKLab converter with the scalar converter also produced the same palette.
 In zengif's three-frame check, matching the selected CPU kernel produced
 byte-identical output across `std` and alloc-only builds. The palette
 divergence occurs before zengif's shared-palette RMSE square root.
+
+The kernels now use the same fused evaluation order, a bit-exact cube-root
+graph, and fused palette distances. With relaxed Wasm SIMD enabled, the
+runtime rounding probe is cached. Each conversion or palette-search batch
+chooses its fused implementation before entering the loop. Engines that
+fuse use relaxed SIMD, while engines that round twice use software fusion.
