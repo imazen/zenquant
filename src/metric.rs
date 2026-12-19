@@ -9,6 +9,7 @@
 extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
+use whereat::ResultAtExt;
 
 #[allow(unused_imports)]
 use num_traits::Float;
@@ -155,8 +156,7 @@ impl MpeAccumulator {
 
             // Variance of original L: E[L²] - E[L]²
             let orig_l_mean = self.orig_l_sum[bi] / count;
-            let orig_l_var =
-                ((self.orig_l2_sum[bi] / count) - orig_l_mean * orig_l_mean).max(0.0);
+            let orig_l_var = ((self.orig_l2_sum[bi] / count) - orig_l_mean * orig_l_mean).max(0.0);
 
             // Variance of quantized L
             let quant_l_mean = self.quant_l_sum[bi] / count;
@@ -216,24 +216,45 @@ pub fn compute_mpe(
     height: usize,
     weights: Option<&[f32]>,
 ) -> MpeResult {
+    compute_mpe_with_stop(
+        pixels,
+        palette,
+        indices,
+        width,
+        height,
+        weights,
+        &enough::Unstoppable,
+    )
+    .expect("Unstoppable cannot cancel")
+}
+
+pub(crate) fn compute_mpe_with_stop(
+    pixels: &[rgb::RGB<u8>],
+    palette: &[[u8; 3]],
+    indices: &[u8],
+    width: usize,
+    height: usize,
+    weights: Option<&[f32]>,
+    stop: &dyn enough::Stop,
+) -> crate::Result<MpeResult> {
     // Validate input shapes — return a perfect-score result rather than panic on
     // mismatch. Released code previously relied on `debug_assert_eq` which is a
     // no-op in release builds; an out-of-range index would then OOB-panic when
     // indexing `palette[idx as usize]`.
     let expected = match width.checked_mul(height) {
         Some(n) => n,
-        None => return MpeResult::zero(width, height),
+        None => return Ok(MpeResult::zero(width, height)),
     };
     if pixels.len() != expected || indices.len() != expected {
-        return MpeResult::zero(width, height);
+        return Ok(MpeResult::zero(width, height));
     }
     if let Some(ws) = weights
         && ws.len() != expected
     {
-        return MpeResult::zero(width, height);
+        return Ok(MpeResult::zero(width, height));
     }
     if palette.is_empty() {
-        return MpeResult::zero(width, height);
+        return Ok(MpeResult::zero(width, height));
     }
 
     // Auto-compute masking weights when none provided
@@ -241,7 +262,8 @@ pub fn compute_mpe(
     let w_slice: &[f32] = match weights {
         Some(ws) => ws,
         None => {
-            auto_weights = masking::compute_masking_weights(pixels, width, height);
+            auto_weights =
+                masking::compute_masking_weights_with_stop(pixels, width, height, stop).at()?;
             &auto_weights
         }
     };
@@ -250,6 +272,9 @@ pub fn compute_mpe(
     let pal_last = palette.len() - 1;
 
     for (i, (pixel, &idx)) in pixels.iter().zip(indices.iter()).enumerate() {
+        if i % crate::CANCEL_STRIDE == 0 {
+            crate::error::check_stop(stop)?;
+        }
         let orig = srgb_to_oklab(pixel.r, pixel.g, pixel.b);
         // Clamp out-of-range indices to the last palette entry rather than
         // panicking. Indices beyond the palette are caller-API misuse, not
@@ -260,7 +285,29 @@ pub fn compute_mpe(
         acc.accumulate(i, orig, quant, w_slice[i]);
     }
 
-    acc.finalize()
+    crate::error::check_stop(stop)?;
+    Ok(acc.finalize())
+}
+
+/// Measure final assignments in the same OKLab space used for dithering.
+pub(crate) fn compute_rgb_from_labs(
+    labs: &[OKLab],
+    palette_labs: &[OKLab],
+    indices: &[u8],
+    width: usize,
+    height: usize,
+    weights: &[f32],
+    stop: &dyn enough::Stop,
+) -> crate::Result<MpeResult> {
+    let mut acc = MpeAccumulator::new(width, height);
+    for (i, ((&lab, &index), &weight)) in labs.iter().zip(indices).zip(weights).enumerate() {
+        if i % crate::CANCEL_STRIDE == 0 {
+            crate::error::check_stop(stop)?;
+        }
+        acc.accumulate(i, lab, palette_labs[usize::from(index)], weight);
+    }
+    crate::error::check_stop(stop)?;
+    Ok(acc.finalize())
 }
 
 /// Compute MPE from original RGBA pixels and a quantized result.
@@ -276,20 +323,41 @@ pub fn compute_mpe_rgba(
     height: usize,
     weights: Option<&[f32]>,
 ) -> MpeResult {
+    compute_mpe_rgba_with_stop(
+        pixels,
+        palette,
+        indices,
+        width,
+        height,
+        weights,
+        &enough::Unstoppable,
+    )
+    .expect("Unstoppable cannot cancel")
+}
+
+pub(crate) fn compute_mpe_rgba_with_stop(
+    pixels: &[rgb::RGBA<u8>],
+    palette: &[[u8; 4]],
+    indices: &[u8],
+    width: usize,
+    height: usize,
+    weights: Option<&[f32]>,
+    stop: &dyn enough::Stop,
+) -> crate::Result<MpeResult> {
     let expected = match width.checked_mul(height) {
         Some(n) => n,
-        None => return MpeResult::zero(width, height),
+        None => return Ok(MpeResult::zero(width, height)),
     };
     if pixels.len() != expected || indices.len() != expected {
-        return MpeResult::zero(width, height);
+        return Ok(MpeResult::zero(width, height));
     }
     if let Some(ws) = weights
         && ws.len() != expected
     {
-        return MpeResult::zero(width, height);
+        return Ok(MpeResult::zero(width, height));
     }
     if palette.is_empty() {
-        return MpeResult::zero(width, height);
+        return Ok(MpeResult::zero(width, height));
     }
 
     let default_weight = 1.0f32;
@@ -297,6 +365,9 @@ pub fn compute_mpe_rgba(
     let pal_last = palette.len() - 1;
 
     for (i, (pixel, &idx)) in pixels.iter().zip(indices.iter()).enumerate() {
+        if i % crate::CANCEL_STRIDE == 0 {
+            crate::error::check_stop(stop)?;
+        }
         let x = i % width;
         let y = i / width;
 
@@ -311,7 +382,8 @@ pub fn compute_mpe_rgba(
         acc.accumulate(i, orig, quant, w);
     }
 
-    acc.finalize()
+    crate::error::check_stop(stop)?;
+    Ok(acc.finalize())
 }
 
 /// Get checkerboard background color for a pixel position.
@@ -339,9 +411,15 @@ fn composite_over_bg(r: u8, g: u8, b: u8, a: u8, bg: u8) -> OKLab {
     let inv_alpha = 1.0 - alpha;
     let bg_f = bg as f32;
 
-    let cr = (r as f32 * alpha + bg_f * inv_alpha).round().clamp(0.0, 255.0) as u8;
-    let cg = (g as f32 * alpha + bg_f * inv_alpha).round().clamp(0.0, 255.0) as u8;
-    let cb = (b as f32 * alpha + bg_f * inv_alpha).round().clamp(0.0, 255.0) as u8;
+    let cr = (r as f32 * alpha + bg_f * inv_alpha)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let cg = (g as f32 * alpha + bg_f * inv_alpha)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    let cb = (b as f32 * alpha + bg_f * inv_alpha)
+        .round()
+        .clamp(0.0, 255.0) as u8;
 
     srgb_to_oklab(cr, cg, cb)
 }
@@ -726,7 +804,10 @@ mod tests {
     fn butteraugli_estimate_finite() {
         let pixels = make_gradient(8, 8);
         let palette = [[0, 0, 0], [255, 255, 255]];
-        let indices: Vec<u8> = pixels.iter().map(|p| if p.r < 128 { 0 } else { 1 }).collect();
+        let indices: Vec<u8> = pixels
+            .iter()
+            .map(|p| if p.r < 128 { 0 } else { 1 })
+            .collect();
 
         let result = compute_mpe(&pixels, &palette, &indices, 8, 8, None);
         assert!(result.butteraugli_estimate.is_finite());
@@ -851,5 +932,4 @@ mod tests {
             "expected {expected}, got {mink}"
         );
     }
-
 }

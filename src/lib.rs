@@ -33,6 +33,10 @@
 //!   a single palette from multiple frames, then [`QuantizeResult::remap`]
 //!   maps each frame against it.
 //! - **`no_std` + `alloc`**: always `no_std`; works in WASM and embedded contexts.
+//!
+//! Fallible operations return [`Result`] with a [`whereat::At<QuantizeError>`].
+//! Match on `error.error()` for the typed cause and format `error.full_trace()`
+//! to include source locations and context in logs.
 
 #![forbid(unsafe_code)]
 #![no_std]
@@ -350,7 +354,7 @@ impl QuantizeConfig {
     ///
     /// When enabled, the result includes per-block and global quality scores
     /// accessible via [`QuantizeResult::mpe_result()`] and [`QuantizeResult::mpe_score()`].
-    /// Adds ~8 FLOPs/pixel overhead during dithering. Default: `false`.
+    /// Measures the final palette and indices. Default: `false`.
     #[must_use]
     pub fn with_compute_quality_metric(mut self, enable: bool) -> Self {
         self.compute_metric = enable;
@@ -359,9 +363,9 @@ impl QuantizeConfig {
 
     /// Set target SSIM2 quality level (0–100, higher = better).
     ///
-    /// When set, auto-tunes compression knobs (quality preset, dither strength,
-    /// run priority) to maximize compression while staying above this level.
-    /// Color count is NOT adjusted. Implicitly enables metric computation.
+    /// Selects compression settings from the target score. Use
+    /// [`Self::with_min_ssim2`] to enforce a quality floor. Color count stays
+    /// fixed. Implicitly enables metric computation. The score must be finite.
     #[must_use]
     pub fn with_target_ssim2(mut self, score: f32) -> Self {
         self.target_ssim2 = Some(score);
@@ -370,8 +374,9 @@ impl QuantizeConfig {
 
     /// Set minimum acceptable SSIM2 quality level (0–100, higher = better).
     ///
-    /// Returns [`QuantizeError::QualityNotMet`] if the result falls below this.
-    /// Implicitly enables metric computation.
+    /// Returns [`QuantizeError::QualityNotMet`] if the estimated score falls
+    /// below this value. Implicitly enables metric computation. The score must
+    /// be finite.
     #[must_use]
     pub fn with_min_ssim2(mut self, score: f32) -> Self {
         self.min_ssim2 = Some(score);
@@ -585,6 +590,7 @@ macro_rules! quantize_body {
                 None
             };
             dispatch_call!($mode, $observer, exact);
+            check_quality_floor($config, mpe_result.as_ref()).at().at_str("check quantization quality floor")?;
             return Ok(dispatch_result!(
                 $mode,
                 $observer,
@@ -653,11 +659,6 @@ macro_rules! quantize_body {
         // Keep greedy run-bias during dithering even when Viterbi will run.
         // The greedy bias shapes error diffusion favorably, and Viterbi can
         // further optimize the index sequence post-hoc.
-        let mut mpe_acc = if needs_metric {
-            Some(metric::MpeAccumulator::new($width, $height))
-        } else {
-            None
-        };
         let dither_params = dither::DitherParams {
             $width,
             $height,
@@ -670,7 +671,7 @@ macro_rules! quantize_body {
             precomputed_labs: Some(&labs),
         };
         dispatch_call!($mode, $observer, dither, &dither_params);
-        let mut indices = dither::dither_image($pixels, &dither_params, mpe_acc.as_mut(), $stop).at().at_str("dither RGB")?;
+        let mut indices = dither::dither_image($pixels, &dither_params, None, $stop).at().at_str("dither RGB")?;
 
         // 5b. Run optimization
         //   Best:     full Viterbi DP (optimal run extension, ~26ms)
@@ -727,30 +728,26 @@ macro_rules! quantize_body {
             pal
         };
 
-        let mpe_result = mpe_acc.map(|acc| acc.finalize());
-
-        // Check min_ssim2 quality floor
-        if let Some(min) = $config.min_ssim2 {
-            let achieved = mpe_result
-                .as_ref()
-                .map(|r| r.ssimulacra2_estimate)
-                .unwrap_or(100.0);
-            if achieved < min {
-                return Err(at!(QuantizeError::QualityNotMet {
-                    min_ssim2: min,
-                    achieved_ssim2: achieved,
-                }).at_str("check quantization quality floor"));
-            }
-        }
+        let measure = |indices: &[u8]| {
+            metric::compute_rgb_from_labs(
+                &labs, pal.entries_oklab(), indices, $width, $height, &weights, $stop,
+            )
+        };
+        let mpe_result = if needs_metric {
+            Some(measure(&indices).at().at_str("measure RGB quality")?)
+        } else {
+            None
+        };
+        check_quality_floor($config, mpe_result.as_ref()).at().at_str("check quantization quality floor")?;
 
         // 7. Joint deflate+quantization optimization
         #[cfg(feature = "joint")]
-        let indices = if matches!(
+        let (indices, mpe_result) = if matches!(
             $config.output_format,
             OutputFormat::PngJoint | OutputFormat::PngMinSize
         ) {
             dispatch_call!($mode, $observer, joint, $config.joint_tolerance);
-            joint::optimize_rgb_with_labs(
+            let optimized = joint::optimize_rgb_with_labs(
                 &labs,
                 $width,
                 $height,
@@ -760,9 +757,16 @@ macro_rules! quantize_body {
                 $config.joint_deflate_effort,
                 $config.joint_tolerance,
                 $stop,
-            ).at().at_str("optimize RGB for DEFLATE")?
+            ).at().at_str("optimize RGB for DEFLATE")?;
+            let mpe_result = if needs_metric && optimized != indices {
+                Some(measure(&optimized).at().at_str("measure optimized RGB quality")?)
+            } else {
+                mpe_result
+            };
+            check_quality_floor($config, mpe_result.as_ref()).at().at_str("check optimized quality floor")?;
+            (optimized, mpe_result)
         } else {
-            indices
+            (indices, mpe_result)
         };
 
         Ok(dispatch_result!(
@@ -866,11 +870,20 @@ macro_rules! quantize_rgba_body {
                 pal
             };
             let mpe_result = if needs_metric {
-                Some(metric::MpeResult::zero($width, $height))
+                if tuning.alpha_mode == AlphaMode::Binary
+                    && exact_colors.iter().any(|c| c.a != 255)
+                {
+                    Some(metric::compute_mpe_rgba_with_stop(
+                        $pixels, pal.entries_rgba(), &indices, $width, $height, None, $stop,
+                    ).at().at_str("measure binary alpha quality")?)
+                } else {
+                    Some(metric::MpeResult::zero($width, $height))
+                }
             } else {
                 None
             };
             dispatch_call!($mode, $observer, exact);
+            check_quality_floor($config, mpe_result.as_ref()).at().at_str("check quantization quality floor")?;
             return Ok(dispatch_result!(
                 $mode,
                 $observer,
@@ -1090,46 +1103,28 @@ macro_rules! quantize_rgba_body {
             pal
         };
 
-        // Check min_ssim2 quality floor
-        // Note: RGBA path doesn't currently compute inline MPE (mpe_result is None).
-        // For min_ssim2 checking, we'd need standalone MPE computation here.
-        // For now, compute standalone MPE when min_ssim2 is set.
+        let measure = |indices: &[u8]| {
+            metric::compute_mpe_rgba_with_stop(
+                $pixels, pal.entries_rgba(), indices, $width, $height, None, $stop,
+            )
+        };
         let mpe_result = if needs_metric {
-            Some(metric::compute_mpe_rgba(
-                $pixels,
-                pal.entries_rgba(),
-                &indices,
-                $width,
-                $height,
-                None,
-            ))
+            Some(measure(&indices).at().at_str("measure RGBA quality")?)
         } else {
             None
         };
 
         check_stop($stop).at_str("after RGBA scanline processing and quality measurement")?;
-
-        if let Some(min) = $config.min_ssim2 {
-            let achieved = mpe_result
-                .as_ref()
-                .map(|r| r.ssimulacra2_estimate)
-                .unwrap_or(100.0);
-            if achieved < min {
-                return Err(at!(QuantizeError::QualityNotMet {
-                    min_ssim2: min,
-                    achieved_ssim2: achieved,
-                }).at_str("check quantization quality floor"));
-            }
-        }
+        check_quality_floor($config, mpe_result.as_ref()).at().at_str("check quantization quality floor")?;
 
         // Joint deflate+quantization optimization
         #[cfg(feature = "joint")]
-        let indices = if matches!(
+        let (indices, mpe_result) = if matches!(
             $config.output_format,
             OutputFormat::PngJoint | OutputFormat::PngMinSize
         ) {
             dispatch_call!($mode, $observer, joint, $config.joint_tolerance);
-            joint::optimize_rgba_with_labs(
+            let optimized = joint::optimize_rgba_with_labs(
                 &labs,
                 $width,
                 $height,
@@ -1139,9 +1134,16 @@ macro_rules! quantize_rgba_body {
                 $config.joint_deflate_effort,
                 $config.joint_tolerance,
                 $stop,
-            ).at().at_str("optimize RGBA for DEFLATE")?
+            ).at().at_str("optimize RGBA for DEFLATE")?;
+            let mpe_result = if needs_metric && optimized != indices {
+                Some(measure(&optimized).at().at_str("measure optimized RGBA quality")?)
+            } else {
+                mpe_result
+            };
+            check_quality_floor($config, mpe_result.as_ref()).at().at_str("check optimized quality floor")?;
+            (optimized, mpe_result)
         } else {
-            indices
+            (indices, mpe_result)
         };
 
         Ok(dispatch_result!(
@@ -1156,6 +1158,7 @@ macro_rules! quantize_rgba_body {
         }
     };
 }
+
 mod dispatch;
 pub use dispatch::{DispatchError, EffectiveDispatch};
 
@@ -1307,7 +1310,9 @@ impl QuantizeResult {
     /// preserved (no frequency reorder), making this suitable for GIF
     /// animation frames that share a global color table.
     /// A transparent-only palette returns [`QuantizeError::NoVisibleColors`]
-    /// when any input pixel has nonzero alpha.
+    /// when any input pixel has nonzero alpha. If the frame contains fully
+    /// transparent pixels, the palette must include a transparent entry.
+    /// Otherwise this returns [`QuantizeError::NoTransparentColor`].
     ///
     /// # Example
     ///
@@ -1637,7 +1642,7 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
 /// palette is optimized across all frames. Call [`QuantizeResult::remap()`] on
 /// each frame to produce per-frame indices against the shared palette.
 ///
-/// The returned result has empty indices — only the palette is meaningful.
+/// The returned result has empty indices. Per-frame quality settings apply during remapping.
 ///
 /// # Example
 ///
@@ -1664,43 +1669,16 @@ pub fn build_palette(
     build_palette_with_stop(frames, config, &enough::Unstoppable)
 }
 
-/// Same as [`build_palette`] but takes a [`stop`](enough::Stop) token: when it
-/// fires, the k-means refinement returns the centroids it has converged so far
-/// and palette construction finishes on those, so the call still yields a usable
-/// shared palette instead of running every iteration to completion.
+/// Same as [`build_palette`] with cooperative cancellation. An observed stop
+/// returns [`QuantizeError::Cancelled`] with the stop reason and its location.
 pub fn build_palette_with_stop(
     frames: &[ImgRef<'_, rgb::RGB<u8>>],
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
 ) -> Result<QuantizeResult> {
-    if frames.is_empty() {
-        return Err(at!(QuantizeError::ZeroDimension));
-    }
-    // The per-frame pixels are concatenated into one `all_pixels` buffer, so the
-    // scratch allocations scale with the *total* across frames, not the largest
-    // frame — cap the sum.
-    let mut total_pixels = 0usize;
-    for frame in frames {
-        if frame.width() == 0 || frame.height() == 0 {
-            return Err(at!(QuantizeError::ZeroDimension));
-        }
-        let frame_pixels = frame.width().checked_mul(frame.height()).ok_or_else(|| {
-            at!(QuantizeError::DimensionOverflow {
-                width: frame.width(),
-                height: frame.height(),
-            })
-        })?;
-        total_pixels = total_pixels.checked_add(frame_pixels).ok_or_else(|| {
-            at!(QuantizeError::DimensionOverflow {
-                width: frame.width(),
-                height: frame.height(),
-            })
-        })?;
-    }
-    if config.max_colors < 2 || config.max_colors > 256 {
-        return Err(at!(QuantizeError::InvalidMaxColors(config.max_colors)));
-    }
-    check_pixel_cap(total_pixels, config).at()?;
+    validate_palette_frames(frames, config)
+        .at()
+        .at_str("validate shared palette frames")?;
 
     let tuning = QuantizeTuning::from_config(config);
     let max_colors = config.max_colors as usize;
@@ -1787,7 +1765,7 @@ pub fn build_palette_with_stop(
 /// palette is optimized across all frames. Call [`QuantizeResult::remap_rgba()`]
 /// on each frame to produce per-frame indices against the shared palette.
 ///
-/// The returned result has empty indices — only the palette is meaningful.
+/// The returned result has empty indices. Per-frame quality settings apply during remapping.
 ///
 /// # Example
 ///
@@ -1821,34 +1799,9 @@ pub fn build_palette_rgba_with_stop(
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
 ) -> Result<QuantizeResult> {
-    if frames.is_empty() {
-        return Err(at!(QuantizeError::ZeroDimension));
-    }
-    // The per-frame pixels are concatenated into one `all_pixels` buffer, so the
-    // scratch allocations scale with the *total* across frames, not the largest
-    // frame — cap the sum.
-    let mut total_pixels = 0usize;
-    for frame in frames {
-        if frame.width() == 0 || frame.height() == 0 {
-            return Err(at!(QuantizeError::ZeroDimension));
-        }
-        let frame_pixels = frame.width().checked_mul(frame.height()).ok_or_else(|| {
-            at!(QuantizeError::DimensionOverflow {
-                width: frame.width(),
-                height: frame.height(),
-            })
-        })?;
-        total_pixels = total_pixels.checked_add(frame_pixels).ok_or_else(|| {
-            at!(QuantizeError::DimensionOverflow {
-                width: frame.width(),
-                height: frame.height(),
-            })
-        })?;
-    }
-    if config.max_colors < 2 || config.max_colors > 256 {
-        return Err(at!(QuantizeError::InvalidMaxColors(config.max_colors)));
-    }
-    check_pixel_cap(total_pixels, config).at()?;
+    validate_palette_frames(frames, config)
+        .at()
+        .at_str("validate shared palette frames")?;
 
     let tuning = QuantizeTuning::from_config(config);
     let max_colors = config.max_colors as usize;
@@ -1996,6 +1949,56 @@ pub fn build_palette_rgba_with_stop(
     })
 }
 
+fn validate_palette_frames<T>(frames: &[ImgRef<'_, T>], config: &QuantizeConfig) -> Result<()> {
+    if frames.is_empty() {
+        return Err(at!(QuantizeError::ZeroDimension));
+    }
+    // The per-frame pixels are concatenated into one `all_pixels` buffer, so the
+    // scratch allocations scale with the *total* across frames, not the largest
+    // frame — cap the sum.
+    let mut total_pixels = 0usize;
+    for frame in frames {
+        if frame.width() == 0 || frame.height() == 0 {
+            return Err(at!(QuantizeError::ZeroDimension));
+        }
+        let frame_pixels = frame.width().checked_mul(frame.height()).ok_or_else(|| {
+            at!(QuantizeError::DimensionOverflow {
+                width: frame.width(),
+                height: frame.height(),
+            })
+        })?;
+        total_pixels = total_pixels.checked_add(frame_pixels).ok_or_else(|| {
+            at!(QuantizeError::DimensionOverflow {
+                width: frame.width(),
+                height: frame.height(),
+            })
+        })?;
+    }
+    if config.max_colors < 2 || config.max_colors > 256 {
+        return Err(at!(QuantizeError::InvalidMaxColors(config.max_colors)));
+    }
+    check_pixel_cap(total_pixels, config).at()?;
+
+    for (index, frame) in frames.iter().enumerate() {
+        let (width, height, stride) = (frame.width(), frame.height(), frame.stride());
+        let len = frame.buf().len();
+        // The last row may omit trailing padding.
+        let required = (height - 1)
+            .checked_mul(stride)
+            .and_then(|span| span.checked_add(width));
+        if stride < width || required.is_none_or(|required| len < required) {
+            return Err(at!(QuantizeError::InvalidFrameLayout {
+                index,
+                width,
+                height,
+                stride,
+                len
+            }));
+        }
+    }
+    Ok(())
+}
+
 /// Internal: remap RGB pixels against an existing palette.
 fn remap_rgb_impl(
     source_palette: &palette::Palette,
@@ -2027,6 +2030,7 @@ fn remap_rgb_impl(
         validate_prev_indices(prev, expected, source_palette.len()).at()?;
     }
 
+    validate_quality_settings(config).at()?;
     check_stop(stop)?;
     // A transparent-only palette has no valid seed for color search.
     // Reject visible input instead of indexing beyond its sole entry or
@@ -2153,35 +2157,21 @@ fn remap_rgb_impl(
         } else {
             None
         };
-        Some(metric::compute_mpe(
-            pixels,
-            pal.entries(),
-            &indices,
-            width,
-            height,
-            w,
-        ))
+        Some(
+            metric::compute_mpe_with_stop(pixels, pal.entries(), &indices, width, height, w, stop)
+                .at()
+                .at_str("measure RGB remap quality")?,
+        )
     } else {
         None
     };
 
     check_stop(stop)?;
 
-    // Check min_ssim2 quality floor
-    if let Some(min) = config.min_ssim2 {
-        let achieved = mpe_result
-            .as_ref()
-            .map(|r| r.ssimulacra2_estimate)
-            .unwrap_or(100.0);
-        if achieved < min {
-            return Err(at!(QuantizeError::QualityNotMet {
-                min_ssim2: min,
-                achieved_ssim2: achieved,
-            }));
-        }
-    }
+    check_quality_floor(config, mpe_result.as_ref())
+        .at()
+        .at_str("check remap quality floor")?;
 
-    // No frequency reorder — palette order must be stable for shared-palette use.
     Ok(QuantizeResult {
         palette: pal,
         indices,
@@ -2220,17 +2210,22 @@ fn remap_rgba_impl(
         validate_prev_indices(prev, expected, source_palette.len()).at()?;
     }
 
+    validate_quality_settings(config).at()?;
     check_stop(stop)?;
-    // A transparent-only palette has no valid seed for color search.
-    // Reject visible input instead of indexing beyond its sole entry or
-    // silently replacing visible pixels with transparency.
-    if source_palette
-        .entries_rgba()
-        .iter()
-        .all(|entry| entry[3] == 0)
-        && pixels.iter().any(|p| p.a != 0)
-    {
-        return Err(at!(QuantizeError::NoVisibleColors));
+    let unsupported_alpha = if source_palette.transparent_index().is_none() {
+        Some((false, QuantizeError::NoTransparentColor))
+    } else if source_palette.len() == 1 {
+        Some((true, QuantizeError::NoVisibleColors))
+    } else {
+        None
+    };
+    if let Some((visible, error)) = unsupported_alpha {
+        for chunk in pixels.chunks(CANCEL_STRIDE) {
+            if chunk.iter().any(|p| (p.a != 0) == visible) {
+                return Err(at!(error));
+            }
+            check_stop(stop)?;
+        }
     }
 
     // When target_ssim2 or min_ssim2 is set, force metric computation
@@ -2355,35 +2350,29 @@ fn remap_rgba_impl(
 
     // Compute MPE quality metric if requested
     let mpe_result = if needs_metric {
-        Some(metric::compute_mpe_rgba(
-            pixels,
-            pal.entries_rgba(),
-            &indices,
-            width,
-            height,
-            None,
-        ))
+        Some(
+            metric::compute_mpe_rgba_with_stop(
+                pixels,
+                pal.entries_rgba(),
+                &indices,
+                width,
+                height,
+                None,
+                stop,
+            )
+            .at()
+            .at_str("measure RGBA remap quality")?,
+        )
     } else {
         None
     };
 
     check_stop(stop)?;
 
-    // Check min_ssim2 quality floor
-    if let Some(min) = config.min_ssim2 {
-        let achieved = mpe_result
-            .as_ref()
-            .map(|r| r.ssimulacra2_estimate)
-            .unwrap_or(100.0);
-        if achieved < min {
-            return Err(at!(QuantizeError::QualityNotMet {
-                min_ssim2: min,
-                achieved_ssim2: achieved,
-            }));
-        }
-    }
+    check_quality_floor(config, mpe_result.as_ref())
+        .at()
+        .at_str("check remap quality floor")?;
 
-    // No frequency reorder — palette order must be stable for shared-palette use.
     Ok(QuantizeResult {
         palette: pal,
         indices,
@@ -2512,6 +2501,39 @@ fn validate_inputs(
     }
     if config.max_colors < 2 || config.max_colors > 256 {
         return Err(at!(QuantizeError::InvalidMaxColors(config.max_colors)));
+    }
+    validate_quality_settings(config).at()
+}
+
+fn validate_quality_settings(config: &QuantizeConfig) -> Result<()> {
+    if let Some(value) = config.target_ssim2
+        && !value.is_finite()
+    {
+        return Err(at!(QuantizeError::InvalidQualityScore {
+            setting: "target_ssim2",
+            value
+        }));
+    }
+    if let Some(value) = config.min_ssim2
+        && !value.is_finite()
+    {
+        return Err(at!(QuantizeError::InvalidQualityScore {
+            setting: "min_ssim2",
+            value
+        }));
+    }
+    Ok(())
+}
+
+fn check_quality_floor(config: &QuantizeConfig, metric: Option<&metric::MpeResult>) -> Result<()> {
+    if let Some(min_ssim2) = config.min_ssim2 {
+        let achieved_ssim2 = metric.map_or(100.0, |result| result.ssimulacra2_estimate);
+        if achieved_ssim2 < min_ssim2 {
+            return Err(at!(QuantizeError::QualityNotMet {
+                min_ssim2,
+                achieved_ssim2
+            }));
+        }
     }
     Ok(())
 }

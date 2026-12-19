@@ -780,7 +780,8 @@ pub fn dither_image_rgba(
         prev_indices,
         precomputed_labs,
     } = *params;
-    let transparent_idx = palette.transparent_index().unwrap_or(0);
+    let transparent_index = palette.transparent_index();
+    let transparent_idx = transparent_index.unwrap_or(0);
 
     if mode == DitherMode::None {
         let indices = simple_remap_rgba(pixels, palette, transparent_idx, stop).at()?;
@@ -892,7 +893,7 @@ pub fn dither_image_rgba(
                     let mut alt_dist = best_dist;
 
                     if let Some(prev) = prev_index
-                        && prev != transparent_idx
+                        && Some(prev) != transparent_index
                     {
                         let d = current.distance_sq(palette.entries_oklab()[prev as usize]);
                         if d < best_dist + threshold && d < alt_dist {
@@ -903,7 +904,7 @@ pub fn dither_image_rgba(
 
                     if linear && y > 0 {
                         let above = indices[(y - 1) * width + x];
-                        if above != transparent_idx {
+                        if Some(above) != transparent_index {
                             let d = current.distance_sq(palette.entries_oklab()[above as usize]);
                             if d < best_dist + threshold && d < alt_dist {
                                 alt_idx = above;
@@ -1010,7 +1011,8 @@ pub fn dither_image_rgba_alpha(
         prev_indices,
         precomputed_labs,
     } = *params;
-    let transparent_idx = palette.transparent_index().unwrap_or(0);
+    let transparent_index = palette.transparent_index();
+    let transparent_idx = transparent_index.unwrap_or(0);
 
     if mode == DitherMode::None {
         let indices = simple_remap_rgba_alpha(pixels, palette, transparent_idx, stop).at()?;
@@ -1129,7 +1131,7 @@ pub fn dither_image_rgba_alpha(
                     let mut alt_dist = best_dist;
 
                     if let Some(prev) = prev_index
-                        && prev != transparent_idx
+                        && Some(prev) != transparent_index
                     {
                         let d = current.distance_sq(palette.entries_oklab()[prev as usize]);
                         if d < best_dist + threshold && d < alt_dist {
@@ -1140,7 +1142,7 @@ pub fn dither_image_rgba_alpha(
 
                     if linear && y > 0 {
                         let above = indices[(y - 1) * width + x];
-                        if above != transparent_idx {
+                        if Some(above) != transparent_index {
                             let d = current.distance_sq(palette.entries_oklab()[above as usize]);
                             if d < best_dist + threshold && d < alt_dist {
                                 alt_idx = above;
@@ -1382,7 +1384,8 @@ fn dither_image_rgba_ordered(
         precomputed_labs,
         ..
     } = *params;
-    let transparent_idx = palette.transparent_index().unwrap_or(0);
+    let transparent_index = palette.transparent_index();
+    let transparent_idx = transparent_index.unwrap_or(0);
     let run_bias = run_priority.bias();
 
     let mut lab_buf = vec![[0.0f32; 3]; pixels.len()];
@@ -1439,7 +1442,7 @@ fn dither_image_rgba_ordered(
                     let mut alt_dist = best_dist;
 
                     if let Some(prev) = prev_index
-                        && prev != transparent_idx
+                        && Some(prev) != transparent_index
                     {
                         let d = current.distance_sq(palette.entries_oklab()[prev as usize]);
                         if d < best_dist + threshold && d < alt_dist {
@@ -1513,7 +1516,8 @@ fn dither_image_rgba_alpha_ordered(
         precomputed_labs,
         ..
     } = *params;
-    let transparent_idx = palette.transparent_index().unwrap_or(0);
+    let transparent_index = palette.transparent_index();
+    let transparent_idx = transparent_index.unwrap_or(0);
     let run_bias = run_priority.bias();
 
     // Working buffer: [L, a, b, alpha]
@@ -1577,7 +1581,7 @@ fn dither_image_rgba_alpha_ordered(
                     let mut alt_dist = best_dist;
 
                     if let Some(prev) = prev_index
-                        && prev != transparent_idx
+                        && Some(prev) != transparent_index
                     {
                         let d = current.distance_sq(palette.entries_oklab()[prev as usize]);
                         if d < best_dist + threshold && d < alt_dist {
@@ -1757,7 +1761,8 @@ fn dither_image_rgba_blue_noise(
         precomputed_labs,
         ..
     } = *params;
-    let transparent_idx = palette.transparent_index().unwrap_or(0);
+    let transparent_index = palette.transparent_index();
+    let transparent_idx = transparent_index.unwrap_or(0);
     let run_bias = run_priority.bias();
 
     let mut lab_buf = vec![[0.0f32; 3]; pixels.len()];
@@ -1810,7 +1815,7 @@ fn dither_image_rgba_blue_noise(
 
             let chosen = if run_bias > 0.0 {
                 if let Some(prev) = prev_index {
-                    if prev != transparent_idx {
+                    if Some(prev) != transparent_index {
                         let best_lab = palette.entries_oklab()[best as usize];
                         let prev_dist = noisy.distance_sq(palette.entries_oklab()[prev as usize]);
                         let best_dist = noisy.distance_sq(best_lab);
@@ -1862,7 +1867,8 @@ fn dither_image_rgba_alpha_blue_noise(
         precomputed_labs,
         ..
     } = *params;
-    let transparent_idx = palette.transparent_index().unwrap_or(0);
+    let transparent_index = palette.transparent_index();
+    let transparent_idx = transparent_index.unwrap_or(0);
     let run_bias = run_priority.bias();
 
     let lab_buf: Vec<[f32; 4]> = if let Some(labs) = precomputed_labs {
@@ -1921,7 +1927,7 @@ fn dither_image_rgba_alpha_blue_noise(
 
             let chosen = if run_bias > 0.0 {
                 if let Some(prev) = prev_index {
-                    if prev != transparent_idx {
+                    if Some(prev) != transparent_index {
                         let best_lab = palette.entries_oklab()[best as usize];
                         let prev_dist = noisy.distance_sq(palette.entries_oklab()[prev as usize]);
                         let best_dist = noisy.distance_sq(best_lab);
@@ -2070,6 +2076,41 @@ mod tests {
             srgb_to_oklab(255, 255, 255),
         ];
         Palette::from_centroids(centroids, false)
+    }
+
+    #[test]
+    fn opaque_index_zero_participates_in_rgba_run_selection() {
+        let palette = Palette::from_centroids_sorted(
+            vec![srgb_to_oklab(0, 0, 0), srgb_to_oklab(255, 255, 255)],
+            false,
+            crate::palette::PaletteSortStrategy::Luminance,
+        );
+        let rgb = [rgb::RGB::new(0, 0, 0), rgb::RGB::new(104, 104, 104)];
+        let rgba = [
+            rgb::RGBA::new(0, 0, 0, 255),
+            rgb::RGBA::new(104, 104, 104, 255),
+        ];
+        let params = DitherParams {
+            width: 2,
+            height: 1,
+            weights: &[0.0, 0.0],
+            palette: &palette,
+            mode: DitherMode::BlueNoise,
+            run_priority: RunPriority::Compression,
+            dither_strength: 0.0,
+            prev_indices: None,
+            precomputed_labs: None,
+        };
+        let stop = &enough::Unstoppable;
+        assert_eq!(dither_image(&rgb, &params, None, stop).unwrap(), [0, 0]);
+        assert_eq!(
+            dither_image_rgba(&rgba, &params, None, stop).unwrap(),
+            [0, 0]
+        );
+        assert_eq!(
+            dither_image_rgba_alpha(&rgba, &params, None, stop).unwrap(),
+            [0, 0]
+        );
     }
 
     #[test]

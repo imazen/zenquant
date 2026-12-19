@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenquant.txt 127 lines (supported surface) | zenquant.features.txt 0 added (features: joint,std) | zenquant.internal.txt 235 lines (152 hidden + 251 excluded-feature)
+# files: zenquant.txt 147 lines (supported surface) | zenquant.features.txt 0 added (features: joint,std) | zenquant.internal.txt 235 lines (152 hidden + 251 excluded-feature)
 
 ## summary
 #
@@ -14,18 +14,18 @@
 #   pub types (struct/enum/trait/alias)        10
 #   free functions                             10
 #   inherent methods                           22
-#   struct fields                              45
-#   enum variants                              26
+#   struct fields                              59
+#   enum variants                              32
 #   re-exports                                  5
 #   trait roster entries (type × trait)        25
 #   auto-trait-complete types                   6
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                           98
-#   error                            22
+#   (root)                          108
+#   error                            32
 
-## items (118 lines)
+## items (138 lines)
 
 pub mod zenquant
 pub use Img
@@ -42,10 +42,20 @@ pub error::QuantizeError::DimensionMismatch::width: usize
 pub error::QuantizeError::DimensionOverflow
 pub error::QuantizeError::DimensionOverflow::height: usize
 pub error::QuantizeError::DimensionOverflow::width: usize
+pub error::QuantizeError::InvalidFrameLayout
+pub error::QuantizeError::InvalidFrameLayout::height: usize
+pub error::QuantizeError::InvalidFrameLayout::index: usize
+pub error::QuantizeError::InvalidFrameLayout::len: usize
+pub error::QuantizeError::InvalidFrameLayout::stride: usize
+pub error::QuantizeError::InvalidFrameLayout::width: usize
 pub error::QuantizeError::InvalidIndex
 pub error::QuantizeError::InvalidIndex::index: u32
 pub error::QuantizeError::InvalidIndex::palette_len: usize
 pub error::QuantizeError::InvalidMaxColors(u32)
+pub error::QuantizeError::InvalidQualityScore
+pub error::QuantizeError::InvalidQualityScore::setting: &'static str
+pub error::QuantizeError::InvalidQualityScore::value: f32
+pub error::QuantizeError::NoTransparentColor
 pub error::QuantizeError::NoVisibleColors
 pub error::QuantizeError::QualityNotMet
 pub error::QuantizeError::QualityNotMet::achieved_ssim2: f32
@@ -73,10 +83,20 @@ pub QuantizeError::DimensionMismatch::width: usize
 pub QuantizeError::DimensionOverflow
 pub QuantizeError::DimensionOverflow::height: usize
 pub QuantizeError::DimensionOverflow::width: usize
+pub QuantizeError::InvalidFrameLayout
+pub QuantizeError::InvalidFrameLayout::height: usize
+pub QuantizeError::InvalidFrameLayout::index: usize
+pub QuantizeError::InvalidFrameLayout::len: usize
+pub QuantizeError::InvalidFrameLayout::stride: usize
+pub QuantizeError::InvalidFrameLayout::width: usize
 pub QuantizeError::InvalidIndex
 pub QuantizeError::InvalidIndex::index: u32
 pub QuantizeError::InvalidIndex::palette_len: usize
 pub QuantizeError::InvalidMaxColors(u32)
+pub QuantizeError::InvalidQualityScore
+pub QuantizeError::InvalidQualityScore::setting: &'static str
+pub QuantizeError::InvalidQualityScore::value: f32
+pub QuantizeError::NoTransparentColor
 pub QuantizeError::NoVisibleColors
 pub QuantizeError::QualityNotMet
 pub QuantizeError::QualityNotMet::achieved_ssim2: f32

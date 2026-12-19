@@ -44,7 +44,7 @@ fn main() -> zenquant::Result<()> {
 
 - **Transparency and animation.** Use `quantize_rgba` for per-entry alpha or GIF transparency. Use `build_palette_rgba` followed by `remap_rgba` to share a palette across frames.
 - **Quality and resource limits.** Set an estimated quality floor with `with_min_ssim2` and cap the input with `with_max_pixels`. The default cap is 120 million pixels.
-- **Errors and cancellation.** In 0.2.0, `zenquant::Result<T>` carries `whereat::At<QuantizeError>`. Use `error.error()` to inspect the variant. The `*_with_stop` entry points accept an `enough::Stop` token and record where a stop was observed.
+- **Errors and cancellation.** In 0.2.0, `zenquant::Result<T>` carries `whereat::At<QuantizeError>`. Use `error.error()` to inspect the variant and `error.full_trace()` to log the origin and context. The `*_with_stop` entry points accept an `enough::Stop` token and record where a stop was observed.
 
 [Usage guide and examples](https://github.com/imazen/zenquant/blob/main/docs/usage.md)
 

@@ -50,10 +50,14 @@ jobs:
             Cargo.toml > Cargo.toml.ci && mv Cargo.toml.ci Cargo.toml
 
       - name: Test
-        run: cargo test --lib
+        run: |
+          cargo test --lib
+          cargo test --test api_contract
 
       - name: Test (joint feature)
-        run: cargo test --lib --features joint
+        run: |
+          cargo test --lib --features joint
+          cargo test --test api_contract --features joint
 
   i686:
     name: Test (i686)
@@ -79,7 +83,9 @@ jobs:
             Cargo.toml > Cargo.toml.ci && mv Cargo.toml.ci Cargo.toml
 
       - name: Test (i686)
-        run: cross test --target i686-unknown-linux-gnu --lib
+        run: |
+          cross test --target i686-unknown-linux-gnu --lib
+          cross test --target i686-unknown-linux-gnu --test api_contract
 
   clippy:
     name: Clippy
@@ -161,7 +167,7 @@ jobs:
             Cargo.toml > Cargo.toml.ci && mv Cargo.toml.ci Cargo.toml
 
       - name: Generate coverage
-        run: cargo llvm-cov --lib --lcov --output-path lcov.info
+        run: cargo llvm-cov --lib --tests --features joint --lcov --output-path lcov.info
 
       - name: Upload coverage
         uses: codecov/codecov-action@v7

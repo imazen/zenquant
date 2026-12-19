@@ -222,12 +222,15 @@ match zenquant::quantize(&pixels, width, height, &config) {
 ## Errors and cancellation
 
 Fallible operations return `zenquant::Result<T>` with a `whereat::At<QuantizeError>`
-error. Match on `error.error()` to inspect the variant and keep the trace available
-for logging. The dispatch API exposes the same traced error in `DispatchError::error`.
+error. Match on `error.error()` to inspect the variant. Format
+`error.full_trace()` to log the error message, source locations, and context.
+The dispatch API exposes the same traced error in `DispatchError::error`.
 
 `quantize_with_stop` and `quantize_rgba_with_stop` take an
 [`enough::Stop`](https://github.com/imazen/enough) token and propagate a traced
-`QuantizeError::Cancelled` when a checkpoint observes a stop.
+`QuantizeError::Cancelled` when a checkpoint observes a stop. The shared
+palette builders and remap methods also accept a stop token via
+their `_with_stop` entry points.
 
 ```rust
 use zenquant::QuantizeError;
@@ -235,9 +238,12 @@ use zenquant::QuantizeError;
 // stop is an &dyn enough::Stop supplied by the caller.
 match zenquant::quantize_with_stop(&pixels, width, height, &config, stop) {
     Ok(result) => { /* finished before cancellation */ }
-    Err(error) => match error.error() {
-        QuantizeError::Cancelled(reason) => { /* stop fired */ }
-        _ => { /* other error */ }
-    },
+    Err(error) => {
+        match error.error() {
+            QuantizeError::Cancelled(reason) => { /* stop fired */ }
+            _ => { /* other error */ }
+        }
+        eprintln!("{}", error.full_trace());
+    }
 }
 ```
