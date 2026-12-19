@@ -95,7 +95,8 @@ fn main() {
         2,
         131_072,
         &enough::Unstoppable,
-    );
+    )
+    .unwrap();
     let kmeans_2_ms = t.elapsed().as_secs_f64() * 1000.0;
     println!("3b. K-means (2it):  {:>8.1}ms", kmeans_2_ms);
 
@@ -109,7 +110,8 @@ fn main() {
         8,
         131_072,
         &enough::Unstoppable,
-    );
+    )
+    .unwrap();
     let kmeans_ms = t.elapsed().as_secs_f64() * 1000.0;
     println!("3c. K-means (8it):  {:>8.1}ms", kmeans_ms);
 
@@ -134,7 +136,7 @@ fn main() {
         prev_indices: None,
         precomputed_labs: Some(&labs),
     };
-    let mut indices = dither_image(&pixels, &params, None);
+    let mut indices = dither_image(&pixels, &params, None, &enough::Unstoppable).unwrap();
     let dither_ms = t.elapsed().as_secs_f64() * 1000.0;
     println!("5. Dither Adaptive: {:>8.1}ms", dither_ms);
 
@@ -151,7 +153,8 @@ fn main() {
         prev_indices: None,
         precomputed_labs: Some(&labs),
     };
-    let _indices_ordered = dither_image(&pixels, &params_ordered, None);
+    let _indices_ordered =
+        dither_image(&pixels, &params_ordered, None, &enough::Unstoppable).unwrap();
     let ordered_ms = t.elapsed().as_secs_f64() * 1000.0;
     println!("5a. Dither Ordered: {:>8.1}ms", ordered_ms);
 
@@ -167,7 +170,8 @@ fn main() {
         &mut indices,
         0.01,
         &enough::Unstoppable,
-    );
+    )
+    .unwrap();
     let viterbi_ms = t.elapsed().as_secs_f64() * 1000.0;
     println!("5b. Viterbi:        {:>8.1}ms", viterbi_ms);
 
@@ -197,7 +201,7 @@ fn main() {
         prev_indices: None,
         precomputed_labs: Some(&labs),
     };
-    let mut indices2 = dither_image(&pixels, &params_noref, None);
+    let mut indices2 = dither_image(&pixels, &params_noref, None, &enough::Unstoppable).unwrap();
     remap::viterbi_refine_with_labs(
         &pixels,
         &labs,
@@ -208,7 +212,8 @@ fn main() {
         &mut indices2,
         0.01,
         &enough::Unstoppable,
-    );
+    )
+    .unwrap();
     let noref_ms = t.elapsed().as_secs_f64() * 1000.0;
     println!("Dither+Viterbi (no k-means): {:>8.1}ms", noref_ms);
     let total_noref = oklab_ms + masking_ms + hist_ms + mc_ms + pal_ms + noref_ms;

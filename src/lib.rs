@@ -7,14 +7,17 @@
 //! # Quick start
 //!
 //! ```
-//! use zenquant::{QuantizeConfig, OutputFormat};
+//! use zenquant::{OutputFormat, QuantizeConfig, RGB};
 //!
-//! # let pixels = vec![rgb::RGB::new(128u8, 64, 32); 64];
-//! let config = QuantizeConfig::new(OutputFormat::Png);
-//! let result = zenquant::quantize(&pixels, 8, 8, &config).unwrap();
+//! fn main() -> zenquant::Result<()> {
+//!     let pixels = [RGB::new(255, 0, 0), RGB::new(0, 0, 255)];
+//!     let config = QuantizeConfig::new(OutputFormat::Png);
+//!     let indexed = zenquant::quantize(&pixels, 2, 1, &config)?;
 //!
-//! let palette = result.palette();   // &[[u8; 3]]
-//! let indices = result.indices();   // &[u8]
+//!     assert_eq!(indexed.palette().len(), 2);
+//!     assert_eq!(indexed.indices().len(), pixels.len());
+//!     Ok(())
+//! }
 //! ```
 //!
 //! # Features
@@ -30,12 +33,21 @@
 //!   a single palette from multiple frames, then [`QuantizeResult::remap`]
 //!   maps each frame against it.
 //! - **`no_std` + `alloc`**: always `no_std`; works in WASM and embedded contexts.
+//!
+//! Fallible operations return [`Result`] with a [`whereat::At<QuantizeError>`].
+//! Match on `error.error()` for the typed cause and format `error.full_trace()`
+//! to include source locations and context in logs.
 
 #![forbid(unsafe_code)]
 #![no_std]
 
 extern crate alloc;
 use alloc::vec;
+use whereat::{ResultAtExt, at};
+
+use crate::error::check_stop;
+
+whereat::define_at_crate_info!();
 
 // When _dev is enabled, expose internal modules as pub for profiling examples.
 // Otherwise keep them pub(crate).
@@ -62,7 +74,7 @@ pub(crate) mod simd;
 // #[cfg(feature = "zennode")]
 // pub mod zennode_defs;
 
-pub use error::QuantizeError;
+pub use error::{QuantizeError, Result};
 pub use imgref::{Img, ImgRef, ImgVec};
 pub use rgb::{RGB, RGBA};
 
@@ -342,7 +354,7 @@ impl QuantizeConfig {
     ///
     /// When enabled, the result includes per-block and global quality scores
     /// accessible via [`QuantizeResult::mpe_result()`] and [`QuantizeResult::mpe_score()`].
-    /// Adds ~8 FLOPs/pixel overhead during dithering. Default: `false`.
+    /// Measures the final palette and indices. Default: `false`.
     #[must_use]
     pub fn with_compute_quality_metric(mut self, enable: bool) -> Self {
         self.compute_metric = enable;
@@ -351,9 +363,9 @@ impl QuantizeConfig {
 
     /// Set target SSIM2 quality level (0–100, higher = better).
     ///
-    /// When set, auto-tunes compression knobs (quality preset, dither strength,
-    /// run priority) to maximize compression while staying above this level.
-    /// Color count is NOT adjusted. Implicitly enables metric computation.
+    /// Selects compression settings from the target score. Use
+    /// [`Self::with_min_ssim2`] to enforce a quality floor. Color count stays
+    /// fixed. Implicitly enables metric computation. The score must be finite.
     #[must_use]
     pub fn with_target_ssim2(mut self, score: f32) -> Self {
         self.target_ssim2 = Some(score);
@@ -362,8 +374,9 @@ impl QuantizeConfig {
 
     /// Set minimum acceptable SSIM2 quality level (0–100, higher = better).
     ///
-    /// Returns [`QuantizeError::QualityNotMet`] if the result falls below this.
-    /// Implicitly enables metric computation.
+    /// Returns [`QuantizeError::QualityNotMet`] if the estimated score falls
+    /// below this value. Implicitly enables metric computation. The score must
+    /// be finite.
     #[must_use]
     pub fn with_min_ssim2(mut self, score: f32) -> Self {
         self.min_ssim2 = Some(score);
@@ -513,7 +526,7 @@ macro_rules! dispatch_result {
 macro_rules! quantize_body {
     ($mode:ident,$observer:ident,$pixels:ident,$width:ident,$height:ident,$config:ident,$stop:ident, [$($signature:tt)*]) => {
         $($signature)* {
-        validate_inputs($pixels.len(), $width, $height, $config)?;
+        validate_inputs($pixels.len(), $width, $height, $config).at().at_str("validate input")?;
 
         // When target_ssim2 or min_ssim2 is set, force metric computation
         let needs_metric =
@@ -560,13 +573,12 @@ macro_rules! quantize_body {
         let max_colors = $config.max_colors as usize;
 
         // Fast path: image already has ≤max_colors unique colors
-        if let Some(exact_colors) = histogram::detect_exact_palette($pixels, max_colors, $stop)
-            .map_err(QuantizeError::Cancelled)?
+        if let Some(exact_colors) = histogram::detect_exact_palette($pixels, max_colors, $stop).at().at_str("detect exact RGB palette")?
         {
             let centroids = simd::batch_srgb_to_oklab_vec(&exact_colors);
             let pal =
                 palette::Palette::from_centroids_sorted(centroids, false, tuning.sort_strategy);
-            let mut indices = dither::simple_remap($pixels, &pal);
+            let mut indices = dither::simple_remap($pixels, &pal, $stop).at().at_str("map exact RGB palette")?;
             let pal = if tuning.gif_frequency_reorder {
                 palette::reorder_by_frequency(&pal, &mut indices)
             } else {
@@ -578,6 +590,7 @@ macro_rules! quantize_body {
                 None
             };
             dispatch_call!($mode, $observer, exact);
+            check_quality_floor($config, mpe_result.as_ref()).at().at_str("check quantization quality floor")?;
             return Ok(dispatch_result!(
                 $mode,
                 $observer,
@@ -607,19 +620,17 @@ macro_rules! quantize_body {
 
         // 1. Compute AQ masking weights (skip for fast mode — uniform weights)
         let weights = if use_masking {
-            masking::compute_masking_weights_from_labs_with_stop(&labs, $width, $height, $stop)
-                .map_err(QuantizeError::Cancelled)?
+            masking::compute_masking_weights_from_labs_with_stop(&labs, $width, $height, $stop).at().at_str("compute masking weights")?
         } else {
             vec![1.0f32; $pixels.len()]
         };
 
         // 2. Build weighted histogram (adaptive depth: bumps bit resolution if too few entries)
         let (hist, _hist_bumped) =
-            histogram::build_histogram_from_labs_with_stop(&labs, &weights, max_colors, $stop)
-                .map_err(QuantizeError::Cancelled)?;
+            histogram::build_histogram_from_labs_with_stop(&labs, &weights, max_colors, $stop).at().at_str("build RGB histogram")?;
 
         // 3. Farthest-point seeding with histogram-level k-means refinement
-        let mut centroids = median_cut::farthest_point_quantize(hist, max_colors, $stop);
+        let mut centroids = median_cut::farthest_point_quantize(hist, max_colors, $stop).at().at_str("seed and refine palette")?;
 
         // 3b. Pixel-level k-means refinement (skip for Fast — histogram refinement suffices).
         if kmeans_iters > 0 {
@@ -631,11 +642,11 @@ macro_rules! quantize_body {
                 kmeans_iters,
                 $config.kmeans_sample_cap,
                 $stop,
-            );
+            ).at().at_str("refine RGB palette")?;
         }
 
         // Phase boundary: decide cancellation after the k-means refine step.
-        $stop.check().map_err(QuantizeError::Cancelled)?;
+        check_stop($stop).at_str("after RGB palette refinement")?;
 
         // 4. Build palette with format-specific sort
         let mut pal =
@@ -648,11 +659,6 @@ macro_rules! quantize_body {
         // Keep greedy run-bias during dithering even when Viterbi will run.
         // The greedy bias shapes error diffusion favorably, and Viterbi can
         // further optimize the index sequence post-hoc.
-        let mut mpe_acc = if needs_metric {
-            Some(metric::MpeAccumulator::new($width, $height))
-        } else {
-            None
-        };
         let dither_params = dither::DitherParams {
             $width,
             $height,
@@ -665,7 +671,7 @@ macro_rules! quantize_body {
             precomputed_labs: Some(&labs),
         };
         dispatch_call!($mode, $observer, dither, &dither_params);
-        let mut indices = dither::dither_image($pixels, &dither_params, mpe_acc.as_mut());
+        let mut indices = dither::dither_image($pixels, &dither_params, None, $stop).at().at_str("dither RGB")?;
 
         // 5b. Run optimization
         //   Best:     full Viterbi DP (optimal run extension, ~26ms)
@@ -697,7 +703,7 @@ macro_rules! quantize_body {
                     &mut indices,
                     run_lambda,
                     $stop,
-                );
+                ).at().at_str("refine RGB scanlines with Viterbi")?;
             } else {
                 remap::run_extend_refine_with_labs(
                     &labs,
@@ -708,12 +714,12 @@ macro_rules! quantize_body {
                     &mut indices,
                     run_lambda,
                     $stop,
-                );
+                ).at().at_str("extend RGB runs")?;
             }
         }
 
         // Phase boundary: decide cancellation after the dither/remap step.
-        $stop.check().map_err(QuantizeError::Cancelled)?;
+        check_stop($stop).at_str("after RGB scanline processing")?;
 
         // 6. GIF frequency reorder (post-dither)
         let pal = if tuning.gif_frequency_reorder {
@@ -722,30 +728,26 @@ macro_rules! quantize_body {
             pal
         };
 
-        let mpe_result = mpe_acc.map(|acc| acc.finalize());
-
-        // Check min_ssim2 quality floor
-        if let Some(min) = $config.min_ssim2 {
-            let achieved = mpe_result
-                .as_ref()
-                .map(|r| r.ssimulacra2_estimate)
-                .unwrap_or(100.0);
-            if achieved < min {
-                return Err(QuantizeError::QualityNotMet {
-                    min_ssim2: min,
-                    achieved_ssim2: achieved,
-                });
-            }
-        }
+        let measure = |indices: &[u8]| {
+            metric::compute_rgb_from_labs(
+                &labs, pal.entries_oklab(), indices, $width, $height, &weights, $stop,
+            )
+        };
+        let mpe_result = if needs_metric {
+            Some(measure(&indices).at().at_str("measure RGB quality")?)
+        } else {
+            None
+        };
+        check_quality_floor($config, mpe_result.as_ref()).at().at_str("check quantization quality floor")?;
 
         // 7. Joint deflate+quantization optimization
         #[cfg(feature = "joint")]
-        let indices = if matches!(
+        let (indices, mpe_result) = if matches!(
             $config.output_format,
             OutputFormat::PngJoint | OutputFormat::PngMinSize
         ) {
             dispatch_call!($mode, $observer, joint, $config.joint_tolerance);
-            joint::optimize_rgb_with_labs(
+            let optimized = joint::optimize_rgb_with_labs(
                 &labs,
                 $width,
                 $height,
@@ -755,9 +757,16 @@ macro_rules! quantize_body {
                 $config.joint_deflate_effort,
                 $config.joint_tolerance,
                 $stop,
-            )
+            ).at().at_str("optimize RGB for DEFLATE")?;
+            let mpe_result = if needs_metric && optimized != indices {
+                Some(measure(&optimized).at().at_str("measure optimized RGB quality")?)
+            } else {
+                mpe_result
+            };
+            check_quality_floor($config, mpe_result.as_ref()).at().at_str("check optimized quality floor")?;
+            (optimized, mpe_result)
         } else {
-            indices
+            (indices, mpe_result)
         };
 
         Ok(dispatch_result!(
@@ -776,7 +785,7 @@ macro_rules! quantize_body {
 macro_rules! quantize_rgba_body {
     ($mode:ident,$observer:ident,$pixels:ident,$width:ident,$height:ident,$config:ident,$stop:ident, [$($signature:tt)*]) => {
         $($signature)* {
-        validate_inputs($pixels.len(), $width, $height, $config)?;
+        validate_inputs($pixels.len(), $width, $height, $config).at().at_str("validate input")?;
 
         // When target_ssim2 or min_ssim2 is set, force metric computation
         let needs_metric =
@@ -822,8 +831,7 @@ macro_rules! quantize_rgba_body {
 
         // Fast path: image already has ≤max_colors unique colors
         if let Some((exact_colors, has_transparent)) =
-            histogram::detect_exact_palette_rgba($pixels, max_colors, $stop)
-                .map_err(QuantizeError::Cancelled)?
+            histogram::detect_exact_palette_rgba($pixels, max_colors, $stop).at().at_str("detect exact RGBA palette")?
         {
             let rgb_colors: Vec<rgb::RGB<u8>> = exact_colors
                 .iter()
@@ -850,9 +858,11 @@ macro_rules! quantize_rgba_body {
             };
             let transparent_idx = pal.transparent_index().unwrap_or(0);
             let mut indices = if tuning.alpha_mode == AlphaMode::Full {
-                dither::simple_remap_rgba_alpha($pixels, &pal, transparent_idx)
+                dither::simple_remap_rgba_alpha($pixels, &pal, transparent_idx, $stop)
+                    .at().at_str("map exact RGBA palette")?
             } else {
-                dither::simple_remap_rgba($pixels, &pal, transparent_idx)
+                dither::simple_remap_rgba($pixels, &pal, transparent_idx, $stop)
+                    .at().at_str("map exact RGBA palette")?
             };
             let pal = if tuning.gif_frequency_reorder {
                 palette::reorder_by_frequency(&pal, &mut indices)
@@ -860,11 +870,20 @@ macro_rules! quantize_rgba_body {
                 pal
             };
             let mpe_result = if needs_metric {
-                Some(metric::MpeResult::zero($width, $height))
+                if tuning.alpha_mode == AlphaMode::Binary
+                    && exact_colors.iter().any(|c| c.a != 255)
+                {
+                    Some(metric::compute_mpe_rgba_with_stop(
+                        $pixels, pal.entries_rgba(), &indices, $width, $height, None, $stop,
+                    ).at().at_str("measure binary alpha quality")?)
+                } else {
+                    Some(metric::MpeResult::zero($width, $height))
+                }
             } else {
                 None
             };
             dispatch_call!($mode, $observer, exact);
+            check_quality_floor($config, mpe_result.as_ref()).at().at_str("check quantization quality floor")?;
             return Ok(dispatch_result!(
                 $mode,
                 $observer,
@@ -894,8 +913,7 @@ macro_rules! quantize_rgba_body {
         let labs = simd::batch_srgb_to_oklab_vec(&rgb_pixels);
 
         let weights = if use_masking {
-            masking::compute_masking_weights_rgba_with_stop($pixels, $width, $height, $stop)
-                .map_err(QuantizeError::Cancelled)?
+            masking::compute_masking_weights_rgba_with_stop($pixels, $width, $height, $stop).at().at_str("compute RGBA masking weights")?
         } else {
             vec![1.0f32; $pixels.len()]
         };
@@ -903,14 +921,13 @@ macro_rules! quantize_rgba_body {
         let (pal, mut indices) = if tuning.alpha_mode == AlphaMode::Full {
             // Full alpha quantization: 4D OKLabA pipeline
             let (hist, has_transparent) =
-                histogram::build_histogram_alpha($pixels, &weights, $stop)
-                    .map_err(QuantizeError::Cancelled)?;
+                histogram::build_histogram_alpha($pixels, &weights, $stop).at().at_str("build alpha histogram")?;
             let opaque_colors = if has_transparent {
                 max_colors.saturating_sub(1)
             } else {
                 max_colors
             };
-            let mut centroids = median_cut::wu_quantize_alpha(hist, opaque_colors, true, $stop);
+            let mut centroids = median_cut::wu_quantize_alpha(hist, opaque_colors, true, $stop).at().at_str("split and refine alpha palette")?;
 
             if kmeans_iters > 0 {
                 centroids = median_cut::refine_against_pixels_alpha(
@@ -920,11 +937,11 @@ macro_rules! quantize_rgba_body {
                     kmeans_iters,
                     $config.kmeans_sample_cap,
                     $stop,
-                );
+                ).at().at_str("refine alpha palette")?;
             }
 
             // Phase boundary: decide cancellation after the k-means refine step.
-            $stop.check().map_err(QuantizeError::Cancelled)?;
+            check_stop($stop).at_str("after alpha palette refinement")?;
 
             let pal = palette::Palette::from_centroids_alpha(
                 centroids,
@@ -956,7 +973,7 @@ macro_rules! quantize_rgba_body {
                 precomputed_labs: Some(&labs),
             };
             dispatch_call!($mode, $observer, dither, &dither_params);
-            let mut indices = dither::dither_image_rgba_alpha($pixels, &dither_params, None);
+            let mut indices = dither::dither_image_rgba_alpha($pixels, &dither_params, None, $stop).at().at_str("dither with alpha diffusion")?;
 
             if viterbi_lambda > 0.0 {
                 dispatch_call!($mode, $observer, refinement, viterbi_lambda, use_viterbi);
@@ -971,7 +988,7 @@ macro_rules! quantize_rgba_body {
                         &mut indices,
                         viterbi_lambda,
                         $stop,
-                    );
+                    ).at().at_str("refine RGBA scanlines with Viterbi")?;
                 } else {
                     remap::run_extend_refine_rgba_with_labs(
                         $pixels,
@@ -983,7 +1000,7 @@ macro_rules! quantize_rgba_body {
                         &mut indices,
                         viterbi_lambda,
                         $stop,
-                    );
+                    ).at().at_str("extend RGBA runs")?;
                 }
             }
 
@@ -991,14 +1008,13 @@ macro_rules! quantize_rgba_body {
         } else {
             // Binary transparency: opaque pipeline with transparent index
             let (hist, has_transparent) =
-                histogram::build_histogram_rgba_with_stop($pixels, &weights, $stop)
-                    .map_err(QuantizeError::Cancelled)?;
+                histogram::build_histogram_rgba_with_stop($pixels, &weights, $stop).at().at_str("build RGBA histogram")?;
             let opaque_colors = if has_transparent {
                 max_colors.saturating_sub(1)
             } else {
                 max_colors
             };
-            let mut centroids = median_cut::farthest_point_quantize(hist, opaque_colors, $stop);
+            let mut centroids = median_cut::farthest_point_quantize(hist, opaque_colors, $stop).at().at_str("seed and refine palette")?;
 
             if kmeans_iters > 0 {
                 centroids = median_cut::refine_against_pixels_rgba_from_labs(
@@ -1009,11 +1025,11 @@ macro_rules! quantize_rgba_body {
                     kmeans_iters,
                     $config.kmeans_sample_cap,
                     $stop,
-                );
+                ).at().at_str("refine RGBA palette")?;
             }
 
             // Phase boundary: decide cancellation after the k-means refine step.
-            $stop.check().map_err(QuantizeError::Cancelled)?;
+            check_stop($stop).at_str("after RGBA palette refinement")?;
 
             let mut pal = palette::Palette::from_centroids_sorted(
                 centroids,
@@ -1046,7 +1062,7 @@ macro_rules! quantize_rgba_body {
                 precomputed_labs: Some(&labs),
             };
             dispatch_call!($mode, $observer, dither, &dither_params);
-            let mut indices = dither::dither_image_rgba($pixels, &dither_params, None);
+            let mut indices = dither::dither_image_rgba($pixels, &dither_params, None, $stop).at().at_str("dither RGBA")?;
 
             if viterbi_lambda > 0.0 {
                 dispatch_call!($mode, $observer, refinement, viterbi_lambda, use_viterbi);
@@ -1061,7 +1077,7 @@ macro_rules! quantize_rgba_body {
                         &mut indices,
                         viterbi_lambda,
                         $stop,
-                    );
+                    ).at().at_str("refine RGBA scanlines with Viterbi")?;
                 } else {
                     remap::run_extend_refine_rgba_with_labs(
                         $pixels,
@@ -1073,15 +1089,12 @@ macro_rules! quantize_rgba_body {
                         &mut indices,
                         viterbi_lambda,
                         $stop,
-                    );
+                    ).at().at_str("extend RGBA runs")?;
                 }
             }
 
             (pal, indices)
         };
-
-        // Phase boundary: decide cancellation after the dither/remap step.
-        $stop.check().map_err(QuantizeError::Cancelled)?;
 
         // GIF frequency reorder (post-dither)
         let pal = if tuning.gif_frequency_reorder {
@@ -1090,44 +1103,28 @@ macro_rules! quantize_rgba_body {
             pal
         };
 
-        // Check min_ssim2 quality floor
-        // Note: RGBA path doesn't currently compute inline MPE (mpe_result is None).
-        // For min_ssim2 checking, we'd need standalone MPE computation here.
-        // For now, compute standalone MPE when min_ssim2 is set.
+        let measure = |indices: &[u8]| {
+            metric::compute_mpe_rgba_with_stop(
+                $pixels, pal.entries_rgba(), indices, $width, $height, None, $stop,
+            )
+        };
         let mpe_result = if needs_metric {
-            Some(metric::compute_mpe_rgba(
-                $pixels,
-                pal.entries_rgba(),
-                &indices,
-                $width,
-                $height,
-                None,
-            ))
+            Some(measure(&indices).at().at_str("measure RGBA quality")?)
         } else {
             None
         };
 
-        if let Some(min) = $config.min_ssim2 {
-            let achieved = mpe_result
-                .as_ref()
-                .map(|r| r.ssimulacra2_estimate)
-                .unwrap_or(100.0);
-            if achieved < min {
-                return Err(QuantizeError::QualityNotMet {
-                    min_ssim2: min,
-                    achieved_ssim2: achieved,
-                });
-            }
-        }
+        check_stop($stop).at_str("after RGBA scanline processing and quality measurement")?;
+        check_quality_floor($config, mpe_result.as_ref()).at().at_str("check quantization quality floor")?;
 
         // Joint deflate+quantization optimization
         #[cfg(feature = "joint")]
-        let indices = if matches!(
+        let (indices, mpe_result) = if matches!(
             $config.output_format,
             OutputFormat::PngJoint | OutputFormat::PngMinSize
         ) {
             dispatch_call!($mode, $observer, joint, $config.joint_tolerance);
-            joint::optimize_rgba_with_labs(
+            let optimized = joint::optimize_rgba_with_labs(
                 &labs,
                 $width,
                 $height,
@@ -1137,9 +1134,16 @@ macro_rules! quantize_rgba_body {
                 $config.joint_deflate_effort,
                 $config.joint_tolerance,
                 $stop,
-            )
+            ).at().at_str("optimize RGBA for DEFLATE")?;
+            let mpe_result = if needs_metric && optimized != indices {
+                Some(measure(&optimized).at().at_str("measure optimized RGBA quality")?)
+            } else {
+                mpe_result
+            };
+            check_quality_floor($config, mpe_result.as_ref()).at().at_str("check optimized quality floor")?;
+            (optimized, mpe_result)
         } else {
-            indices
+            (indices, mpe_result)
         };
 
         Ok(dispatch_result!(
@@ -1154,6 +1158,7 @@ macro_rules! quantize_rgba_body {
         }
     };
 }
+
 mod dispatch;
 pub use dispatch::{DispatchError, EffectiveDispatch};
 
@@ -1272,7 +1277,7 @@ impl QuantizeResult {
         width: usize,
         height: usize,
         config: &QuantizeConfig,
-    ) -> Result<QuantizeResult, QuantizeError> {
+    ) -> Result<QuantizeResult> {
         remap_rgb_impl(
             &self.palette,
             pixels,
@@ -1285,9 +1290,8 @@ impl QuantizeResult {
     }
 
     /// Same as [`remap`](Self::remap) but takes a [`stop`](enough::Stop) token,
-    /// polled at each scanline boundary of the Viterbi / run-extension refine.
-    /// Cancelling leaves the rows already refined in place and returns the
-    /// remaining ones as dithered — always a complete, valid index buffer.
+    /// polled during dithering and scanline refinement.
+    /// Returns a traced [`QuantizeError::Cancelled`] if a poll signals a stop.
     pub fn remap_with_stop(
         &self,
         pixels: &[rgb::RGB<u8>],
@@ -1295,7 +1299,7 @@ impl QuantizeResult {
         height: usize,
         config: &QuantizeConfig,
         stop: &dyn enough::Stop,
-    ) -> Result<QuantizeResult, QuantizeError> {
+    ) -> Result<QuantizeResult> {
         remap_rgb_impl(&self.palette, pixels, width, height, config, None, stop)
     }
 
@@ -1306,7 +1310,9 @@ impl QuantizeResult {
     /// preserved (no frequency reorder), making this suitable for GIF
     /// animation frames that share a global color table.
     /// A transparent-only palette returns [`QuantizeError::NoVisibleColors`]
-    /// when any input pixel has nonzero alpha.
+    /// when any input pixel has nonzero alpha. If the frame contains fully
+    /// transparent pixels, the palette must include a transparent entry.
+    /// Otherwise this returns [`QuantizeError::NoTransparentColor`].
     ///
     /// # Example
     ///
@@ -1332,7 +1338,7 @@ impl QuantizeResult {
         width: usize,
         height: usize,
         config: &QuantizeConfig,
-    ) -> Result<QuantizeResult, QuantizeError> {
+    ) -> Result<QuantizeResult> {
         remap_rgba_impl(
             &self.palette,
             pixels,
@@ -1354,7 +1360,7 @@ impl QuantizeResult {
         height: usize,
         config: &QuantizeConfig,
         stop: &dyn enough::Stop,
-    ) -> Result<QuantizeResult, QuantizeError> {
+    ) -> Result<QuantizeResult> {
         remap_rgba_impl(&self.palette, pixels, width, height, config, None, stop)
     }
 
@@ -1376,7 +1382,7 @@ impl QuantizeResult {
         height: usize,
         config: &QuantizeConfig,
         prev_indices: &[u8],
-    ) -> Result<QuantizeResult, QuantizeError> {
+    ) -> Result<QuantizeResult> {
         remap_rgb_impl(
             &self.palette,
             pixels,
@@ -1398,7 +1404,7 @@ impl QuantizeResult {
         height: usize,
         config: &QuantizeConfig,
         prev_indices: &[u8],
-    ) -> Result<QuantizeResult, QuantizeError> {
+    ) -> Result<QuantizeResult> {
         remap_rgba_impl(
             &self.palette,
             pixels,
@@ -1507,7 +1513,7 @@ pub fn quantize(
     width: usize,
     height: usize,
     config: &QuantizeConfig,
-) -> Result<QuantizeResult, QuantizeError> {
+) -> Result<QuantizeResult> {
     quantize_with_stop(pixels, width, height, config, &enough::Unstoppable)
 }
 
@@ -1523,7 +1529,7 @@ pub fn quantize_with_stop(
     height: usize,
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
-) -> Result<QuantizeResult, QuantizeError>
+) -> Result<QuantizeResult>
 ]);
 
 /// Quantize with an opt-in report of resolved settings and executed stages.
@@ -1538,7 +1544,7 @@ pub fn quantize_with_dispatch(
     height: usize,
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
-) -> Result<(QuantizeResult, EffectiveDispatch), DispatchError> {
+) -> core::result::Result<(QuantizeResult, EffectiveDispatch), DispatchError> {
     let mut report = dispatch::Capture::default();
     let result = quantize_impl(pixels, width, height, config, stop, &mut report);
     report.complete(result)
@@ -1551,7 +1557,7 @@ fn quantize_impl<S: dispatch::Sink>(
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
     report: &mut S,
-) -> Result<QuantizeResult, QuantizeError>
+) -> Result<QuantizeResult>
 ]);
 
 /// Quantize an RGBA image to an indexed palette.
@@ -1583,7 +1589,7 @@ pub fn quantize_rgba(
     width: usize,
     height: usize,
     config: &QuantizeConfig,
-) -> Result<QuantizeResult, QuantizeError> {
+) -> Result<QuantizeResult> {
     quantize_rgba_with_stop(pixels, width, height, config, &enough::Unstoppable)
 }
 
@@ -1599,7 +1605,7 @@ pub fn quantize_rgba_with_stop(
     height: usize,
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
-) -> Result<QuantizeResult, QuantizeError>
+) -> Result<QuantizeResult>
 ]);
 
 /// Quantize with an opt-in report of resolved settings and executed stages.
@@ -1614,7 +1620,7 @@ pub fn quantize_rgba_with_dispatch(
     height: usize,
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
-) -> Result<(QuantizeResult, EffectiveDispatch), DispatchError> {
+) -> core::result::Result<(QuantizeResult, EffectiveDispatch), DispatchError> {
     let mut report = dispatch::Capture::default();
     let result = quantize_rgba_impl(pixels, width, height, config, stop, &mut report);
     report.complete(result)
@@ -1627,7 +1633,7 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
     report: &mut S,
-) -> Result<QuantizeResult, QuantizeError>
+) -> Result<QuantizeResult>
 ]);
 
 /// Build a shared palette from multiple RGB frames.
@@ -1636,7 +1642,7 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
 /// palette is optimized across all frames. Call [`QuantizeResult::remap()`] on
 /// each frame to produce per-frame indices against the shared palette.
 ///
-/// The returned result has empty indices — only the palette is meaningful.
+/// The returned result has empty indices. Per-frame quality settings apply during remapping.
 ///
 /// # Example
 ///
@@ -1659,57 +1665,26 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
 pub fn build_palette(
     frames: &[ImgRef<'_, rgb::RGB<u8>>],
     config: &QuantizeConfig,
-) -> Result<QuantizeResult, QuantizeError> {
+) -> Result<QuantizeResult> {
     build_palette_with_stop(frames, config, &enough::Unstoppable)
 }
 
-/// Same as [`build_palette`] but takes a [`stop`](enough::Stop) token: when it
-/// fires, the k-means refinement returns the centroids it has converged so far
-/// and palette construction finishes on those, so the call still yields a usable
-/// shared palette instead of running every iteration to completion.
+/// Same as [`build_palette`] with cooperative cancellation. An observed stop
+/// returns [`QuantizeError::Cancelled`] with the stop reason and its location.
 pub fn build_palette_with_stop(
     frames: &[ImgRef<'_, rgb::RGB<u8>>],
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
-) -> Result<QuantizeResult, QuantizeError> {
-    if frames.is_empty() {
-        return Err(QuantizeError::ZeroDimension);
-    }
-    // The per-frame pixels are concatenated into one `all_pixels` buffer, so the
-    // scratch allocations scale with the *total* across frames, not the largest
-    // frame — cap the sum.
-    let mut total_pixels = 0usize;
-    for frame in frames {
-        if frame.width() == 0 || frame.height() == 0 {
-            return Err(QuantizeError::ZeroDimension);
-        }
-        let frame_pixels =
-            frame
-                .width()
-                .checked_mul(frame.height())
-                .ok_or(QuantizeError::DimensionOverflow {
-                    width: frame.width(),
-                    height: frame.height(),
-                })?;
-        total_pixels =
-            total_pixels
-                .checked_add(frame_pixels)
-                .ok_or(QuantizeError::DimensionOverflow {
-                    width: frame.width(),
-                    height: frame.height(),
-                })?;
-    }
-    if config.max_colors < 2 || config.max_colors > 256 {
-        return Err(QuantizeError::InvalidMaxColors(config.max_colors));
-    }
-    check_pixel_cap(total_pixels, config)?;
+) -> Result<QuantizeResult> {
+    validate_palette_frames(frames, config)
+        .at()
+        .at_str("validate shared palette frames")?;
 
     let tuning = QuantizeTuning::from_config(config);
     let max_colors = config.max_colors as usize;
 
     // Fast path: all frames combined have ≤max_colors unique colors
-    let all_exact = detect_exact_palette_multi_rgb(frames, max_colors, stop)
-        .map_err(QuantizeError::Cancelled)?;
+    let all_exact = detect_exact_palette_multi_rgb(frames, max_colors, stop).at()?;
     if let Some(exact_colors) = all_exact {
         let centroids = simd::batch_srgb_to_oklab_vec(&exact_colors);
         let mut pal =
@@ -1735,20 +1710,18 @@ pub fn build_palette_with_stop(
     let mut all_weights: Vec<f32> = Vec::new();
 
     for frame in frames {
-        stop.check().map_err(QuantizeError::Cancelled)?;
+        check_stop(stop)?;
         let pixels: Vec<rgb::RGB<u8>> = frame.pixels().collect();
         let w = frame.width();
         let h = frame.height();
 
         let weights = if use_masking {
-            masking::compute_masking_weights_with_stop(&pixels, w, h, stop)
-                .map_err(QuantizeError::Cancelled)?
+            masking::compute_masking_weights_with_stop(&pixels, w, h, stop).at()?
         } else {
             vec![1.0f32; pixels.len()]
         };
 
-        let hist = histogram::build_histogram_with_stop(&pixels, &weights, stop)
-            .map_err(QuantizeError::Cancelled)?;
+        let hist = histogram::build_histogram_with_stop(&pixels, &weights, stop).at()?;
         merged_hist.extend_from_slice(&hist);
 
         if kmeans_iters > 0 {
@@ -1758,7 +1731,7 @@ pub fn build_palette_with_stop(
     }
 
     // Farthest-point seeding on merged histogram
-    let mut centroids = median_cut::farthest_point_quantize(merged_hist, max_colors, stop);
+    let mut centroids = median_cut::farthest_point_quantize(merged_hist, max_colors, stop).at()?;
 
     // K-means refinement against all pixels (internally subsampled)
     if kmeans_iters > 0 {
@@ -1769,16 +1742,15 @@ pub fn build_palette_with_stop(
             kmeans_iters,
             config.kmeans_sample_cap,
             stop,
-        );
+        )
+        .at()?;
     }
 
     let mut pal = palette::Palette::from_centroids_sorted(centroids, false, tuning.sort_strategy);
     pal.build_nn_cache();
 
-    // A cancelled run breaks out of the loops above with whatever it had, which
-    // would silently hand back a degraded palette. Report it instead — same
-    // contract as `quantize_with_stop`.
-    stop.check().map_err(QuantizeError::Cancelled)?;
+    // Poll after building the palette cache.
+    check_stop(stop)?;
 
     Ok(QuantizeResult {
         palette: pal,
@@ -1793,7 +1765,7 @@ pub fn build_palette_with_stop(
 /// palette is optimized across all frames. Call [`QuantizeResult::remap_rgba()`]
 /// on each frame to produce per-frame indices against the shared palette.
 ///
-/// The returned result has empty indices — only the palette is meaningful.
+/// The returned result has empty indices. Per-frame quality settings apply during remapping.
 ///
 /// # Example
 ///
@@ -1816,7 +1788,7 @@ pub fn build_palette_with_stop(
 pub fn build_palette_rgba(
     frames: &[ImgRef<'_, rgb::RGBA<u8>>],
     config: &QuantizeConfig,
-) -> Result<QuantizeResult, QuantizeError> {
+) -> Result<QuantizeResult> {
     build_palette_rgba_with_stop(frames, config, &enough::Unstoppable)
 }
 
@@ -1826,45 +1798,16 @@ pub fn build_palette_rgba_with_stop(
     frames: &[ImgRef<'_, rgb::RGBA<u8>>],
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
-) -> Result<QuantizeResult, QuantizeError> {
-    if frames.is_empty() {
-        return Err(QuantizeError::ZeroDimension);
-    }
-    // The per-frame pixels are concatenated into one `all_pixels` buffer, so the
-    // scratch allocations scale with the *total* across frames, not the largest
-    // frame — cap the sum.
-    let mut total_pixels = 0usize;
-    for frame in frames {
-        if frame.width() == 0 || frame.height() == 0 {
-            return Err(QuantizeError::ZeroDimension);
-        }
-        let frame_pixels =
-            frame
-                .width()
-                .checked_mul(frame.height())
-                .ok_or(QuantizeError::DimensionOverflow {
-                    width: frame.width(),
-                    height: frame.height(),
-                })?;
-        total_pixels =
-            total_pixels
-                .checked_add(frame_pixels)
-                .ok_or(QuantizeError::DimensionOverflow {
-                    width: frame.width(),
-                    height: frame.height(),
-                })?;
-    }
-    if config.max_colors < 2 || config.max_colors > 256 {
-        return Err(QuantizeError::InvalidMaxColors(config.max_colors));
-    }
-    check_pixel_cap(total_pixels, config)?;
+) -> Result<QuantizeResult> {
+    validate_palette_frames(frames, config)
+        .at()
+        .at_str("validate shared palette frames")?;
 
     let tuning = QuantizeTuning::from_config(config);
     let max_colors = config.max_colors as usize;
 
     // Fast path: all frames combined have ≤max_colors unique colors
-    let all_exact = detect_exact_palette_multi_rgba(frames, max_colors, stop)
-        .map_err(QuantizeError::Cancelled)?;
+    let all_exact = detect_exact_palette_multi_rgba(frames, max_colors, stop).at()?;
     if let Some((exact_colors, has_transparent)) = all_exact {
         if tuning.alpha_mode == AlphaMode::Full {
             let rgb_colors: Vec<rgb::RGB<u8>> = exact_colors
@@ -1920,14 +1863,13 @@ pub fn build_palette_rgba_with_stop(
 
     // Collect pixels and weights from all frames (masking is per-frame/spatial)
     for frame in frames {
-        stop.check().map_err(QuantizeError::Cancelled)?;
+        check_stop(stop)?;
         let pixels: Vec<rgb::RGBA<u8>> = frame.pixels().collect();
         let w = frame.width();
         let h = frame.height();
 
         let weights = if use_masking {
-            masking::compute_masking_weights_rgba_with_stop(&pixels, w, h, stop)
-                .map_err(QuantizeError::Cancelled)?
+            masking::compute_masking_weights_rgba_with_stop(&pixels, w, h, stop).at()?
         } else {
             vec![1.0f32; pixels.len()]
         };
@@ -1939,10 +1881,9 @@ pub fn build_palette_rgba_with_stop(
     let pal = if tuning.alpha_mode == AlphaMode::Full {
         // Full alpha: 4D OKLabA histogram and median cut
         let (merged_hist, has_transparent) =
-            histogram::build_histogram_alpha(&all_pixels, &all_weights, stop)
-                .map_err(QuantizeError::Cancelled)?;
+            histogram::build_histogram_alpha(&all_pixels, &all_weights, stop).at()?;
         let colors = max_colors - usize::from(has_transparent);
-        let mut centroids = median_cut::wu_quantize_alpha(merged_hist, colors, true, stop);
+        let mut centroids = median_cut::wu_quantize_alpha(merged_hist, colors, true, stop).at()?;
 
         if kmeans_iters > 0 {
             centroids = median_cut::refine_against_pixels_alpha(
@@ -1952,7 +1893,8 @@ pub fn build_palette_rgba_with_stop(
                 kmeans_iters,
                 config.kmeans_sample_cap,
                 stop,
-            );
+            )
+            .at()?;
         }
 
         let mut p = palette::Palette::from_centroids_alpha(
@@ -1965,8 +1907,7 @@ pub fn build_palette_rgba_with_stop(
     } else {
         // Binary alpha: 3D OKLab histogram, transparent pixels excluded
         let (merged_hist, has_transparent) =
-            histogram::build_histogram_rgba_with_stop(&all_pixels, &all_weights, stop)
-                .map_err(QuantizeError::Cancelled)?;
+            histogram::build_histogram_rgba_with_stop(&all_pixels, &all_weights, stop).at()?;
 
         let opaque_colors = if has_transparent {
             max_colors.saturating_sub(1)
@@ -1974,7 +1915,8 @@ pub fn build_palette_rgba_with_stop(
             max_colors
         };
 
-        let mut centroids = median_cut::farthest_point_quantize(merged_hist, opaque_colors, stop);
+        let mut centroids =
+            median_cut::farthest_point_quantize(merged_hist, opaque_colors, stop).at()?;
 
         if kmeans_iters > 0 {
             centroids = median_cut::refine_against_pixels_rgba(
@@ -1984,7 +1926,8 @@ pub fn build_palette_rgba_with_stop(
                 kmeans_iters,
                 config.kmeans_sample_cap,
                 stop,
-            );
+            )
+            .at()?;
         }
 
         let mut p = palette::Palette::from_centroids_sorted(
@@ -1996,16 +1939,64 @@ pub fn build_palette_rgba_with_stop(
         p
     };
 
-    // A cancelled run breaks out of the loops above with whatever it had, which
-    // would silently hand back a degraded palette. Report it instead — same
-    // contract as `quantize_with_stop`.
-    stop.check().map_err(QuantizeError::Cancelled)?;
+    // Poll after building the palette cache.
+    check_stop(stop)?;
 
     Ok(QuantizeResult {
         palette: pal,
         indices: Vec::new(),
         mpe_result: None,
     })
+}
+
+fn validate_palette_frames<T>(frames: &[ImgRef<'_, T>], config: &QuantizeConfig) -> Result<()> {
+    if frames.is_empty() {
+        return Err(at!(QuantizeError::ZeroDimension));
+    }
+    // The per-frame pixels are concatenated into one `all_pixels` buffer, so the
+    // scratch allocations scale with the *total* across frames, not the largest
+    // frame — cap the sum.
+    let mut total_pixels = 0usize;
+    for frame in frames {
+        if frame.width() == 0 || frame.height() == 0 {
+            return Err(at!(QuantizeError::ZeroDimension));
+        }
+        let frame_pixels = frame.width().checked_mul(frame.height()).ok_or_else(|| {
+            at!(QuantizeError::DimensionOverflow {
+                width: frame.width(),
+                height: frame.height(),
+            })
+        })?;
+        total_pixels = total_pixels.checked_add(frame_pixels).ok_or_else(|| {
+            at!(QuantizeError::DimensionOverflow {
+                width: frame.width(),
+                height: frame.height(),
+            })
+        })?;
+    }
+    if config.max_colors < 2 || config.max_colors > 256 {
+        return Err(at!(QuantizeError::InvalidMaxColors(config.max_colors)));
+    }
+    check_pixel_cap(total_pixels, config).at()?;
+
+    for (index, frame) in frames.iter().enumerate() {
+        let (width, height, stride) = (frame.width(), frame.height(), frame.stride());
+        let len = frame.buf().len();
+        // The last row may omit trailing padding.
+        let required = (height - 1)
+            .checked_mul(stride)
+            .and_then(|span| span.checked_add(width));
+        if stride < width || required.is_none_or(|required| len < required) {
+            return Err(at!(QuantizeError::InvalidFrameLayout {
+                index,
+                width,
+                height,
+                stride,
+                len
+            }));
+        }
+    }
+    Ok(())
 }
 
 /// Internal: remap RGB pixels against an existing palette.
@@ -2017,29 +2008,30 @@ fn remap_rgb_impl(
     config: &QuantizeConfig,
     prev_indices: Option<&[u8]>,
     stop: &dyn enough::Stop,
-) -> Result<QuantizeResult, QuantizeError> {
+) -> Result<QuantizeResult> {
     if width == 0 || height == 0 {
-        return Err(QuantizeError::ZeroDimension);
+        return Err(at!(QuantizeError::ZeroDimension));
     }
     let expected = width
         .checked_mul(height)
-        .ok_or(QuantizeError::DimensionOverflow { width, height })?;
+        .ok_or_else(|| at!(QuantizeError::DimensionOverflow { width, height }))?;
     // Checked on the declared dimensions, before the buffer-length check: an
     // out-of-policy frame size is rejected without reasoning about a buffer
     // that large in the first place.
-    check_pixel_cap(expected, config)?;
+    check_pixel_cap(expected, config).at()?;
     if pixels.len() != expected {
-        return Err(QuantizeError::DimensionMismatch {
+        return Err(at!(QuantizeError::DimensionMismatch {
             len: pixels.len(),
             width,
             height,
-        });
+        }));
     }
     if let Some(prev) = prev_indices {
-        validate_prev_indices(prev, expected, source_palette.len())?;
+        validate_prev_indices(prev, expected, source_palette.len()).at()?;
     }
 
-    stop.check().map_err(QuantizeError::Cancelled)?;
+    validate_quality_settings(config).at()?;
+    check_stop(stop)?;
     // A transparent-only palette has no valid seed for color search.
     // Reject visible input instead of indexing beyond its sole entry or
     // silently replacing visible pixels with transparency.
@@ -2048,7 +2040,7 @@ fn remap_rgb_impl(
         .iter()
         .all(|entry| entry[3] == 0)
     {
-        return Err(QuantizeError::NoVisibleColors);
+        return Err(at!(QuantizeError::NoVisibleColors));
     }
 
     // When target_ssim2 or min_ssim2 is set, force metric computation
@@ -2099,8 +2091,7 @@ fn remap_rgb_impl(
     let labs = simd::batch_srgb_to_oklab_vec(pixels);
 
     let weights = if use_masking {
-        masking::compute_masking_weights_from_labs_with_stop(&labs, width, height, stop)
-            .map_err(QuantizeError::Cancelled)?
+        masking::compute_masking_weights_from_labs_with_stop(&labs, width, height, stop).at()?
     } else {
         vec![1.0f32; pixels.len()]
     };
@@ -2116,7 +2107,7 @@ fn remap_rgb_impl(
         prev_indices,
         precomputed_labs: Some(&labs),
     };
-    let mut indices = dither::dither_image(pixels, &dither_params, None);
+    let mut indices = dither::dither_image(pixels, &dither_params, None, stop).at()?;
 
     let run_lambda = if use_masking {
         config
@@ -2142,7 +2133,8 @@ fn remap_rgb_impl(
                 &mut indices,
                 run_lambda,
                 stop,
-            );
+            )
+            .at()?;
         } else {
             remap::run_extend_refine_with_labs(
                 &labs,
@@ -2153,7 +2145,8 @@ fn remap_rgb_impl(
                 &mut indices,
                 run_lambda,
                 stop,
-            );
+            )
+            .at()?;
         }
     }
 
@@ -2164,38 +2157,21 @@ fn remap_rgb_impl(
         } else {
             None
         };
-        Some(metric::compute_mpe(
-            pixels,
-            pal.entries(),
-            &indices,
-            width,
-            height,
-            w,
-        ))
+        Some(
+            metric::compute_mpe_with_stop(pixels, pal.entries(), &indices, width, height, w, stop)
+                .at()
+                .at_str("measure RGB remap quality")?,
+        )
     } else {
         None
     };
 
-    // Check min_ssim2 quality floor
-    if let Some(min) = config.min_ssim2 {
-        let achieved = mpe_result
-            .as_ref()
-            .map(|r| r.ssimulacra2_estimate)
-            .unwrap_or(100.0);
-        if achieved < min {
-            return Err(QuantizeError::QualityNotMet {
-                min_ssim2: min,
-                achieved_ssim2: achieved,
-            });
-        }
-    }
+    check_stop(stop)?;
 
-    // A cancelled run breaks out of the scanline refine with the rows it had,
-    // which would silently hand back a degraded image. Report it instead — same
-    // contract as `quantize_with_stop`.
-    stop.check().map_err(QuantizeError::Cancelled)?;
+    check_quality_floor(config, mpe_result.as_ref())
+        .at()
+        .at_str("check remap quality floor")?;
 
-    // No frequency reorder — palette order must be stable for shared-palette use.
     Ok(QuantizeResult {
         palette: pal,
         indices,
@@ -2212,39 +2188,44 @@ fn remap_rgba_impl(
     config: &QuantizeConfig,
     prev_indices: Option<&[u8]>,
     stop: &dyn enough::Stop,
-) -> Result<QuantizeResult, QuantizeError> {
+) -> Result<QuantizeResult> {
     if width == 0 || height == 0 {
-        return Err(QuantizeError::ZeroDimension);
+        return Err(at!(QuantizeError::ZeroDimension));
     }
     let expected = width
         .checked_mul(height)
-        .ok_or(QuantizeError::DimensionOverflow { width, height })?;
+        .ok_or_else(|| at!(QuantizeError::DimensionOverflow { width, height }))?;
     // Checked on the declared dimensions, before the buffer-length check: an
     // out-of-policy frame size is rejected without reasoning about a buffer
     // that large in the first place.
-    check_pixel_cap(expected, config)?;
+    check_pixel_cap(expected, config).at()?;
     if pixels.len() != expected {
-        return Err(QuantizeError::DimensionMismatch {
+        return Err(at!(QuantizeError::DimensionMismatch {
             len: pixels.len(),
             width,
             height,
-        });
+        }));
     }
     if let Some(prev) = prev_indices {
-        validate_prev_indices(prev, expected, source_palette.len())?;
+        validate_prev_indices(prev, expected, source_palette.len()).at()?;
     }
 
-    stop.check().map_err(QuantizeError::Cancelled)?;
-    // A transparent-only palette has no valid seed for color search.
-    // Reject visible input instead of indexing beyond its sole entry or
-    // silently replacing visible pixels with transparency.
-    if source_palette
-        .entries_rgba()
-        .iter()
-        .all(|entry| entry[3] == 0)
-        && pixels.iter().any(|p| p.a != 0)
-    {
-        return Err(QuantizeError::NoVisibleColors);
+    validate_quality_settings(config).at()?;
+    check_stop(stop)?;
+    let unsupported_alpha = if source_palette.transparent_index().is_none() {
+        Some((false, QuantizeError::NoTransparentColor))
+    } else if source_palette.len() == 1 {
+        Some((true, QuantizeError::NoVisibleColors))
+    } else {
+        None
+    };
+    if let Some((visible, error)) = unsupported_alpha {
+        for chunk in pixels.chunks(CANCEL_STRIDE) {
+            if chunk.iter().any(|p| (p.a != 0) == visible) {
+                return Err(at!(error));
+            }
+            check_stop(stop)?;
+        }
     }
 
     // When target_ssim2 or min_ssim2 is set, force metric computation
@@ -2299,8 +2280,7 @@ fn remap_rgba_impl(
     let labs = simd::batch_srgb_to_oklab_vec(&rgb_pixels);
 
     let weights = if use_masking {
-        masking::compute_masking_weights_rgba_with_stop(pixels, width, height, stop)
-            .map_err(QuantizeError::Cancelled)?
+        masking::compute_masking_weights_rgba_with_stop(pixels, width, height, stop).at()?
     } else {
         vec![1.0f32; pixels.len()]
     };
@@ -2321,9 +2301,9 @@ fn remap_rgba_impl(
         precomputed_labs: Some(&labs),
     };
     let mut indices = if has_full_alpha {
-        dither::dither_image_rgba_alpha(pixels, &dither_params, None)
+        dither::dither_image_rgba_alpha(pixels, &dither_params, None, stop).at()?
     } else {
-        dither::dither_image_rgba(pixels, &dither_params, None)
+        dither::dither_image_rgba(pixels, &dither_params, None, stop).at()?
     };
 
     let run_lambda = if use_masking {
@@ -2350,7 +2330,8 @@ fn remap_rgba_impl(
                 &mut indices,
                 run_lambda,
                 stop,
-            );
+            )
+            .at()?;
         } else {
             remap::run_extend_refine_rgba_with_labs(
                 pixels,
@@ -2362,44 +2343,36 @@ fn remap_rgba_impl(
                 &mut indices,
                 run_lambda,
                 stop,
-            );
+            )
+            .at()?;
         }
     }
 
     // Compute MPE quality metric if requested
     let mpe_result = if needs_metric {
-        Some(metric::compute_mpe_rgba(
-            pixels,
-            pal.entries_rgba(),
-            &indices,
-            width,
-            height,
-            None,
-        ))
+        Some(
+            metric::compute_mpe_rgba_with_stop(
+                pixels,
+                pal.entries_rgba(),
+                &indices,
+                width,
+                height,
+                None,
+                stop,
+            )
+            .at()
+            .at_str("measure RGBA remap quality")?,
+        )
     } else {
         None
     };
 
-    // Check min_ssim2 quality floor
-    if let Some(min) = config.min_ssim2 {
-        let achieved = mpe_result
-            .as_ref()
-            .map(|r| r.ssimulacra2_estimate)
-            .unwrap_or(100.0);
-        if achieved < min {
-            return Err(QuantizeError::QualityNotMet {
-                min_ssim2: min,
-                achieved_ssim2: achieved,
-            });
-        }
-    }
+    check_stop(stop)?;
 
-    // A cancelled run breaks out of the scanline refine with the rows it had,
-    // which would silently hand back a degraded image. Report it instead — same
-    // contract as `quantize_with_stop`.
-    stop.check().map_err(QuantizeError::Cancelled)?;
+    check_quality_floor(config, mpe_result.as_ref())
+        .at()
+        .at_str("check remap quality floor")?;
 
-    // No frequency reorder — palette order must be stable for shared-palette use.
     Ok(QuantizeResult {
         palette: pal,
         indices,
@@ -2412,13 +2385,13 @@ fn detect_exact_palette_multi_rgb(
     frames: &[ImgRef<'_, rgb::RGB<u8>>],
     max_colors: usize,
     stop: &dyn enough::Stop,
-) -> Result<Option<Vec<rgb::RGB<u8>>>, enough::StopReason> {
+) -> Result<Option<Vec<rgb::RGB<u8>>>> {
     let mut seen = alloc::collections::BTreeSet::new();
     for frame in frames {
         let mut pixels = frame.pixels();
         let count = frame.width() * frame.height();
         for start in (0..count).step_by(CANCEL_STRIDE) {
-            stop.check()?;
+            check_stop(stop)?;
             for p in pixels.by_ref().take((count - start).min(CANCEL_STRIDE)) {
                 let key = (p.r as u32) << 16 | (p.g as u32) << 8 | p.b as u32;
                 seen.insert(key);
@@ -2445,14 +2418,14 @@ fn detect_exact_palette_multi_rgba(
     frames: &[ImgRef<'_, rgb::RGBA<u8>>],
     max_colors: usize,
     stop: &dyn enough::Stop,
-) -> Result<Option<histogram::RgbaExactPalette>, enough::StopReason> {
+) -> Result<Option<histogram::RgbaExactPalette>> {
     let mut seen = alloc::collections::BTreeSet::new();
     let mut has_transparent = false;
     for frame in frames {
         let mut pixels = frame.pixels();
         let count = frame.width() * frame.height();
         for start in (0..count).step_by(CANCEL_STRIDE) {
-            stop.check()?;
+            check_stop(stop)?;
             for p in pixels.by_ref().take((count - start).min(CANCEL_STRIDE)) {
                 if p.a == 0 {
                     has_transparent = true;
@@ -2487,23 +2460,19 @@ fn detect_exact_palette_multi_rgba(
 /// The buffer must be exactly `expected_len` (full-frame) and every entry must
 /// be a valid index into a palette of size `palette_len`. Returning `Err` here
 /// prevents downstream slice-OOB panics in the dither path.
-fn validate_prev_indices(
-    prev: &[u8],
-    expected_len: usize,
-    palette_len: usize,
-) -> Result<(), QuantizeError> {
+fn validate_prev_indices(prev: &[u8], expected_len: usize, palette_len: usize) -> Result<()> {
     if prev.len() != expected_len {
-        return Err(QuantizeError::DimensionMismatch {
+        return Err(at!(QuantizeError::DimensionMismatch {
             len: prev.len(),
             width: expected_len,
             height: 1,
-        });
+        }));
     }
     if let Some(&bad) = prev.iter().find(|&&i| (i as usize) >= palette_len) {
-        return Err(QuantizeError::InvalidIndex {
+        return Err(at!(QuantizeError::InvalidIndex {
             index: bad as u32,
             palette_len,
-        });
+        }));
     }
     Ok(())
 }
@@ -2513,25 +2482,58 @@ fn validate_inputs(
     width: usize,
     height: usize,
     config: &QuantizeConfig,
-) -> Result<(), QuantizeError> {
+) -> Result<()> {
     if width == 0 || height == 0 {
-        return Err(QuantizeError::ZeroDimension);
+        return Err(at!(QuantizeError::ZeroDimension));
     }
     let expected = width
         .checked_mul(height)
-        .ok_or(QuantizeError::DimensionOverflow { width, height })?;
+        .ok_or_else(|| at!(QuantizeError::DimensionOverflow { width, height }))?;
     // See the note in `remap_rgb_impl`: the cap is a policy check on the
     // declared dimensions, so it runs before the buffer-length check.
-    check_pixel_cap(expected, config)?;
+    check_pixel_cap(expected, config).at()?;
     if pixel_count != expected {
-        return Err(QuantizeError::DimensionMismatch {
+        return Err(at!(QuantizeError::DimensionMismatch {
             len: pixel_count,
             width,
             height,
-        });
+        }));
     }
     if config.max_colors < 2 || config.max_colors > 256 {
-        return Err(QuantizeError::InvalidMaxColors(config.max_colors));
+        return Err(at!(QuantizeError::InvalidMaxColors(config.max_colors)));
+    }
+    validate_quality_settings(config).at()
+}
+
+fn validate_quality_settings(config: &QuantizeConfig) -> Result<()> {
+    if let Some(value) = config.target_ssim2
+        && !value.is_finite()
+    {
+        return Err(at!(QuantizeError::InvalidQualityScore {
+            setting: "target_ssim2",
+            value
+        }));
+    }
+    if let Some(value) = config.min_ssim2
+        && !value.is_finite()
+    {
+        return Err(at!(QuantizeError::InvalidQualityScore {
+            setting: "min_ssim2",
+            value
+        }));
+    }
+    Ok(())
+}
+
+fn check_quality_floor(config: &QuantizeConfig, metric: Option<&metric::MpeResult>) -> Result<()> {
+    if let Some(min_ssim2) = config.min_ssim2 {
+        let achieved_ssim2 = metric.map_or(100.0, |result| result.ssimulacra2_estimate);
+        if achieved_ssim2 < min_ssim2 {
+            return Err(at!(QuantizeError::QualityNotMet {
+                min_ssim2,
+                achieved_ssim2
+            }));
+        }
     }
     Ok(())
 }
@@ -2544,11 +2546,11 @@ fn validate_inputs(
 /// Applies to `quantize`, `remap` and `build_palette` alike: each one allocates
 /// that scratch, so capping only `quantize` would leave the other two open to
 /// the same untrusted-dimension pressure.
-fn check_pixel_cap(pixels: usize, config: &QuantizeConfig) -> Result<(), QuantizeError> {
+fn check_pixel_cap(pixels: usize, config: &QuantizeConfig) -> Result<()> {
     if let Some(max) = config.max_pixels
         && pixels > max
     {
-        return Err(QuantizeError::TooManyPixels { pixels, max });
+        return Err(at!(QuantizeError::TooManyPixels { pixels, max }));
     }
     Ok(())
 }
@@ -2572,7 +2574,7 @@ mod with_stop_entry_point_tests {
     }
 
     impl enough::Stop for CountingStop {
-        fn check(&self) -> Result<(), enough::StopReason> {
+        fn check(&self) -> core::result::Result<(), enough::StopReason> {
             self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
@@ -2611,15 +2613,12 @@ mod with_stop_entry_point_tests {
     struct AlwaysStop;
 
     impl enough::Stop for AlwaysStop {
-        fn check(&self) -> Result<(), enough::StopReason> {
+        fn check(&self) -> core::result::Result<(), enough::StopReason> {
             Err(enough::StopReason::Cancelled)
         }
     }
 
-    /// Cancelling must be *reported*, not absorbed. The inner loops break early
-    /// with partial work, so without an explicit check at the end these entry
-    /// points would hand back a quietly degraded palette or image — which a
-    /// caller cannot distinguish from a good one.
+    /// Entry points propagate cancellation before returning a palette or image.
     #[test]
     fn cancelled_entry_points_report_cancelled_instead_of_degrading() {
         let (w, h) = (32usize, 32usize);
@@ -2632,14 +2631,18 @@ mod with_stop_entry_point_tests {
 
         assert!(
             matches!(
-                build_palette_with_stop(&[frame], &cfg, &AlwaysStop),
+                build_palette_with_stop(&[frame], &cfg, &AlwaysStop)
+                    .as_ref()
+                    .map_err(whereat::At::error),
                 Err(QuantizeError::Cancelled(_))
             ),
             "build_palette_with_stop must report cancellation"
         );
         assert!(
             matches!(
-                build_palette_rgba_with_stop(&[frame_rgba], &cfg_rgba, &AlwaysStop),
+                build_palette_rgba_with_stop(&[frame_rgba], &cfg_rgba, &AlwaysStop)
+                    .as_ref()
+                    .map_err(whereat::At::error),
                 Err(QuantizeError::Cancelled(_))
             ),
             "build_palette_rgba_with_stop must report cancellation"
@@ -2648,7 +2651,10 @@ mod with_stop_entry_point_tests {
         let shared = quantize(&px, w, h, &cfg).expect("quantize must succeed");
         assert!(
             matches!(
-                shared.remap_with_stop(&px, w, h, &cfg, &AlwaysStop),
+                shared
+                    .remap_with_stop(&px, w, h, &cfg, &AlwaysStop)
+                    .as_ref()
+                    .map_err(whereat::At::error),
                 Err(QuantizeError::Cancelled(_))
             ),
             "remap_with_stop must report cancellation"
@@ -2657,11 +2663,63 @@ mod with_stop_entry_point_tests {
         let shared_rgba = quantize_rgba(&px_rgba, w, h, &cfg_rgba).expect("quantize_rgba");
         assert!(
             matches!(
-                shared_rgba.remap_rgba_with_stop(&px_rgba, w, h, &cfg_rgba, &AlwaysStop),
+                shared_rgba
+                    .remap_rgba_with_stop(&px_rgba, w, h, &cfg_rgba, &AlwaysStop)
+                    .as_ref()
+                    .map_err(whereat::At::error),
                 Err(QuantizeError::Cancelled(_))
             ),
             "remap_rgba_with_stop must report cancellation"
         );
+    }
+
+    #[test]
+    fn one_shot_dither_stop_keeps_its_origin_and_reason() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct StopOnSecondPoll(AtomicUsize);
+        impl enough::Stop for StopOnSecondPoll {
+            fn check(&self) -> core::result::Result<(), enough::StopReason> {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 1 {
+                    Err(enough::StopReason::TimedOut)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let (w, h) = (32, 32);
+        let px = gradient_rgb(w, h);
+        let config = QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Fast);
+        let shared = quantize(&px, w, h, &config).unwrap();
+        for config in [
+            config.clone()._with_ordered_dither(),
+            config.clone()._with_linear_dither(),
+            config._with_no_dither(),
+        ] {
+            // Stop during pixel mapping after the initial remap poll.
+            let stop = StopOnSecondPoll(AtomicUsize::new(0));
+            let err = shared
+                .remap_with_stop(&px, w, h, &config, &stop)
+                .unwrap_err();
+            assert!(matches!(
+                err.error(),
+                QuantizeError::Cancelled(enough::StopReason::TimedOut)
+            ));
+            let mut frames = err.frames();
+            let origin = frames.next().and_then(|frame| frame.location()).unwrap();
+            let source_is = |path: &str, filename| {
+                let mut parts = path.rsplit(['/', '\\']);
+                parts.next() == Some(filename) && parts.next() == Some("src")
+            };
+            assert!(source_is(origin.file(), "dither.rs"), "{origin}");
+            assert!(frames.any(|frame| {
+                frame
+                    .location()
+                    .is_some_and(|site| source_is(site.file(), "lib.rs"))
+            }));
+            assert_eq!(stop.0.load(Ordering::Relaxed), 2);
+        }
     }
 
     #[test]
@@ -2748,29 +2806,37 @@ mod with_stop_entry_point_tests {
 
         assert!(
             matches!(
-                histogram::build_histogram_with_stop(&px, &weights, &AlwaysStop),
-                Err(enough::StopReason::Cancelled)
+                histogram::build_histogram_with_stop(&px, &weights, &AlwaysStop)
+                    .as_ref()
+                    .map_err(whereat::At::error),
+                Err(QuantizeError::Cancelled(enough::StopReason::Cancelled))
             ),
             "RGB histogram build must propagate stop"
         );
         assert!(
             matches!(
-                histogram::build_histogram_rgba_with_stop(&px_rgba, &weights_rgba, &AlwaysStop),
-                Err(enough::StopReason::Cancelled)
+                histogram::build_histogram_rgba_with_stop(&px_rgba, &weights_rgba, &AlwaysStop)
+                    .as_ref()
+                    .map_err(whereat::At::error),
+                Err(QuantizeError::Cancelled(enough::StopReason::Cancelled))
             ),
             "RGBA histogram build must propagate stop"
         );
         assert!(
             matches!(
-                masking::compute_masking_weights_with_stop(&px, w, h, &AlwaysStop),
-                Err(enough::StopReason::Cancelled)
+                masking::compute_masking_weights_with_stop(&px, w, h, &AlwaysStop)
+                    .as_ref()
+                    .map_err(whereat::At::error),
+                Err(QuantizeError::Cancelled(enough::StopReason::Cancelled))
             ),
             "RGB masking pass must propagate stop"
         );
         assert!(
             matches!(
-                masking::compute_masking_weights_rgba_with_stop(&px_rgba, w, h, &AlwaysStop),
-                Err(enough::StopReason::Cancelled)
+                masking::compute_masking_weights_rgba_with_stop(&px_rgba, w, h, &AlwaysStop)
+                    .as_ref()
+                    .map_err(whereat::At::error),
+                Err(QuantizeError::Cancelled(enough::StopReason::Cancelled))
             ),
             "RGBA masking pass must propagate stop"
         );
@@ -2829,7 +2895,9 @@ mod max_pixels_tests {
         let cfg = QuantizeConfig::new(OutputFormat::Png);
         let (w, h) = (12_000usize, 11_000usize);
         assert!(matches!(
-            validate_inputs(w * h, w, h, &cfg),
+            validate_inputs(w * h, w, h, &cfg)
+                .as_ref()
+                .map_err(whereat::At::error),
             Err(QuantizeError::TooManyPixels { .. })
         ));
     }
@@ -2864,7 +2932,10 @@ mod max_pixels_tests {
         let cfg = QuantizeConfig::new(OutputFormat::Png);
         let (w, h) = OVER_CAP;
         assert!(matches!(
-            result.remap(&[], w, h, &cfg),
+            result
+                .remap(&[], w, h, &cfg)
+                .as_ref()
+                .map_err(whereat::At::error),
             Err(QuantizeError::TooManyPixels { .. })
         ));
     }
@@ -2875,7 +2946,10 @@ mod max_pixels_tests {
         let cfg = QuantizeConfig::new(OutputFormat::Gif);
         let (w, h) = OVER_CAP;
         assert!(matches!(
-            result.remap_rgba(&[], w, h, &cfg),
+            result
+                .remap_rgba(&[], w, h, &cfg)
+                .as_ref()
+                .map_err(whereat::At::error),
             Err(QuantizeError::TooManyPixels { .. })
         ));
     }
@@ -2903,7 +2977,9 @@ mod max_pixels_tests {
         );
         assert!(
             matches!(
-                build_palette(&[frame, frame], &capped),
+                build_palette(&[frame, frame], &capped)
+                    .as_ref()
+                    .map_err(whereat::At::error),
                 Err(QuantizeError::TooManyPixels { pixels: 4, max: 3 })
             ),
             "two 2-pixel frames total 4 and must be rejected by a 3-pixel cap"
@@ -2925,7 +3001,9 @@ mod max_pixels_tests {
         );
         assert!(
             matches!(
-                build_palette_rgba(&[frame, frame], &capped),
+                build_palette_rgba(&[frame, frame], &capped)
+                    .as_ref()
+                    .map_err(whereat::At::error),
                 Err(QuantizeError::TooManyPixels { pixels: 4, max: 3 })
             ),
             "two 2-pixel frames total 4 and must be rejected by a 3-pixel cap"
@@ -2948,7 +3026,7 @@ mod strided_palette_scan_tests {
     fn narrow_palette_scan_polls_per_batch() {
         struct Counter(core::sync::atomic::AtomicUsize);
         impl enough::Stop for Counter {
-            fn check(&self) -> Result<(), enough::StopReason> {
+            fn check(&self) -> core::result::Result<(), enough::StopReason> {
                 self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 Ok(())
             }

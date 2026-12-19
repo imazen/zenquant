@@ -44,7 +44,7 @@ dependencies = [
  "rgb",
  "zenquant 0.1.3",
  "zenquant 0.1.4",
- "zenquant 0.1.4 (git+https://github.com/imazen/zenquant?rev=1dc144cace307fc744ccc5c5ff0b1812d2845f07)",
+ "zenquant 0.2.0",
 ]
 
 [[package]]
@@ -196,6 +196,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "whereat"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab90f361db038ba3135da12c938c328fb43a012992101879e3d6ebccb4d7eba8"
+
+[[package]]
 name = "winarm-cpufeatures"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -219,21 +225,6 @@ dependencies = [
 [[package]]
 name = "zenquant"
 version = "0.1.4"
-dependencies = [
- "archmage",
- "enough",
- "imgref",
- "linear-srgb 0.7.1",
- "magemath",
- "magetypes",
- "num-traits",
- "rgb",
- "thiserror",
-]
-
-[[package]]
-name = "zenquant"
-version = "0.1.4"
 source = "git+https://github.com/imazen/zenquant?rev=1dc144cace307fc744ccc5c5ff0b1812d2845f07#1dc144cace307fc744ccc5c5ff0b1812d2845f07"
 dependencies = [
  "archmage",
@@ -244,4 +235,20 @@ dependencies = [
  "num-traits",
  "rgb",
  "thiserror",
+]
+
+[[package]]
+name = "zenquant"
+version = "0.2.0"
+dependencies = [
+ "archmage",
+ "enough",
+ "imgref",
+ "linear-srgb 0.7.1",
+ "magemath",
+ "magetypes",
+ "num-traits",
+ "rgb",
+ "thiserror",
+ "whereat",
 ]

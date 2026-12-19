@@ -8,11 +8,37 @@
 
 None.
 
+## [0.2.0] - 2026-12-19
+
+### Breaking changes
+
+- Fallible quantization, palette construction, and remapping return
+  `zenquant::Result<T>` with `whereat::At<QuantizeError>` as the error.
+  `DispatchError::error` carries the same traced error. Use `error.error()`
+  to match the underlying variant or `error.decompose()` to take ownership of
+  the error and trace. Format `error.full_trace()` for source locations and context.
+  `DispatchError` loses the `UnwindSafe` and
+  `RefUnwindSafe` auto traits.
+
 ### Fixed
 
+- A stop observed during palette refinement, dithering, or scanline optimization
+  aborts the operation and records the cancellation site in the error trace.
+- Shared palette construction reports a typed error for invalid strided frames.
+  RGBA remapping reports an error when a fully transparent pixel has no
+  transparent palette entry. Opaque index zero participates in run selection.
+- Reject non-finite SSIM2 settings and enforce the quality floor in exact paths.
+  GIF scoring accounts for reduced alpha precision, and quality measurement
+  follows scanline refinement and any successful joint DEFLATE optimization.
 - Use fused OKLab conversion and palette distances across CPU tiers. WebAssembly
   checks whether relaxed multiply-add fuses once, then selects the hardware or
   software path before each batch. This can change palette bytes.
+
+### Changed
+
+- Refreshed the 0.2.0 quick start and linked the full usage guide and historical
+  benchmark results.
+- Updated the comparison examples to use pixel views with fast-ssim2 0.9.
 
 ## [0.1.4] - 2026-12-09
 

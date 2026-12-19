@@ -1,9 +1,8 @@
 # zenquant benchmarks — methodology & reproduction
 
 How zenquant's comparisons are run, and how to read the committed result files.
-The headline cross-library table in the root [`README.md`](../README.md) comes
-from the `quantizer_comparison` example; the other files here are internal A/B
-optimization runs.
+The cross-library table comes from the `quantizer_comparison` example. The
+other files here document internal A/B optimization runs.
 
 ## What the cross-library comparison measures
 
@@ -23,6 +22,29 @@ Quality is scored with three independent metrics so no single bias dominates:
 `gif` crate. All contenders get identical inputs — same images, same dimensions,
 same 256-color budget, same default dithering — so the comparison is
 apples-to-apples.
+
+## Historical comparison from 2026-03-04
+
+The comparison averages 50 images from [CID22](https://zenodo.org/records/11186568),
+[CLIC 2025](https://storage.googleapis.com/clic2025), and screenshots. Each
+configuration used a 256-color budget. Butteraugli and DSSIM score lower for
+closer matches. SSIMULACRA2 scores higher. The timing column contains
+approximate measurements from the multi-threaded report.
+
+| Quantizer | Butteraugli | SSIMULACRA2 | DSSIM | PNG size | GIF size | ~ms |
+|-----------|-------------|-------------|-------|----------|----------|-----|
+| quantette (k-means) | 3.86 | **83.9** | **0.00050** | 616 KB | 799 KB | 265 |
+| imagequant s1 d100 | 4.10 | 82.2 | 0.00056 | 637 KB | 848 KB | 546 |
+| imagequant s4 d100 | 4.39 | 81.9 | 0.00057 | 640 KB | 854 KB | 315 |
+| **zenquant** (Best) | **3.17** | 82.9 | 0.00058 | 586 KB | 764 KB | 542 |
+| imagequant s1 d50 | 4.15 | 82.0 | 0.00060 | 627 KB | 836 KB | 465 |
+| **zenquant** (Balanced) | 3.21 | 82.9 | 0.00064 | **579 KB** | 751 KB | 453 |
+| **zenquant** (Fast) | 3.29 | 82.6 | 0.00069 | 582 KB | **749 KB** | 321 |
+| quantizr | 4.44 | 79.7 | 0.00098 | 584 KB | 764 KB | 544 |
+| color_quant | 8.96 | 72.1 | 0.00141 | 625 KB | 841 KB | 180 |
+
+[Interactive comparison](https://imageflow-resources.s3.us-west-2.amazonaws.com/demos/zenquant/2026-03-04/index.html) includes the originals, indexed outputs, and
+per-image scores.
 
 ## Fairness guarantees (`--benchmark` mode)
 
@@ -80,9 +102,7 @@ elsewhere):
 | [`zenpng`](https://github.com/imazen/zenpng) | git | PNG size oracle |
 | [`gif`](https://crates.io/crates/gif) | 0.14 | GIF size oracle |
 
-The headline table in the root README is from the **2026-03-04** comparison run
-(same date as the linked interactive visual comparison). When you regenerate it,
-record the CPU/RAM/OS and `rustc -V` of the machine in the result file's header.
+For new runs, record the CPU, RAM, OS, and `rustc -V` in the result file.
 
 ## Result files
 

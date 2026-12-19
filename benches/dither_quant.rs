@@ -18,14 +18,18 @@ fn noise_px(w: usize, h: usize, ch: usize, seed: u32) -> Vec<u8> {
 
 fn rgb_img(w: usize, h: usize, seed: u32) -> Vec<rgb::RGB<u8>> {
     noise_px(w, h, 3, seed)
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|c| rgb::RGB::new(c[0], c[1], c[2]))
         .collect()
 }
 
 fn rgba_img(w: usize, h: usize, seed: u32) -> Vec<rgb::RGBA<u8>> {
     noise_px(w, h, 4, seed)
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| rgb::RGBA::new(c[0], c[1], c[2], c[3]))
         .collect()
 }
@@ -76,7 +80,7 @@ fn main() {
         .collect();
     let ones = vec![1.0f32; w * h];
 
-    let result = zenbench::run_gated(zenbench::GateConfig::disabled(), |suite| {
+    let result = zenbench::run_gated(zenbench::GateConfig::informative(), |suite| {
         suite.compare("dither_quant", |g| {
             let px = rgb_px.clone();
             g.bench("quantize_rgb_256", move |b| {
@@ -113,7 +117,11 @@ fn main() {
                     let pal = pal.clone();
                     b.iter(move || {
                         let p = params(w, h, &wts, &pal, mode);
-                        zenbench::black_box(dither::dither_image(&px, &p, None).len())
+                        zenbench::black_box(
+                            dither::dither_image(&px, &p, None, &enough::Unstoppable)
+                                .unwrap()
+                                .len(),
+                        )
                     })
                 });
             }
@@ -142,7 +150,11 @@ fn main() {
                     let pal = pal.clone();
                     b.iter(move || {
                         let p = params(w, h, &wts, &pal, mode);
-                        zenbench::black_box(dither::dither_image_rgba(&px, &p, None).len())
+                        zenbench::black_box(
+                            dither::dither_image_rgba(&px, &p, None, &enough::Unstoppable)
+                                .unwrap()
+                                .len(),
+                        )
                     })
                 });
             }

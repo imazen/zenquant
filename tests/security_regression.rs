@@ -46,7 +46,10 @@ fn remap_with_prev_rejects_short_buffer() {
     let err = palette
         .remap_with_prev(&pixels, w, h, &config, &prev)
         .expect_err("short prev_indices must error");
-    assert!(matches!(err, QuantizeError::DimensionMismatch { .. }));
+    assert!(matches!(
+        err.error(),
+        QuantizeError::DimensionMismatch { .. }
+    ));
 }
 
 #[test]
@@ -63,7 +66,10 @@ fn remap_with_prev_rejects_oversized_buffer() {
     let err = palette
         .remap_with_prev(&pixels, w, h, &config, &prev)
         .expect_err("oversized prev_indices must error");
-    assert!(matches!(err, QuantizeError::DimensionMismatch { .. }));
+    assert!(matches!(
+        err.error(),
+        QuantizeError::DimensionMismatch { .. }
+    ));
 }
 
 #[test]
@@ -89,7 +95,7 @@ fn remap_with_prev_rejects_out_of_range_index() {
     let err = palette
         .remap_with_prev(&pixels, w, h, &config, &prev)
         .expect_err("out-of-range prev_indices entry must error");
-    assert!(matches!(err, QuantizeError::InvalidIndex { .. }));
+    assert!(matches!(err.error(), QuantizeError::InvalidIndex { .. }));
 }
 
 #[test]
@@ -106,7 +112,10 @@ fn remap_rgba_with_prev_rejects_short_buffer() {
     let err = palette
         .remap_rgba_with_prev(&pixels, w, h, &config, &prev)
         .expect_err("short prev_indices must error");
-    assert!(matches!(err, QuantizeError::DimensionMismatch { .. }));
+    assert!(matches!(
+        err.error(),
+        QuantizeError::DimensionMismatch { .. }
+    ));
 }
 
 #[test]
@@ -129,7 +138,7 @@ fn remap_rgba_with_prev_rejects_out_of_range_index() {
     let err = palette
         .remap_rgba_with_prev(&pixels, w, h, &config, &prev)
         .expect_err("out-of-range prev_indices entry must error");
-    assert!(matches!(err, QuantizeError::InvalidIndex { .. }));
+    assert!(matches!(err.error(), QuantizeError::InvalidIndex { .. }));
 }
 
 #[test]
@@ -225,7 +234,10 @@ fn quantize_rejects_dimension_overflow() {
     let config = QuantizeConfig::new(OutputFormat::Png);
     let err =
         zenquant::quantize(&pixels, w, h, &config).expect_err("overflow must error, not wrap");
-    assert!(matches!(err, QuantizeError::DimensionOverflow { .. }));
+    assert!(matches!(
+        err.error(),
+        QuantizeError::DimensionOverflow { .. }
+    ));
 }
 
 #[test]
@@ -235,5 +247,8 @@ fn quantize_rgba_rejects_dimension_overflow() {
     let pixels: Vec<rgb::RGBA<u8>> = Vec::new();
     let config = QuantizeConfig::new(OutputFormat::Gif);
     let err = zenquant::quantize_rgba(&pixels, w, h, &config).expect_err("overflow must error");
-    assert!(matches!(err, QuantizeError::DimensionOverflow { .. }));
+    assert!(matches!(
+        err.error(),
+        QuantizeError::DimensionOverflow { .. }
+    ));
 }

@@ -1,4 +1,26 @@
 use thiserror::Error;
+use whereat::At;
+
+/// The result of a quantization operation with a location-traced error.
+pub type Result<T> = core::result::Result<T, At<QuantizeError>>;
+
+#[inline]
+#[track_caller]
+pub(crate) fn check_stop(stop: &dyn enough::Stop) -> Result<()> {
+    if let Err(reason) = stop.check() {
+        return Err(cancelled_at(reason));
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn cancelled_at(reason: enough::StopReason) -> At<QuantizeError> {
+    At::wrap(QuantizeError::Cancelled(reason))
+        .set_crate_info(crate::at_crate_info())
+        .at()
+}
 
 /// Error returned from palette quantization operations.
 #[derive(Debug, Clone, Error)]
@@ -26,6 +48,38 @@ pub enum QuantizeError {
     /// A palette with no visible color entries cannot remap visible pixels.
     #[error("palette has no visible color entries for the supplied pixels")]
     NoVisibleColors,
+
+    /// An RGBA frame contains a transparent pixel and the palette has no transparent entry.
+    #[error(
+        "palette has no transparent entry; include transparent pixels when building the shared palette"
+    )]
+    NoTransparentColor,
+
+    /// The stride and backing buffer cannot represent a frame in a shared palette request.
+    #[error(
+        "frame {index} has an invalid layout: {width}x{height}, stride {stride}, buffer length {len}"
+    )]
+    InvalidFrameLayout {
+        /// Zero-based frame position in the request.
+        index: usize,
+        /// Declared frame width in pixels.
+        width: usize,
+        /// Declared frame height in pixels.
+        height: usize,
+        /// Row stride in pixels.
+        stride: usize,
+        /// Actual backing buffer length in pixels.
+        len: usize,
+    },
+
+    /// The SSIM2 target or floor is NaN or infinite.
+    #[error("{setting} must be finite, got {value}")]
+    InvalidQualityScore {
+        /// Quality setting that was invalid.
+        setting: &'static str,
+        /// Value supplied by the caller.
+        value: f32,
+    },
 
     /// The quantized image did not meet the minimum SSIM2 quality threshold.
     #[error("quality target not met: wanted SSIM2 >= {min_ssim2:.1}, got {achieved_ssim2:.1}")]

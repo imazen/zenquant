@@ -153,8 +153,8 @@ mod tests;
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct DispatchError {
-    /// The unchanged underlying quantizer error.
-    pub error: crate::QuantizeError,
+    /// The quantizer error with its origin and propagation frames.
+    pub error: whereat::At<crate::QuantizeError>,
     /// Resolved configuration and stages entered before the error.
     pub dispatch: Option<alloc::boxed::Box<EffectiveDispatch>>,
 }
@@ -165,13 +165,13 @@ impl core::fmt::Display for DispatchError {
 }
 impl core::error::Error for DispatchError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        Some(&self.error)
+        Some(self.error.error())
     }
 }
 impl Capture {
     pub(crate) fn complete(
         self,
-        result: Result<crate::QuantizeResult, crate::QuantizeError>,
+        result: crate::Result<crate::QuantizeResult>,
     ) -> Result<(crate::QuantizeResult, EffectiveDispatch), DispatchError> {
         match result {
             Ok(result) => Ok((result, self.0.expect("resolved before successful return"))),

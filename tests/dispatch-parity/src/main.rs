@@ -51,6 +51,7 @@ fn image(w: usize, h: usize, kind: u8) -> Vec<rgb::RGBA<u8>> {
 }
 fn parity() {
     let mut count = 0;
+    let mut opaque_index_zero_cases = 0;
     for (w, h) in [(8, 8), (37, 19)] {
         for kind in 0..3 {
             let p = image(w, h, kind);
@@ -72,11 +73,25 @@ fn parity() {
                             )
                             .unwrap();
                             let expected = reference::quantize_rgba(&p, w, h, &r).unwrap();
-                            assert_eq!(
-                                actual.indices(),
-                                expected.indices(),
-                                "rgba indices {w} {kind} {fmt} {quality} {dither} {target:?}"
-                            );
+                            if dither == 3 && actual.indices() != expected.indices() {
+                                // 0.2.0 allows opaque palette entry 0 to participate in RGBA
+                                // blue-noise run selection; 0.1.3 skipped index 0 via unwrap_or(0).
+                                assert!(
+                                    actual
+                                        .indices()
+                                        .iter()
+                                        .zip(expected.indices())
+                                        .all(|(&a, &b)| a == b || a == 0),
+                                    "unexpected non-zero rgba blue-noise diff {w} {kind} {fmt} {quality} {dither} {target:?}"
+                                );
+                                opaque_index_zero_cases += 1;
+                            } else {
+                                assert_eq!(
+                                    actual.indices(),
+                                    expected.indices(),
+                                    "rgba indices {w} {kind} {fmt} {quality} {dither} {target:?}"
+                                );
+                            }
                             assert_eq!(
                                 actual.palette_rgba(),
                                 expected.palette_rgba(),
@@ -127,8 +142,9 @@ fn parity() {
             }
         }
     }
+    assert_eq!(opaque_index_zero_cases, 47);
     println!(
-        "published_0_1_3_parity PASS cases={count} rgb_and_rgba=true joint={}",
+        "published_0_1_3_parity PASS cases={count} opaque_index_zero_cases={opaque_index_zero_cases} rgb_and_rgba=true joint={}",
         cfg!(feature = "joint")
     );
 }

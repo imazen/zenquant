@@ -251,20 +251,17 @@ pub fn viterbi_refine_with_labs(
     indices: &mut [u8],
     lambda: f32,
     stop: &dyn enough::Stop,
-) {
+) -> crate::Result<()> {
     if width <= 1 || lambda <= 0.0 {
-        return;
+        return Ok(());
     }
 
     const K: usize = 4;
     let mut bufs = ViterbiBufs::new(width);
 
     for y in 0..height {
-        // Cooperative cancellation at the scanline boundary — never inside the
-        // per-pixel Viterbi DP. Leaves already-refined rows intact.
-        if stop.should_stop() {
-            break;
-        }
+        // Poll between scanlines.
+        crate::error::check_stop(stop)?;
         let row_start = y * width;
         let row = &pixels[row_start..row_start + width];
         let row_labs = &labs[row_start..row_start + width];
@@ -282,6 +279,7 @@ pub fn viterbi_refine_with_labs(
             &mut bufs,
         );
     }
+    Ok(())
 }
 
 /// Per-scanline Viterbi DP for RGBA images using pre-computed OKLab values.
@@ -296,9 +294,9 @@ pub fn viterbi_refine_rgba_with_labs(
     indices: &mut [u8],
     lambda: f32,
     stop: &dyn enough::Stop,
-) {
+) -> crate::Result<()> {
     if width <= 1 || lambda <= 0.0 {
-        return;
+        return Ok(());
     }
 
     const K: usize = 4;
@@ -306,11 +304,8 @@ pub fn viterbi_refine_rgba_with_labs(
     let mut bufs = ViterbiBufs::new(width);
 
     for y in 0..height {
-        // Cooperative cancellation at the scanline boundary — never inside the
-        // per-pixel/per-segment Viterbi DP. Leaves already-refined rows intact.
-        if stop.should_stop() {
-            break;
-        }
+        // Poll between scanlines.
+        crate::error::check_stop(stop)?;
         let row_start = y * width;
 
         let mut seg_start = None;
@@ -359,6 +354,7 @@ pub fn viterbi_refine_rgba_with_labs(
             }
         }
     }
+    Ok(())
 }
 
 /// Lightweight run-extension post-pass using pre-computed OKLab values.
@@ -372,17 +368,14 @@ pub fn run_extend_refine_with_labs(
     indices: &mut [u8],
     lambda: f32,
     stop: &dyn enough::Stop,
-) {
+) -> crate::Result<()> {
     if width <= 1 || lambda <= 0.0 {
-        return;
+        return Ok(());
     }
 
     for y in 0..height {
-        // Cooperative cancellation at the scanline boundary — never inside the
-        // per-pixel inner loop. Leaves already-extended rows intact.
-        if stop.should_stop() {
-            break;
-        }
+        // Poll between scanlines.
+        crate::error::check_stop(stop)?;
         let row_start = y * width;
         for x in 1..width {
             let i = row_start + x;
@@ -401,6 +394,7 @@ pub fn run_extend_refine_with_labs(
             }
         }
     }
+    Ok(())
 }
 
 /// Lightweight run-extension post-pass for RGBA using pre-computed OKLab.
@@ -415,17 +409,14 @@ pub fn run_extend_refine_rgba_with_labs(
     indices: &mut [u8],
     lambda: f32,
     stop: &dyn enough::Stop,
-) {
+) -> crate::Result<()> {
     if width <= 1 || lambda <= 0.0 {
-        return;
+        return Ok(());
     }
 
     for y in 0..height {
-        // Cooperative cancellation at the scanline boundary — never inside the
-        // per-pixel inner loop. Leaves already-extended rows intact.
-        if stop.should_stop() {
-            break;
-        }
+        // Poll between scanlines.
+        crate::error::check_stop(stop)?;
         let row_start = y * width;
         for x in 1..width {
             let i = row_start + x;
@@ -447,6 +438,7 @@ pub fn run_extend_refine_rgba_with_labs(
             }
         }
     }
+    Ok(())
 }
 
 /// Count the number of runs in an index stream.

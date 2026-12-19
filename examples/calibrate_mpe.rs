@@ -9,7 +9,7 @@
 //! Defaults to CID22-512/training corpus.
 
 use butteraugli::ButteraugliParams;
-use fast_ssim2::compute_ssimulacra2;
+use fast_ssim2::{PixelSlice, compute_ssimulacra2};
 use imgref::ImgVec;
 use rgb::RGB8;
 use std::path::PathBuf;
@@ -153,14 +153,12 @@ fn main() {
                 })
                 .collect();
 
-            // SSIMULACRA2 (takes ImgRef<[u8; 3]>)
-            let ref_pixels_ss: Vec<[u8; 3]> = pixels.iter().map(|p| [p.r, p.g, p.b]).collect();
-            let test_pixels_ss: Vec<[u8; 3]> =
-                quant_pixels.iter().map(|p| [p.r, p.g, p.b]).collect();
-            let ref_img_ss = ImgVec::new(ref_pixels_ss, width, height);
-            let test_img_ss = ImgVec::new(test_pixels_ss, width, height);
-            let ss2 =
-                compute_ssimulacra2(ref_img_ss.as_ref(), test_img_ss.as_ref()).unwrap_or(f64::NAN);
+            // SSIMULACRA2
+            let ref_img_ss =
+                PixelSlice::from(imgref::ImgRef::new(&pixels[..], width, height)).erase();
+            let test_img_ss =
+                PixelSlice::from(imgref::ImgRef::new(&quant_pixels[..], width, height)).erase();
+            let ss2 = compute_ssimulacra2(&ref_img_ss, &test_img_ss).unwrap_or(f64::NAN);
 
             // Butteraugli
             let quant_img = ImgVec::new(quant_pixels, width, height);

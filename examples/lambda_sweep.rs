@@ -4,7 +4,7 @@
 //!   cargo run --example lambda_sweep --release -- [image_dir] [max_images]
 
 use butteraugli::ButteraugliParams;
-use fast_ssim2::compute_ssimulacra2;
+use fast_ssim2::{PixelSlice, compute_ssimulacra2};
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
 use imgref::ImgVec;
@@ -123,12 +123,11 @@ fn main() {
             .unwrap_or(f64::NAN);
 
             // SSIMULACRA2
-            let ref_pixels: Vec<[u8; 3]> = ref_rgb.iter().map(|p| [p.r, p.g, p.b]).collect();
-            let test_pixels: Vec<[u8; 3]> = test_rgb.iter().map(|p| [p.r, p.g, p.b]).collect();
-            let ref_img_ss = ImgVec::new(ref_pixels, width, height);
-            let test_img_ss = ImgVec::new(test_pixels, width, height);
-            let ss2 =
-                compute_ssimulacra2(ref_img_ss.as_ref(), test_img_ss.as_ref()).unwrap_or(f64::NAN);
+            let ref_img_ss =
+                PixelSlice::from(imgref::ImgRef::new(&ref_rgb[..], width, height)).erase();
+            let test_img_ss =
+                PixelSlice::from(imgref::ImgRef::new(&test_rgb[..], width, height)).erase();
+            let ss2 = compute_ssimulacra2(&ref_img_ss, &test_img_ss).unwrap_or(f64::NAN);
 
             let avg_run = average_run_length(result.indices());
             let deflate = deflate_compress(result.indices());

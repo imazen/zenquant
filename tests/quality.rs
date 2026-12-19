@@ -246,14 +246,14 @@ fn min_ssim2_too_high_returns_quality_not_met() {
         .with_min_ssim2(99.9);
 
     let result = zenquant::quantize(&pixels, 32, 32, &config);
-    match result {
+    match result.as_ref().map_err(whereat::At::error) {
         Err(QuantizeError::QualityNotMet {
             min_ssim2,
             achieved_ssim2,
         }) => {
             assert!((min_ssim2 - 99.9).abs() < 0.01);
             assert!(
-                achieved_ssim2 < 99.9,
+                *achieved_ssim2 < 99.9,
                 "achieved {achieved_ssim2} should be below 99.9 with only 2 colors"
             );
         }
@@ -388,7 +388,10 @@ fn min_ssim2_rgba_returns_quality_not_met() {
 
     let result = zenquant::quantize_rgba(&pixels, 32, 32, &config);
     assert!(
-        matches!(result, Err(QuantizeError::QualityNotMet { .. })),
+        matches!(
+            result.as_ref().map_err(whereat::At::error),
+            Err(QuantizeError::QualityNotMet { .. })
+        ),
         "expected QualityNotMet for RGBA with 2 colors and min_ssim2=99.9, got {result:?}"
     );
 }
@@ -444,7 +447,10 @@ fn remap_enforces_min_ssim2() {
         .with_min_ssim2(99.9);
     let result = shared.remap(&pixels, 32, 32, &remap_config);
     assert!(
-        matches!(result, Err(QuantizeError::QualityNotMet { .. })),
+        matches!(
+            result.as_ref().map_err(whereat::At::error),
+            Err(QuantizeError::QualityNotMet { .. })
+        ),
         "remap should enforce min_ssim2: got {result:?}"
     );
 }
@@ -513,7 +519,10 @@ fn remap_rgba_enforces_min_ssim2() {
         .with_min_ssim2(99.9);
     let result = shared.remap_rgba(&pixels, 32, 32, &remap_config);
     assert!(
-        matches!(result, Err(QuantizeError::QualityNotMet { .. })),
+        matches!(
+            result.as_ref().map_err(whereat::At::error),
+            Err(QuantizeError::QualityNotMet { .. })
+        ),
         "remap_rgba should enforce min_ssim2: got {result:?}"
     );
 }
@@ -727,7 +736,10 @@ fn remap_with_prev_enforces_min_ssim2() {
         .with_min_ssim2(99.9);
     let result = shared.remap_with_prev(&pixels, 32, 32, &strict_config, r1.indices());
     assert!(
-        matches!(result, Err(QuantizeError::QualityNotMet { .. })),
+        matches!(
+            result.as_ref().map_err(whereat::At::error),
+            Err(QuantizeError::QualityNotMet { .. })
+        ),
         "remap_with_prev should enforce min_ssim2: got {result:?}"
     );
 }

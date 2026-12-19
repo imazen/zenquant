@@ -1,4 +1,6 @@
 extern crate alloc;
+use whereat::ResultAtExt;
+
 use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -7,6 +9,7 @@ use alloc::vec::Vec;
 use num_traits::Float;
 
 use crate::oklab::{OKLab, OKLabA, srgb_to_oklab};
+use crate::{Result, error::check_stop};
 
 /// Pixel-iteration stride between cancellation checks inside histogram
 /// building — same cadence as `CANCEL_STRIDE` in `joint.rs`.
@@ -78,12 +81,12 @@ pub fn build_histogram_with_stop(
     pixels: &[rgb::RGB<u8>],
     weights: &[f32],
     stop: &dyn enough::Stop,
-) -> Result<Vec<(OKLab, f32)>, enough::StopReason> {
+) -> Result<Vec<(OKLab, f32)>> {
     assert_eq!(pixels.len(), weights.len());
 
     // Try pixel deduplication for large images with many duplicates
     if pixels.len() >= 65_536
-        && let Some(result) = build_histogram_dedup_rgb(pixels, weights, stop)?
+        && let Some(result) = build_histogram_dedup_rgb(pixels, weights, stop).at()?
     {
         return Ok(result);
     }
@@ -91,7 +94,7 @@ pub fn build_histogram_with_stop(
     let labs: Vec<OKLab> = crate::simd::batch_srgb_to_oklab_vec(pixels);
 
     let bits = if pixels.len() <= 500_000 { 6 } else { 5 };
-    build_hist_at_depth(&labs, weights, bits, stop)
+    build_hist_at_depth(&labs, weights, bits, stop).at()
 }
 
 /// Build histogram from pre-computed OKLab values.
@@ -126,10 +129,10 @@ pub fn build_histogram_from_labs_with_stop(
     weights: &[f32],
     min_entries: usize,
     stop: &dyn enough::Stop,
-) -> Result<(Vec<(crate::oklab::OKLab, f32)>, bool), enough::StopReason> {
+) -> Result<(Vec<(crate::oklab::OKLab, f32)>, bool)> {
     assert_eq!(labs.len(), weights.len());
     let start_bits = if labs.len() <= 500_000 { 6 } else { 5 };
-    let hist = build_hist_at_depth(labs, weights, start_bits, stop)?;
+    let hist = build_hist_at_depth(labs, weights, start_bits, stop).at()?;
 
     if min_entries == 0 || hist.len() >= min_entries || start_bits >= 7 {
         return Ok((hist, false));
@@ -143,7 +146,7 @@ pub fn build_histogram_from_labs_with_stop(
 
     // Try finer bucketing to get at least min_entries
     for bits in (start_bits + 1)..=7 {
-        let finer = build_hist_at_depth(labs, weights, bits, stop)?;
+        let finer = build_hist_at_depth(labs, weights, bits, stop).at()?;
         if finer.len() >= min_entries || bits == 7 {
             return Ok((finer, true));
         }
@@ -157,14 +160,14 @@ fn build_histogram_dedup_rgb(
     pixels: &[rgb::RGB<u8>],
     weights: &[f32],
     stop: &dyn enough::Stop,
-) -> Result<Option<Vec<(OKLab, f32)>>, enough::StopReason> {
+) -> Result<Option<Vec<(OKLab, f32)>>> {
     // 2MB bitvec: one bit per RGB triplet (2^24 = 16M possible RGB values)
     const BITVEC_SIZE: usize = 1 << 24; // 16,777,216 bits
     let mut seen = vec![0u8; BITVEC_SIZE / 8]; // 2MB
     let mut unique_count = 0usize;
 
     for chunk in pixels.chunks(CANCEL_STRIDE) {
-        stop.check()?;
+        check_stop(stop)?;
         for p in chunk {
             let key = ((p.r as usize) << 16) | ((p.g as usize) << 8) | p.b as usize;
             let byte_idx = key >> 3;
@@ -187,7 +190,7 @@ fn build_histogram_dedup_rgb(
         .chunks(CANCEL_STRIDE)
         .zip(weights.chunks(CANCEL_STRIDE))
     {
-        stop.check()?;
+        check_stop(stop)?;
         for (p, &w) in chunk.iter().zip(weight_chunk) {
             let key = ((p.r as u32) << 16) | ((p.g as u32) << 8) | p.b as u32;
             *weight_map.entry(key).or_default() += w;
@@ -207,7 +210,9 @@ fn build_histogram_dedup_rgb(
 
     let labs = crate::simd::batch_srgb_to_oklab_vec(&unique_pixels);
     let bits = if pixels.len() <= 500_000 { 6 } else { 5 };
-    build_hist_at_depth(&labs, &unique_weights, bits, stop).map(Some)
+    build_hist_at_depth(&labs, &unique_weights, bits, stop)
+        .at()
+        .map(Some)
 }
 
 pub(crate) fn build_hist_at_depth(
@@ -215,14 +220,14 @@ pub(crate) fn build_hist_at_depth(
     weights: &[f32],
     bits: u32,
     stop: &dyn enough::Stop,
-) -> Result<Vec<(OKLab, f32)>, enough::StopReason> {
+) -> Result<Vec<(OKLab, f32)>> {
     let mut buckets: BTreeMap<u32, HistEntry> = BTreeMap::new();
 
     for (chunk, weight_chunk) in labs
         .chunks(CANCEL_STRIDE)
         .zip(weights.chunks(CANCEL_STRIDE))
     {
-        stop.check()?;
+        check_stop(stop)?;
         for (lab, &weight) in chunk.iter().zip(weight_chunk) {
             let key = quantize_key(*lab, bits);
             let w64 = weight as f64;
@@ -269,7 +274,7 @@ pub fn build_histogram_rgba_with_stop(
     pixels: &[rgb::RGBA<u8>],
     weights: &[f32],
     stop: &dyn enough::Stop,
-) -> Result<(Vec<(OKLab, f32)>, bool), enough::StopReason> {
+) -> Result<(Vec<(OKLab, f32)>, bool)> {
     assert_eq!(pixels.len(), weights.len());
 
     let mut has_transparent = false;
@@ -282,7 +287,7 @@ pub fn build_histogram_rgba_with_stop(
         .chunks(CANCEL_STRIDE)
         .zip(weights.chunks(CANCEL_STRIDE))
     {
-        stop.check()?;
+        check_stop(stop)?;
         for (pixel, &weight) in chunk.iter().zip(weight_chunk) {
             if pixel.a == 0 {
                 has_transparent = true;
@@ -298,7 +303,7 @@ pub fn build_histogram_rgba_with_stop(
     }
 
     // Delegate to the RGB build (which handles dedup internally)
-    let entries = build_histogram_with_stop(&opaque_pixels, &opaque_weights, stop)?;
+    let entries = build_histogram_with_stop(&opaque_pixels, &opaque_weights, stop).at()?;
     Ok((entries, has_transparent))
 }
 
@@ -314,24 +319,24 @@ pub(crate) fn build_histogram_alpha(
     pixels: &[rgb::RGBA<u8>],
     weights: &[f32],
     stop: &dyn enough::Stop,
-) -> Result<AlphaHistogram, enough::StopReason> {
+) -> Result<AlphaHistogram> {
     assert_eq!(pixels.len(), weights.len());
 
     // Try RGBA dedup for large images
     if pixels.len() >= 65_536
-        && let Some(result) = build_histogram_alpha_dedup(pixels, weights, stop)?
+        && let Some(result) = build_histogram_alpha_dedup(pixels, weights, stop).at()?
     {
         return Ok(result);
     }
 
-    build_histogram_alpha_direct(pixels, weights, stop)
+    build_histogram_alpha_direct(pixels, weights, stop).at()
 }
 
 fn build_histogram_alpha_direct(
     pixels: &[rgb::RGBA<u8>],
     weights: &[f32],
     stop: &dyn enough::Stop,
-) -> Result<AlphaHistogram, enough::StopReason> {
+) -> Result<AlphaHistogram> {
     let bits: u32 = 5;
     let alpha_bits: u32 = 6; // 64 alpha levels
     let alpha_max = (1u32 << alpha_bits) - 1;
@@ -344,7 +349,7 @@ fn build_histogram_alpha_direct(
         .chunks(CANCEL_STRIDE)
         .zip(weights.chunks(CANCEL_STRIDE))
     {
-        stop.check()?;
+        check_stop(stop)?;
         for (pixel, &weight) in chunk.iter().zip(weight_chunk) {
             if pixel.a == 0 {
                 has_transparent = true;
@@ -402,7 +407,7 @@ fn build_histogram_alpha_dedup(
     pixels: &[rgb::RGBA<u8>],
     weights: &[f32],
     stop: &dyn enough::Stop,
-) -> Result<Option<AlphaHistogram>, enough::StopReason> {
+) -> Result<Option<AlphaHistogram>> {
     let mut has_transparent = false;
 
     // Count unique RGBA values and aggregate weights in one pass
@@ -411,7 +416,7 @@ fn build_histogram_alpha_dedup(
         .chunks(CANCEL_STRIDE)
         .zip(weights.chunks(CANCEL_STRIDE))
     {
-        stop.check()?;
+        check_stop(stop)?;
         for (p, &w) in chunk.iter().zip(weight_chunk) {
             if p.a == 0 {
                 has_transparent = true;
@@ -505,10 +510,10 @@ pub(crate) fn detect_exact_palette(
     pixels: &[rgb::RGB<u8>],
     max_colors: usize,
     stop: &dyn enough::Stop,
-) -> Result<Option<Vec<rgb::RGB<u8>>>, enough::StopReason> {
+) -> Result<Option<Vec<rgb::RGB<u8>>>> {
     let mut seen = alloc::collections::BTreeSet::new();
     for chunk in pixels.chunks(CANCEL_STRIDE) {
-        stop.check()?;
+        check_stop(stop)?;
         for p in chunk {
             let key = (p.r as u32) << 16 | (p.g as u32) << 8 | p.b as u32;
             seen.insert(key);
@@ -534,11 +539,11 @@ pub(crate) fn detect_exact_palette_rgba(
     pixels: &[rgb::RGBA<u8>],
     max_colors: usize,
     stop: &dyn enough::Stop,
-) -> Result<Option<RgbaExactPalette>, enough::StopReason> {
+) -> Result<Option<RgbaExactPalette>> {
     let mut seen = alloc::collections::BTreeSet::new();
     let mut has_transparent = false;
     for chunk in pixels.chunks(CANCEL_STRIDE) {
-        stop.check()?;
+        check_stop(stop)?;
         for p in chunk {
             if p.a == 0 {
                 has_transparent = true;

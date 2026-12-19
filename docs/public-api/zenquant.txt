@@ -6,30 +6,33 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenquant.txt 123 lines (supported surface) | zenquant.features.txt 0 added (features: joint,std) | zenquant.internal.txt 234 lines (151 hidden + 251 excluded-feature)
+# files: zenquant.txt 147 lines (supported surface) | zenquant.features.txt 0 added (features: joint,std) | zenquant.internal.txt 235 lines (152 hidden + 251 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 2
-#   pub types (struct/enum/trait/alias)         8
+#   pub types (struct/enum/trait/alias)        10
 #   free functions                             10
 #   inherent methods                           22
-#   struct fields                              45
-#   enum variants                              26
-#   re-exports                                  3
+#   struct fields                              59
+#   enum variants                              32
+#   re-exports                                  5
 #   trait roster entries (type × trait)        25
-#   auto-trait-complete types                   7
+#   auto-trait-complete types                   6
+#   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                           95
-#   error                            21
+#   (root)                          108
+#   error                            32
 
-## items (115 lines)
+## items (138 lines)
 
 pub mod zenquant
 pub use Img
 pub use ImgRef
 pub use ImgVec
+pub use RGB
+pub use RGBA
 pub mod error
 pub error::QuantizeError::Cancelled(enough::reason::StopReason)
 pub error::QuantizeError::DimensionMismatch
@@ -39,10 +42,20 @@ pub error::QuantizeError::DimensionMismatch::width: usize
 pub error::QuantizeError::DimensionOverflow
 pub error::QuantizeError::DimensionOverflow::height: usize
 pub error::QuantizeError::DimensionOverflow::width: usize
+pub error::QuantizeError::InvalidFrameLayout
+pub error::QuantizeError::InvalidFrameLayout::height: usize
+pub error::QuantizeError::InvalidFrameLayout::index: usize
+pub error::QuantizeError::InvalidFrameLayout::len: usize
+pub error::QuantizeError::InvalidFrameLayout::stride: usize
+pub error::QuantizeError::InvalidFrameLayout::width: usize
 pub error::QuantizeError::InvalidIndex
 pub error::QuantizeError::InvalidIndex::index: u32
 pub error::QuantizeError::InvalidIndex::palette_len: usize
 pub error::QuantizeError::InvalidMaxColors(u32)
+pub error::QuantizeError::InvalidQualityScore
+pub error::QuantizeError::InvalidQualityScore::setting: &'static str
+pub error::QuantizeError::InvalidQualityScore::value: f32
+pub error::QuantizeError::NoTransparentColor
 pub error::QuantizeError::NoVisibleColors
 pub error::QuantizeError::QualityNotMet
 pub error::QuantizeError::QualityNotMet::achieved_ssim2: f32
@@ -70,10 +83,20 @@ pub QuantizeError::DimensionMismatch::width: usize
 pub QuantizeError::DimensionOverflow
 pub QuantizeError::DimensionOverflow::height: usize
 pub QuantizeError::DimensionOverflow::width: usize
+pub QuantizeError::InvalidFrameLayout
+pub QuantizeError::InvalidFrameLayout::height: usize
+pub QuantizeError::InvalidFrameLayout::index: usize
+pub QuantizeError::InvalidFrameLayout::len: usize
+pub QuantizeError::InvalidFrameLayout::stride: usize
+pub QuantizeError::InvalidFrameLayout::width: usize
 pub QuantizeError::InvalidIndex
 pub QuantizeError::InvalidIndex::index: u32
 pub QuantizeError::InvalidIndex::palette_len: usize
 pub QuantizeError::InvalidMaxColors(u32)
+pub QuantizeError::InvalidQualityScore
+pub QuantizeError::InvalidQualityScore::setting: &'static str
+pub QuantizeError::InvalidQualityScore::value: f32
+pub QuantizeError::NoTransparentColor
 pub QuantizeError::NoVisibleColors
 pub QuantizeError::QualityNotMet
 pub QuantizeError::QualityNotMet::achieved_ssim2: f32
@@ -84,7 +107,7 @@ pub QuantizeError::TooManyPixels::pixels: usize
 pub QuantizeError::ZeroDimension
 #[non_exhaustive] pub struct DispatchError
 pub DispatchError::dispatch: core::option::Option<alloc::boxed::Box<EffectiveDispatch>>
-pub DispatchError::error: error::QuantizeError
+pub DispatchError::error: whereat::at::At<error::QuantizeError>
 #[non_exhaustive] pub struct EffectiveDispatch
 pub EffectiveDispatch::alpha: &'static str
 pub EffectiveDispatch::dither: &'static str
@@ -125,22 +148,23 @@ pub fn QuantizeResult::mpe_score(&self) -> core::option::Option<f32>
 pub fn QuantizeResult::palette(&self) -> &[[u8; 3]]
 pub fn QuantizeResult::palette_len(&self) -> usize
 pub fn QuantizeResult::palette_rgba(&self) -> &[[u8; 4]]
-pub fn QuantizeResult::remap(&self, &[rgb::formats::rgb::Rgb<u8>], usize, usize, &QuantizeConfig) -> core::result::Result<QuantizeResult, error::QuantizeError>
-pub fn QuantizeResult::remap_rgba(&self, &[rgb::formats::rgba::Rgba<u8>], usize, usize, &QuantizeConfig) -> core::result::Result<QuantizeResult, error::QuantizeError>
-pub fn QuantizeResult::remap_rgba_with_stop(&self, &[rgb::formats::rgba::Rgba<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> core::result::Result<QuantizeResult, error::QuantizeError>
-pub fn QuantizeResult::remap_with_stop(&self, &[rgb::formats::rgb::Rgb<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> core::result::Result<QuantizeResult, error::QuantizeError>
+pub fn QuantizeResult::remap(&self, &[rgb::formats::rgb::Rgb<u8>], usize, usize, &QuantizeConfig) -> error::Result<QuantizeResult>
+pub fn QuantizeResult::remap_rgba(&self, &[rgb::formats::rgba::Rgba<u8>], usize, usize, &QuantizeConfig) -> error::Result<QuantizeResult>
+pub fn QuantizeResult::remap_rgba_with_stop(&self, &[rgb::formats::rgba::Rgba<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> error::Result<QuantizeResult>
+pub fn QuantizeResult::remap_with_stop(&self, &[rgb::formats::rgb::Rgb<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> error::Result<QuantizeResult>
 pub fn QuantizeResult::ssimulacra2_estimate(&self) -> core::option::Option<f32>
 pub fn QuantizeResult::transparent_index(&self) -> core::option::Option<u8>
-pub fn build_palette(&[imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>], &QuantizeConfig) -> core::result::Result<QuantizeResult, error::QuantizeError>
-pub fn build_palette_rgba(&[imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>], &QuantizeConfig) -> core::result::Result<QuantizeResult, error::QuantizeError>
-pub fn build_palette_rgba_with_stop(&[imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>], &QuantizeConfig, &dyn enough::Stop) -> core::result::Result<QuantizeResult, error::QuantizeError>
-pub fn build_palette_with_stop(&[imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>], &QuantizeConfig, &dyn enough::Stop) -> core::result::Result<QuantizeResult, error::QuantizeError>
-pub fn quantize(&[rgb::formats::rgb::Rgb<u8>], usize, usize, &QuantizeConfig) -> core::result::Result<QuantizeResult, error::QuantizeError>
-pub fn quantize_rgba(&[rgb::formats::rgba::Rgba<u8>], usize, usize, &QuantizeConfig) -> core::result::Result<QuantizeResult, error::QuantizeError>
+pub fn build_palette(&[imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>], &QuantizeConfig) -> error::Result<QuantizeResult>
+pub fn build_palette_rgba(&[imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>], &QuantizeConfig) -> error::Result<QuantizeResult>
+pub fn build_palette_rgba_with_stop(&[imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>], &QuantizeConfig, &dyn enough::Stop) -> error::Result<QuantizeResult>
+pub fn build_palette_with_stop(&[imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>], &QuantizeConfig, &dyn enough::Stop) -> error::Result<QuantizeResult>
+pub fn quantize(&[rgb::formats::rgb::Rgb<u8>], usize, usize, &QuantizeConfig) -> error::Result<QuantizeResult>
+pub fn quantize_rgba(&[rgb::formats::rgba::Rgba<u8>], usize, usize, &QuantizeConfig) -> error::Result<QuantizeResult>
 pub fn quantize_rgba_with_dispatch(&[rgb::formats::rgba::Rgba<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> core::result::Result<(QuantizeResult, EffectiveDispatch), DispatchError>
-pub fn quantize_rgba_with_stop(&[rgb::formats::rgba::Rgba<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> core::result::Result<QuantizeResult, error::QuantizeError>
+pub fn quantize_rgba_with_stop(&[rgb::formats::rgba::Rgba<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> error::Result<QuantizeResult>
 pub fn quantize_with_dispatch(&[rgb::formats::rgb::Rgb<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> core::result::Result<(QuantizeResult, EffectiveDispatch), DispatchError>
-pub fn quantize_with_stop(&[rgb::formats::rgb::Rgb<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> core::result::Result<QuantizeResult, error::QuantizeError>
+pub fn quantize_with_stop(&[rgb::formats::rgb::Rgb<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> error::Result<QuantizeResult>
+pub type Result<T> = core::result::Result<T, whereat::at::At<error::QuantizeError>> [also: error]
 
 ## trait impls (7 types)
 
@@ -154,4 +178,5 @@ error::QuantizeError: Clone, Debug, Display, Error
 
 ## auto traits
 
-7 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+6 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+DispatchError: !RefUnwindSafe !UnwindSafe

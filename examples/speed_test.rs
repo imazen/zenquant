@@ -4,7 +4,7 @@
 //!   cargo run --example speed_test --release -- [image_dir] [max_images]
 
 use butteraugli::ButteraugliParams;
-use fast_ssim2::compute_ssimulacra2;
+use fast_ssim2::{PixelSlice, compute_ssimulacra2};
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
 use imgref::ImgVec;
@@ -154,13 +154,11 @@ fn main() {
             .map(|r| r.score)
             .unwrap_or(f64::NAN);
 
-            let ref_px: Vec<[u8; 3]> = ref_rgb.iter().map(|p| [p.r, p.g, p.b]).collect();
-            let test_px: Vec<[u8; 3]> = test_rgb.iter().map(|p| [p.r, p.g, p.b]).collect();
-            let ss2 = compute_ssimulacra2(
-                ImgVec::new(ref_px, *width, *height).as_ref(),
-                ImgVec::new(test_px, *width, *height).as_ref(),
-            )
-            .unwrap_or(f64::NAN);
+            let reference =
+                PixelSlice::from(imgref::ImgRef::new(&ref_rgb[..], *width, *height)).erase();
+            let distorted =
+                PixelSlice::from(imgref::ImgRef::new(&test_rgb[..], *width, *height)).erase();
+            let ss2 = compute_ssimulacra2(&reference, &distorted).unwrap_or(f64::NAN);
 
             // Zensim
             let ref_zsim = ImgVec::new(ref_rgb.clone(), *width, *height);
@@ -264,13 +262,11 @@ fn main() {
             .map(|r| r.score)
             .unwrap_or(f64::NAN);
 
-            let ref_px: Vec<[u8; 3]> = ref_rgb.iter().map(|p| [p.r, p.g, p.b]).collect();
-            let test_px: Vec<[u8; 3]> = test_rgb.iter().map(|p| [p.r, p.g, p.b]).collect();
-            let ss2 = compute_ssimulacra2(
-                ImgVec::new(ref_px, *width, *height).as_ref(),
-                ImgVec::new(test_px, *width, *height).as_ref(),
-            )
-            .unwrap_or(f64::NAN);
+            let reference =
+                PixelSlice::from(imgref::ImgRef::new(&ref_rgb[..], *width, *height)).erase();
+            let distorted =
+                PixelSlice::from(imgref::ImgRef::new(&test_rgb[..], *width, *height)).erase();
+            let ss2 = compute_ssimulacra2(&reference, &distorted).unwrap_or(f64::NAN);
 
             let ref_zsim = ImgVec::new(ref_rgb.clone(), *width, *height);
             let test_zsim = ImgVec::new(test_rgb.clone(), *width, *height);
