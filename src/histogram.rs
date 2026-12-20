@@ -51,13 +51,16 @@ impl HistEntry {
 }
 
 /// Quantize an OKLab value to a bucket key at the given bit depth (4, 5, or 6 bits per channel).
+#[inline(always)]
 fn quantize_key(lab: OKLab, bits: u32) -> u32 {
     let max_val = (1u32 << bits) - 1;
     let scale = max_val as f32;
-    let l_bin = ((lab.l * scale).round() as u32).min(max_val);
-    let a_bin = (((lab.a + 0.4) * (scale / 0.8)).round() as u32).min(max_val);
-    let b_bin = (((lab.b + 0.4) * (scale / 0.8)).round() as u32).min(max_val);
-    (l_bin << (bits * 2)) | (a_bin << bits) | b_bin
+    let ab_scale = scale * (1.0 / 0.8);
+    // Branchless non-negative round-to-nearest: avoids 3x libm::roundf libcalls per pixel.
+    let l_bin = (lab.l.clamp(0.0, 1.0) * scale + 0.5) as u32;
+    let a_bin = ((lab.a + 0.4).clamp(0.0, 0.8) * ab_scale + 0.5) as u32;
+    let b_bin = ((lab.b + 0.4).clamp(0.0, 0.8) * ab_scale + 0.5) as u32;
+    (l_bin.min(max_val) << (bits * 2)) | (a_bin.min(max_val) << bits) | b_bin.min(max_val)
 }
 
 /// Build a weighted color histogram from RGB pixels and per-pixel AQ weights.
@@ -215,12 +218,79 @@ fn build_histogram_dedup_rgb(
         .map(Some)
 }
 
+/// Fast histogram accumulation for 3D quantized keys (`bits <= 6`).
+/// Uses a direct-indexed slot table + dense `Vec<(u32, HistEntry)>` instead of
+/// per-pixel `BTreeMap` tree walks, then sorts the dense buckets by key so the
+/// output order is bit-identical to `BTreeMap`.
+struct FlatHist {
+    slot_of: Vec<u32>,
+    entries: Vec<(u32, HistEntry)>,
+}
+
+impl FlatHist {
+    fn new(bits: u32) -> Self {
+        let table_len = 1usize << (bits * 3);
+        Self {
+            slot_of: vec![u32::MAX; table_len],
+            entries: Vec::with_capacity(1024),
+        }
+    }
+
+    #[inline(always)]
+    fn add(&mut self, key: u32, lab: OKLab, w64: f64) {
+        let slot = &mut self.slot_of[key as usize];
+        if *slot == u32::MAX {
+            *slot = self.entries.len() as u32;
+            self.entries.push((
+                key,
+                HistEntry {
+                    l_sum: lab.l as f64 * w64,
+                    a_sum: lab.a as f64 * w64,
+                    b_sum: lab.b as f64 * w64,
+                    weight: w64,
+                    count: 1,
+                },
+            ));
+        } else {
+            let e = &mut self.entries[*slot as usize].1;
+            e.l_sum += lab.l as f64 * w64;
+            e.a_sum += lab.a as f64 * w64;
+            e.b_sum += lab.b as f64 * w64;
+            e.weight += w64;
+            e.count += 1;
+        }
+    }
+
+    fn into_centroids(mut self) -> Vec<(OKLab, f32)> {
+        self.entries.sort_unstable_by_key(|(k, _)| *k);
+        self.entries
+            .into_iter()
+            .map(|(_, e)| (e.centroid(), e.weight as f32))
+            .collect()
+    }
+}
+
 pub(crate) fn build_hist_at_depth(
     labs: &[OKLab],
     weights: &[f32],
     bits: u32,
     stop: &dyn enough::Stop,
 ) -> Result<Vec<(OKLab, f32)>> {
+    if bits <= 6 {
+        let mut flat = FlatHist::new(bits);
+        for (chunk, weight_chunk) in labs
+            .chunks(CANCEL_STRIDE)
+            .zip(weights.chunks(CANCEL_STRIDE))
+        {
+            check_stop(stop)?;
+            for (lab, &weight) in chunk.iter().zip(weight_chunk) {
+                let key = quantize_key(*lab, bits);
+                flat.add(key, *lab, weight as f64);
+            }
+        }
+        return Ok(flat.into_centroids());
+    }
+
     let mut buckets: BTreeMap<u32, HistEntry> = BTreeMap::new();
 
     for (chunk, weight_chunk) in labs
@@ -304,6 +374,115 @@ pub fn build_histogram_rgba_with_stop(
 
     // Delegate to the RGB build (which handles dedup internally)
     let entries = build_histogram_with_stop(&opaque_pixels, &opaque_weights, stop).at()?;
+    Ok((entries, has_transparent))
+}
+
+/// Build a weighted color histogram from RGBA pixels and pre-computed OKLab values.
+/// Fully transparent pixels (alpha == 0) are skipped.
+pub(crate) fn build_histogram_rgba_from_labs_with_stop(
+    pixels: &[rgb::RGBA<u8>],
+    labs: &[OKLab],
+    weights: &[f32],
+    stop: &dyn enough::Stop,
+) -> Result<(Vec<(OKLab, f32)>, bool)> {
+    assert_eq!(pixels.len(), labs.len());
+    assert_eq!(pixels.len(), weights.len());
+
+    let bits = if pixels.len() <= 500_000 { 6 } else { 5 };
+    let mut has_transparent = false;
+    let mut flat = FlatHist::new(bits);
+
+    for ((pchunk, lchunk), wchunk) in pixels
+        .chunks(CANCEL_STRIDE)
+        .zip(labs.chunks(CANCEL_STRIDE))
+        .zip(weights.chunks(CANCEL_STRIDE))
+    {
+        check_stop(stop)?;
+        for ((pixel, &lab), &weight) in pchunk.iter().zip(lchunk).zip(wchunk) {
+            if pixel.a == 0 {
+                has_transparent = true;
+                continue;
+            }
+            let key = quantize_key(lab, bits);
+            flat.add(key, lab, weight as f64);
+        }
+    }
+
+    Ok((flat.into_centroids(), has_transparent))
+}
+
+/// Build a weighted histogram from RGBA pixels and pre-computed OKLab values
+/// with alpha as a quantizable dimension.
+pub(crate) fn build_histogram_alpha_from_labs(
+    pixels: &[rgb::RGBA<u8>],
+    labs: &[OKLab],
+    weights: &[f32],
+    stop: &dyn enough::Stop,
+) -> Result<AlphaHistogram> {
+    assert_eq!(pixels.len(), labs.len());
+    assert_eq!(pixels.len(), weights.len());
+
+    let bits: u32 = 5;
+    let alpha_bits: u32 = 6; // 64 alpha levels
+    let alpha_max = (1u32 << alpha_bits) - 1;
+    let alpha_scale = alpha_max as f32;
+
+    let mut has_transparent = false;
+    let mut buckets: BTreeMap<u64, AlphaHistEntry> = BTreeMap::new();
+
+    for ((pchunk, lchunk), wchunk) in pixels
+        .chunks(CANCEL_STRIDE)
+        .zip(labs.chunks(CANCEL_STRIDE))
+        .zip(weights.chunks(CANCEL_STRIDE))
+    {
+        check_stop(stop)?;
+        for ((pixel, &lab), &weight) in pchunk.iter().zip(lchunk).zip(wchunk) {
+            if pixel.a == 0 {
+                has_transparent = true;
+                continue;
+            }
+            let alpha_f = pixel.a as f32 / 255.0;
+            let color_key = quantize_key(lab, bits);
+            let alpha_bin = ((alpha_f * alpha_scale).round() as u32).min(alpha_max);
+            let key = (color_key as u64) << alpha_bits | alpha_bin as u64;
+
+            let w64 = weight as f64;
+            buckets
+                .entry(key)
+                .and_modify(|e| {
+                    e.l_sum += lab.l as f64 * w64;
+                    e.a_sum += lab.a as f64 * w64;
+                    e.b_sum += lab.b as f64 * w64;
+                    e.alpha_sum += alpha_f as f64 * w64;
+                    e.weight += w64;
+                })
+                .or_insert_with(|| AlphaHistEntry {
+                    l_sum: lab.l as f64 * w64,
+                    a_sum: lab.a as f64 * w64,
+                    b_sum: lab.b as f64 * w64,
+                    alpha_sum: alpha_f as f64 * w64,
+                    weight: w64,
+                });
+        }
+    }
+
+    let entries = buckets
+        .into_values()
+        .map(|e| {
+            if e.weight < 1e-10 {
+                (OKLabA::new(0.0, 0.0, 0.0, 0.0), 0.0)
+            } else {
+                let laba = OKLabA::new(
+                    (e.l_sum / e.weight) as f32,
+                    (e.a_sum / e.weight) as f32,
+                    (e.b_sum / e.weight) as f32,
+                    (e.alpha_sum / e.weight) as f32,
+                );
+                (laba, e.weight as f32)
+            }
+        })
+        .collect();
+
     Ok((entries, has_transparent))
 }
 

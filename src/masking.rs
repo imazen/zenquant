@@ -35,8 +35,7 @@ pub fn compute_masking_weights_with_stop(
     let block_w = width.div_ceil(4);
     let block_h = height.div_ceil(4);
     let block_masking = erode_to_blocks(&contrast, width, height, block_w, block_h, stop).at()?;
-    let per_pixel = upscale_bilinear(&block_masking, block_w, block_h, width, height, stop).at()?;
-    Ok(masking_to_weights(&per_pixel))
+    upscale_and_weights(&block_masking, block_w, block_h, width, height, stop).at()
 }
 
 /// Compute masking weights from pre-computed OKLab values.
@@ -65,8 +64,7 @@ pub fn compute_masking_weights_from_labs_with_stop(
     let block_w = width.div_ceil(4);
     let block_h = height.div_ceil(4);
     let block_masking = erode_to_blocks(&contrast, width, height, block_w, block_h, stop).at()?;
-    let per_pixel = upscale_bilinear(&block_masking, block_w, block_h, width, height, stop).at()?;
-    Ok(masking_to_weights(&per_pixel))
+    upscale_and_weights(&block_masking, block_w, block_h, width, height, stop).at()
 }
 
 /// Same as above but for RGBA input.
@@ -93,8 +91,7 @@ pub fn compute_masking_weights_rgba_with_stop(
     let block_w = width.div_ceil(4);
     let block_h = height.div_ceil(4);
     let block_masking = erode_to_blocks(&contrast, width, height, block_w, block_h, stop).at()?;
-    let per_pixel = upscale_bilinear(&block_masking, block_w, block_h, width, height, stop).at()?;
-    Ok(masking_to_weights(&per_pixel))
+    upscale_and_weights(&block_masking, block_w, block_h, width, height, stop).at()
 }
 
 /// Extract OKLab L (lightness) channel from RGB pixels.
@@ -117,6 +114,63 @@ fn extract_luminance_rgba(pixels: &[rgb::RGBA<u8>]) -> Vec<f32> {
 /// 64 rows ≈ 32K pixels of work — well under any useful stop granularity.
 const ROW_CANCEL_STRIDE: usize = 64;
 
+#[archmage::attune(_*_t, define(f32x8))]
+fn compute_local_contrast_interior_tier(
+    token: Token,
+    luminance: &[f32],
+    contrast: &mut [f32],
+    width: usize,
+    height: usize,
+    stop: &dyn enough::Stop,
+) -> Result<()> {
+    let quarter = f32x8::splat_t(token, 0.25);
+    let cap = f32x8::splat_t(token, 0.2);
+
+    for y in 1..height - 1 {
+        if y % ROW_CANCEL_STRIDE == 0 {
+            check_stop(stop)?;
+        }
+        let row = y * width;
+        let prev = &luminance[row - width..row];
+        let cur = &luminance[row..row + width];
+        let next = &luminance[row + width..row + 2 * width];
+        let out = &mut contrast[row..row + width];
+
+        // Left border (x = 0, 3 neighbors)
+        let diff0 = cur[0] - (cur[1] + prev[0] + next[0]) * (1.0 / 3.0);
+        out[0] = (diff0 * diff0).min(0.2);
+
+        // Interior (1..width - 1, 4 neighbors): 8-wide SIMD
+        let mut x = 1usize;
+        let simd_end = width - 1;
+        while x + 8 <= simd_end {
+            let vc = f32x8::load_t(token, <&[f32; 8]>::try_from(&cur[x..x + 8]).unwrap());
+            let vl = f32x8::load_t(token, <&[f32; 8]>::try_from(&cur[x - 1..x + 7]).unwrap());
+            let vr = f32x8::load_t(token, <&[f32; 8]>::try_from(&cur[x + 1..x + 9]).unwrap());
+            let vu = f32x8::load_t(token, <&[f32; 8]>::try_from(&prev[x..x + 8]).unwrap());
+            let vd = f32x8::load_t(token, <&[f32; 8]>::try_from(&next[x..x + 8]).unwrap());
+            let avg = ((vl + vr) + (vu + vd)) * quarter;
+            let diff = vc - avg;
+            let sq = (diff * diff).min(cap);
+            out[x..x + 8].copy_from_slice(&sq.to_array());
+            x += 8;
+        }
+        while x < simd_end {
+            let avg = ((cur[x - 1] + cur[x + 1]) + (prev[x] + next[x])) * 0.25;
+            let diff = cur[x] - avg;
+            out[x] = (diff * diff).min(0.2);
+            x += 1;
+        }
+
+        // Right border (x = width - 1, 3 neighbors)
+        let last = width - 1;
+        let diffl = cur[last] - (cur[last - 1] + prev[last] + next[last]) * (1.0 / 3.0);
+        out[last] = (diffl * diffl).min(0.2);
+    }
+
+    Ok(())
+}
+
 /// Compute local contrast: (L - avg_4_neighbors)², clamped to [0, 0.2].
 fn compute_local_contrast(
     luminance: &[f32],
@@ -125,6 +179,42 @@ fn compute_local_contrast(
     stop: &dyn enough::Stop,
 ) -> Result<Vec<f32>> {
     let mut contrast = vec![0.0f32; luminance.len()];
+
+    if width >= 3 && height >= 3 {
+        check_stop(stop)?;
+        // Top and bottom border rows
+        for &y in &[0usize, height - 1] {
+            for x in 0..width {
+                let idx = y * width + x;
+                let center = luminance[idx];
+                let mut sum = 0.0f32;
+                let mut count = 0u32;
+                if x > 0 {
+                    sum += luminance[idx - 1];
+                    count += 1;
+                }
+                if x + 1 < width {
+                    sum += luminance[idx + 1];
+                    count += 1;
+                }
+                if y > 0 {
+                    sum += luminance[idx - width];
+                    count += 1;
+                }
+                if y + 1 < height {
+                    sum += luminance[idx + width];
+                    count += 1;
+                }
+                let diff = center - sum / count as f32;
+                contrast[idx] = (diff * diff).min(0.2);
+            }
+        }
+        archmage::attuned!(
+            compute_local_contrast_interior_tier(luminance, &mut contrast, width, height, stop),
+            [_v3, _neon, _wasm128, _scalar]
+        )?;
+        return Ok(contrast);
+    }
 
     for y in 0..height {
         if y % ROW_CANCEL_STRIDE == 0 {
@@ -186,48 +276,180 @@ fn erode_to_blocks(
         if by % (ROW_CANCEL_STRIDE / 4) == 0 {
             check_stop(stop)?;
         }
+        let y_start = by * 4;
+        let y_end = (y_start + 4).min(height);
+        let full_y = y_end - y_start == 4;
+
         for bx in 0..block_w {
-            // Gather all contrast values in this 4x4 block (max 16 values)
-            let mut values = [0.0f32; 16];
-            let mut count = 0usize;
-            let y_start = by * 4;
             let x_start = bx * 4;
-            let y_end = (y_start + 4).min(height);
             let x_end = (x_start + 4).min(width);
 
-            for y in y_start..y_end {
-                for x in x_start..x_end {
-                    values[count] = contrast[y * width + x];
-                    count += 1;
+            // Track the 4 smallest contrast values in registers (avoids sorting all 16).
+            let mut m0 = f32::INFINITY;
+            let mut m1 = f32::INFINITY;
+            let mut m2 = f32::INFINITY;
+            let mut m3 = f32::INFINITY;
+
+            macro_rules! push_min4 {
+                ($v:expr) => {{
+                    let v = $v;
+                    if v < m3 {
+                        if v < m1 {
+                            if v < m0 {
+                                m3 = m2;
+                                m2 = m1;
+                                m1 = m0;
+                                m0 = v;
+                            } else {
+                                m3 = m2;
+                                m2 = m1;
+                                m1 = v;
+                            }
+                        } else if v < m2 {
+                            m3 = m2;
+                            m2 = v;
+                        } else {
+                            m3 = v;
+                        }
+                    }
+                }};
+            }
+
+            if full_y && x_end - x_start == 4 {
+                let r0 = &contrast[y_start * width + x_start..y_start * width + x_start + 4];
+                let r1 =
+                    &contrast[(y_start + 1) * width + x_start..(y_start + 1) * width + x_start + 4];
+                let r2 =
+                    &contrast[(y_start + 2) * width + x_start..(y_start + 2) * width + x_start + 4];
+                let r3 =
+                    &contrast[(y_start + 3) * width + x_start..(y_start + 3) * width + x_start + 4];
+                for &v in r0 {
+                    push_min4!(v);
                 }
+                for &v in r1 {
+                    push_min4!(v);
+                }
+                for &v in r2 {
+                    push_min4!(v);
+                }
+                for &v in r3 {
+                    push_min4!(v);
+                }
+                blocks[by * block_w + bx] =
+                    m0 * WEIGHTS[0] + m1 * WEIGHTS[1] + m2 * WEIGHTS[2] + m3 * WEIGHTS[3];
+            } else {
+                let mut count = 0usize;
+                for y in y_start..y_end {
+                    for x in x_start..x_end {
+                        push_min4!(contrast[y * width + x]);
+                        count += 1;
+                    }
+                }
+                if count == 0 {
+                    continue;
+                }
+                let mins = [m0, m1, m2, m3];
+                let n = count.min(4);
+                let mut weighted_sum = 0.0f32;
+                let mut weight_sum = 0.0f32;
+                for i in 0..n {
+                    weighted_sum += mins[i] * WEIGHTS[i];
+                    weight_sum += WEIGHTS[i];
+                }
+                blocks[by * block_w + bx] = weighted_sum / weight_sum;
             }
-
-            if count == 0 {
-                continue;
-            }
-
-            // Sort ascending to find smallest values
-            values[..count]
-                .sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
-
-            // Weighted average of up to 4 smallest values
-            let n = count.min(4);
-            let mut weighted_sum = 0.0f32;
-            let mut weight_sum = 0.0f32;
-            for i in 0..n {
-                weighted_sum += values[i] * WEIGHTS[i];
-                weight_sum += WEIGHTS[i];
-            }
-
-            blocks[by * block_w + bx] = weighted_sum / weight_sum;
         }
     }
 
     Ok(blocks)
 }
 
-/// Bilinear upscale from block grid to per-pixel resolution.
-fn upscale_bilinear(
+#[allow(clippy::too_many_arguments)]
+#[archmage::attune(_*_t, define(f32x8))]
+fn upscale_and_weights_tier(
+    token: Token,
+    blocks: &[f32],
+    block_w: usize,
+    block_h: usize,
+    width: usize,
+    height: usize,
+    output: &mut [f32],
+    stop: &dyn enough::Stop,
+) -> Result<()> {
+    const K: f32 = 8.0;
+    let vk = f32x8::splat_t(token, K);
+    let v01 = f32x8::splat_t(token, 0.1);
+    let v09 = f32x8::splat_t(token, 0.9);
+    let v10 = f32x8::splat_t(token, 1.0);
+
+    // Precompute per-x bilinear parameters once (avoids per-pixel floor/div/clamp).
+    let mut bx0_tab = Vec::with_capacity(width);
+    let mut bx1_tab = Vec::with_capacity(width);
+    let mut fx_tab = Vec::with_capacity(width);
+    let max_bx = block_w - 1;
+    for x in 0..width {
+        let bx_f = (x as f32 - 2.0) * 0.25;
+        let bx0 = (bx_f.floor() as isize).max(0) as usize;
+        let bx1 = (bx0 + 1).min(max_bx);
+        let fx = (bx_f - bx0 as f32).clamp(0.0, 1.0);
+        bx0_tab.push(bx0);
+        bx1_tab.push(bx1);
+        fx_tab.push(fx);
+    }
+
+    let max_by = block_h - 1;
+    for y in 0..height {
+        if y % ROW_CANCEL_STRIDE == 0 {
+            check_stop(stop)?;
+        }
+        let by_f = (y as f32 - 2.0) * 0.25;
+        let by0 = (by_f.floor() as isize).max(0) as usize;
+        let by1 = (by0 + 1).min(max_by);
+        let fy = (by_f - by0 as f32).clamp(0.0, 1.0);
+        let one_minus_fy = 1.0 - fy;
+
+        let row0 = &blocks[by0 * block_w..(by0 + 1) * block_w];
+        let row1 = &blocks[by1 * block_w..(by1 + 1) * block_w];
+        let out_row = &mut output[y * width..(y + 1) * width];
+
+        let mut x = 0usize;
+        while x + 8 <= width {
+            let mut m = [0.0f32; 8];
+            for (i, slot) in m.iter_mut().enumerate() {
+                let xi = x + i;
+                let bx0 = bx0_tab[xi];
+                let bx1 = bx1_tab[xi];
+                let fx = fx_tab[xi];
+                let one_minus_fx = 1.0 - fx;
+                let top = row0[bx0] * one_minus_fx + row0[bx1] * fx;
+                let bot = row1[bx0] * one_minus_fx + row1[bx1] * fx;
+                *slot = top * one_minus_fy + bot * fy;
+            }
+            let vm = f32x8::from_array_t(token, m);
+            let w = (v01 + v09 / (v10 + vk * vm.sqrt())).max(v01).min(v10);
+            out_row[x..x + 8].copy_from_slice(&w.to_array());
+            x += 8;
+        }
+        while x < width {
+            let bx0 = bx0_tab[x];
+            let bx1 = bx1_tab[x];
+            let fx = fx_tab[x];
+            let one_minus_fx = 1.0 - fx;
+            let top = row0[bx0] * one_minus_fx + row0[bx1] * fx;
+            let bot = row1[bx0] * one_minus_fx + row1[bx1] * fx;
+            let m = top * one_minus_fy + bot * fy;
+            out_row[x] = (0.1 + 0.9 / (1.0 + K * m.sqrt())).clamp(0.1, 1.0);
+            x += 1;
+        }
+    }
+
+    Ok(())
+}
+
+/// Fused bilinear upscale from block grid to per-pixel masking weights.
+/// Eliminates an intermediate full-image `Vec<f32>` allocation and vectorizes
+/// `sqrt` + reciprocal weight computation.
+fn upscale_and_weights(
     blocks: &[f32],
     block_w: usize,
     block_h: usize,
@@ -235,53 +457,15 @@ fn upscale_bilinear(
     height: usize,
     stop: &dyn enough::Stop,
 ) -> Result<Vec<f32>> {
-    let mut output = vec![0.0f32; width * height];
-
-    for y in 0..height {
-        if y % ROW_CANCEL_STRIDE == 0 {
-            check_stop(stop)?;
-        }
-        for x in 0..width {
-            // Map pixel center to block grid coordinates
-            // Block centers are at (bx * 4 + 2, by * 4 + 2)
-            let bx_f = (x as f32 - 2.0) / 4.0;
-            let by_f = (y as f32 - 2.0) / 4.0;
-
-            let bx0 = (bx_f.floor() as isize).max(0) as usize;
-            let by0 = (by_f.floor() as isize).max(0) as usize;
-            let bx1 = (bx0 + 1).min(block_w - 1);
-            let by1 = (by0 + 1).min(block_h - 1);
-
-            let fx = (bx_f - bx0 as f32).clamp(0.0, 1.0);
-            let fy = (by_f - by0 as f32).clamp(0.0, 1.0);
-
-            let v00 = blocks[by0 * block_w + bx0];
-            let v10 = blocks[by0 * block_w + bx1];
-            let v01 = blocks[by1 * block_w + bx0];
-            let v11 = blocks[by1 * block_w + bx1];
-
-            let top = v00 * (1.0 - fx) + v10 * fx;
-            let bot = v01 * (1.0 - fx) + v11 * fx;
-            output[y * width + x] = top * (1.0 - fy) + bot * fy;
-        }
+    if width == 0 || height == 0 || block_w == 0 || block_h == 0 {
+        return Ok(Vec::new());
     }
-
+    let mut output = vec![0.0f32; width * height];
+    archmage::attuned!(
+        upscale_and_weights_tier(blocks, block_w, block_h, width, height, &mut output, stop),
+        [_v3, _neon, _wasm128, _scalar]
+    )?;
     Ok(output)
-}
-
-/// Convert masking values to weights.
-/// Low contrast (smooth) → high weight, high contrast (texture) → low weight.
-/// K is tuned so typical images have mean weight ~0.5.
-fn masking_to_weights(masking: &[f32]) -> Vec<f32> {
-    const K: f32 = 8.0;
-
-    masking
-        .iter()
-        .map(|&m| {
-            let w = 0.1 + 0.9 / (1.0 + K * m.sqrt());
-            w.clamp(0.1, 1.0)
-        })
-        .collect()
 }
 
 #[cfg(test)]

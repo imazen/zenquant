@@ -107,19 +107,17 @@ impl MpeAccumulator {
         }
     }
 
-    /// Accumulate one pixel's contribution. Called during dithering.
-    ///
-    /// `pixel_idx` is the linear pixel index (y * width + x).
+    /// Accumulate one pixel's contribution using known `(x, y)` coordinates,
+    /// avoiding per-pixel integer division/modulo.
     #[inline]
-    pub fn accumulate(
+    pub fn accumulate_xy(
         &mut self,
-        pixel_idx: usize,
+        x: usize,
+        y: usize,
         orig_lab: OKLab,
         chosen_lab: OKLab,
         weight: f32,
     ) {
-        let x = pixel_idx % self.width;
-        let y = pixel_idx / self.width;
         let bx = x / BLOCK_SIZE;
         let by = y / BLOCK_SIZE;
         let bi = by * self.block_cols + bx;
@@ -136,6 +134,26 @@ impl MpeAccumulator {
         self.quant_l2_sum[bi] += chosen_lab.l * chosen_lab.l;
         self.weight_sum[bi] += weight;
         self.pixel_count[bi] += 1;
+    }
+
+    /// Accumulate one pixel's contribution. Called during dithering.
+    ///
+    /// `pixel_idx` is the linear pixel index (y * width + x).
+    #[inline]
+    pub fn accumulate(
+        &mut self,
+        pixel_idx: usize,
+        orig_lab: OKLab,
+        chosen_lab: OKLab,
+        weight: f32,
+    ) {
+        self.accumulate_xy(
+            pixel_idx % self.width,
+            pixel_idx / self.width,
+            orig_lab,
+            chosen_lab,
+            weight,
+        );
     }
 
     /// Finalize: compute per-block RMSE scores and global Minkowski-4 pooled score.
