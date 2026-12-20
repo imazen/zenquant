@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use zenpng::EncodeConfig;
-use zenquant::{OutputFormat, Quality, QuantizeConfig};
+use zenquant::{OptimizeFor, OutputFormat, Quality, QuantizeConfig};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -30,6 +30,7 @@ const QUANTIZER_NAMES: &[&str] = &[
     "zq-fast",
     "zq-balanced",
     "zq-best",
+    "zq-quality",
     "quantette-km",
     "iq-s1-d50",
     "iq-s4-d100",
@@ -43,15 +44,16 @@ const SOURCE_URL: &str =
 
 fn display_info(name: &str) -> (&str, usize) {
     match name {
-        "zq-fast" => ("zenquant fast", 434),
-        "zq-balanced" => ("zenquant balanced", 441),
-        "zq-best" => ("zenquant best", 448),
-        "quantette-km" => ("quantette kmeans", 473),
-        "iq-s1-d50" => ("imagequant s1 d50", 453),
-        "iq-s4-d100" => ("imagequant s4 d100", 457),
-        "iq-s1-d100" => ("imagequant s1 d100", 461),
-        "quantizr" => ("quantizr", 465),
-        "color_quant" => ("color_quant", 469),
+        "zq-fast" => ("zenquant fast", 442),
+        "zq-balanced" => ("zenquant balanced", 449),
+        "zq-best" => ("zenquant best", 456),
+        "zq-quality" => ("zenquant quality", 461),
+        "quantette-km" => ("quantette kmeans", 488),
+        "iq-s1-d50" => ("imagequant s1 d50", 468),
+        "iq-s4-d100" => ("imagequant s4 d100", 472),
+        "iq-s1-d100" => ("imagequant s1 d100", 476),
+        "quantizr" => ("quantizr", 480),
+        "color_quant" => ("color_quant", 484),
         _ => (name, 0),
     }
 }
@@ -379,6 +381,7 @@ fn load_cache(path: &Path) -> HashMap<String, QuantizerResult> {
                 "spd4 q100 d1.0" => "spd4 q100 d1.0",
                 "spd1 q100 d1.0" => "spd1 q100 d1.0",
                 "d0.7 quality-runs" => "d0.7 quality-runs",
+                "quality-first" => "quality-first",
                 "wu" => "wu",
                 "kmeans" => "kmeans",
                 _ => "",
@@ -454,6 +457,13 @@ fn run_quantizer(
             let cfg = QuantizeConfig::new(OutputFormat::Png).with_max_colors(256);
             let r = zenquant::quantize(pixels, width, height, &cfg).unwrap();
             Some((r.palette().to_vec(), r.indices().to_vec(), ""))
+        }
+        "zq-quality" => {
+            let cfg = QuantizeConfig::new(OutputFormat::Png)
+                .with_optimize_for(OptimizeFor::Quality)
+                .with_max_colors(256);
+            let r = zenquant::quantize(pixels, width, height, &cfg).unwrap();
+            Some((r.palette().to_vec(), r.indices().to_vec(), "quality-first"))
         }
         "iq-s1-d50" => {
             let (p, i) = run_imagequant(pixels, width, height, 1, 100, 0.5);
@@ -809,20 +819,28 @@ fn print_summary(report: &ReportData, benchmark: bool) {
 // ---------------------------------------------------------------------------
 
 fn generate_html(report: &ReportData, output_dir: &Path, benchmark: bool) -> String {
-    // Copy image-compare.js web component to output directory
+    // Copy image-compare.js web component to output directory (or keep existing copy)
     let component_src = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
         .join("efficient-ui/image-compare.js");
     let component_dst = output_dir.join("image-compare.js");
-    std::fs::copy(&component_src, &component_dst).unwrap_or_else(|e| {
+    if component_src.exists() {
+        std::fs::copy(&component_src, &component_dst).unwrap_or_else(|e| {
+            panic!(
+                "Failed to copy image-compare.js from {} to {}: {}",
+                component_src.display(),
+                component_dst.display(),
+                e
+            )
+        });
+    } else if !component_dst.exists() {
         panic!(
-            "Failed to copy image-compare.js from {} to {}: {}",
+            "image-compare.js not found at {} or {}",
             component_src.display(),
-            component_dst.display(),
-            e
-        )
-    });
+            component_dst.display()
+        );
+    }
 
     let data_json = report_to_json(report, benchmark);
     HTML_TEMPLATE.replace("{DATA_JSON}", &data_json)
@@ -968,7 +986,11 @@ fn report_to_json(report: &ReportData, benchmark: bool) -> String {
                     out.push(',');
                 }
                 let mean = vals[i].iter().sum::<f64>() / n;
-                out.push_str(&format!("\"{}\":{:.4}", key, mean));
+                if *key == "dssim" {
+                    out.push_str(&format!("\"{}\":{:.6}", key, mean));
+                } else {
+                    out.push_str(&format!("\"{}\":{:.4}", key, mean));
+                }
             }
             out.push_str("}}");
 
@@ -984,7 +1006,11 @@ fn report_to_json(report: &ReportData, benchmark: bool) -> String {
                     out.push(',');
                 }
                 let p95 = percentile_f64(&mut vals[i]);
-                out.push_str(&format!("\"{}\":{:.4}", key, p95));
+                if *key == "dssim" {
+                    out.push_str(&format!("\"{}\":{:.6}", key, p95));
+                } else {
+                    out.push_str(&format!("\"{}\":{:.4}", key, p95));
+                }
             }
             out.push_str("}}");
         }
