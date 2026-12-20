@@ -26,7 +26,7 @@ zenquant converts truecolor images into palettes of up to 256 colors, using perc
 
 ```toml
 [dependencies]
-zenquant = "0.2.0"
+zenquant = "0.2.1"
 ```
 
 ```rust
@@ -45,13 +45,13 @@ fn main() -> zenquant::Result<()> {
 
 ## Status
 
-**Preview.** APIs can change in 0.x minor releases. Zenquant accepts decoded RGB8 and RGBA8 pixels and returns a palette and row-major indices. Use a codec such as [zenpng], [zengif], or [zenwebp] to read and write files. [Changelog and 0.2.0 migration](https://github.com/imazen/zenquant/blob/main/CHANGELOG.md)
+**Preview.** APIs can change in 0.x minor releases. Zenquant accepts decoded RGB8 and RGBA8 pixels and returns a palette and row-major indices. Use a codec such as [zenpng], [zengif], or [zenwebp] to read and write files. [Changelog](https://github.com/imazen/zenquant/blob/main/CHANGELOG.md)
 
 ## Usage
 
-- **Transparency and animation.** Use `quantize_rgba` for per-entry alpha or GIF transparency. Use `build_palette_rgba` followed by `remap_rgba` to share a palette across frames.
-- **Quality and resource limits.** Set an estimated quality floor with `with_min_ssim2` and cap the input with `with_max_pixels`. The default cap is 120 million pixels.
-- **Errors and cancellation.** In 0.2.0, `zenquant::Result<T>` carries `whereat::At<QuantizeError>`. Use `error.error()` to inspect the variant and `error.full_trace()` to log the origin and context. The `*_with_stop` entry points accept an `enough::Stop` token and record where a stop was observed.
+- **Transparency and animation.** Use `quantize_rgba` for per-entry alpha or GIF transparency. Use `build_palette_rgba` with `QuantizeResult::temporal_remapper` for shimmer-free frame remapping, and `SceneDetector` / `detect_scene_cuts_rgba` to split palettes at scene cuts.
+- **Quality and resource limits.** Pick `OptimizeFor::Balanced` (default) or `OptimizeFor::Quality` with `with_optimize_for`, set an estimated quality floor with `with_min_ssim2`, and cap input size with `with_max_pixels` (default 120 million pixels).
+- **Errors and cancellation.** `zenquant::Result<T>` carries `whereat::At<QuantizeError>`. Use `error.error()` to inspect the variant and `error.full_trace()` to log the origin and context. The `*_with_stop` entry points accept an `enough::Stop` token and record where a stop was observed.
 
 [Usage guide and examples](https://github.com/imazen/zenquant/blob/main/docs/usage.md)
 

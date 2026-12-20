@@ -13,26 +13,26 @@
 #   pub types (struct/enum/trait/alias)        24
 #   pub consts/statics                          3
 #   free functions                             77
-#   inherent methods                           67
+#   inherent methods                           69
 #   struct fields                              56
-#   enum variants                              31
-#   trait roster entries (type × trait)        36
+#   enum variants                              34
+#   trait roster entries (type × trait)        37
 #   auto-trait-complete types                  11
 #
 # per-module pub lines:
-#   (root)                           29
-#   _dev                             94
-#   _internals                       24
-#   dither                           25
+#   (root)                           30
+#   _dev                             95
+#   _internals                       25
+#   dither                           26
 #   histogram                        15
 #   masking                           6
 #   median_cut                        9
-#   metric                           16
+#   metric                           17
 #   oklab                            17
 #   palette                          28
 #   remap                            14
 
-## items (223 lines)
+## items (228 lines)
 
 pub const fn oklab::OKLab::new(f32, f32, f32) -> Self
 pub const fn oklab::OKLab::with_alpha(self, f32) -> oklab::OKLabA
@@ -40,6 +40,7 @@ pub const fn oklab::OKLabA::new(f32, f32, f32, f32) -> Self
 pub enum dither::DitherMode [also: _dev::dither, _internals]
 pub enum palette::PaletteSortStrategy [also: _dev::palette]
 pub enum remap::RunPriority [also: _dev::remap, _internals]
+pub fn OptimizeFor::assert_fields_are_eq(&self)
 pub fn OutputFormat::assert_fields_are_eq(&self)
 pub fn Quality::assert_fields_are_eq(&self)
 pub fn QuantizeConfig::_with_adaptive_dither(self) -> Self
@@ -92,6 +93,7 @@ pub fn median_cut::refine_against_pixels_rgba_from_labs(alloc::vec::Vec<oklab::O
 pub fn median_cut::wu_quantize(alloc::vec::Vec<(oklab::OKLab, f32)>, usize, bool) -> alloc::vec::Vec<oklab::OKLab> [also: _dev::median_cut]
 pub fn median_cut::wu_quantize_alpha(alloc::vec::Vec<(oklab::OKLabA, f32)>, usize, bool, &dyn enough::Stop) -> error::Result<alloc::vec::Vec<oklab::OKLabA>> [also: _dev::median_cut]
 pub fn metric::MpeAccumulator::accumulate(&mut self, usize, oklab::OKLab, oklab::OKLab, f32)
+pub fn metric::MpeAccumulator::accumulate_xy(&mut self, usize, usize, oklab::OKLab, oklab::OKLab, f32)
 pub fn metric::MpeAccumulator::finalize(self) -> metric::MpeResult
 pub fn metric::MpeAccumulator::new(usize, usize) -> Self
 pub fn metric::MpeResult::clone(&self) -> metric::MpeResult
@@ -172,6 +174,7 @@ pub struct oklab::OKLabA [also: _dev::oklab]
 pub struct palette::Palette [also: _dev::palette]
 pub _dev::dither::DitherMode::Adaptive
 pub _dev::dither::DitherMode::BlueNoise
+pub _dev::dither::DitherMode::FloydSteinberg
 pub _dev::dither::DitherMode::Linear
 pub _dev::dither::DitherMode::None
 pub _dev::dither::DitherMode::Ordered
@@ -208,6 +211,7 @@ pub _dev::remap::RunPriority::Compression
 pub _dev::remap::RunPriority::Quality
 pub _internals::DitherMode::Adaptive
 pub _internals::DitherMode::BlueNoise
+pub _internals::DitherMode::FloydSteinberg
 pub _internals::DitherMode::Linear
 pub _internals::DitherMode::None
 pub _internals::DitherMode::Ordered
@@ -223,6 +227,7 @@ pub _internals::RunPriority::Compression
 pub _internals::RunPriority::Quality
 pub dither::DitherMode::Adaptive
 pub dither::DitherMode::BlueNoise
+pub dither::DitherMode::FloydSteinberg
 pub dither::DitherMode::Linear
 pub dither::DitherMode::None
 pub dither::DitherMode::Ordered
@@ -258,8 +263,9 @@ pub remap::RunPriority::Balanced
 pub remap::RunPriority::Compression
 pub remap::RunPriority::Quality
 
-## trait impls (11 types)
+## trait impls (12 types)
 
+OptimizeFor: TrivialClone
 OutputFormat: TrivialClone
 Quality: TrivialClone
 dither::DitherMode: Clone, Copy, Debug, PartialEq, TrivialClone

@@ -96,15 +96,26 @@ let frames: Vec<ImgRef<'_, rgb::RGBA<u8>>> = frame_data.iter()
     .collect();
 let shared = zenquant::build_palette_rgba(&frames, &config).unwrap();
 
-// Remap each frame
+// Remap each frame with temporal locking to eliminate dither shimmer
+let mut remapper = shared.temporal_remapper(&config);
 for &frame_pixels in frame_data {
-    let result = shared.remap_rgba(frame_pixels, width, height, &config).unwrap();
-    // result.palette() is the same across all frames
-    // result.indices() is frame-specific
+    let indices = remapper.remap_rgba(frame_pixels, width, height).unwrap();
+    // remapper.palette() is the same across all frames
+    // static regions stay locked to the previous frame's indices
 }
 ```
 
-Enforce a per-frame quality floor with `with_min_ssim2` on the remap config.
+For multi-scene animations or video, use `detect_scene_cuts_rgba` (or streaming
+`SceneDetector`) to split shared palettes at scene boundaries while ignoring
+single-frame flashes:
+
+```rust
+let cuts = zenquant::detect_scene_cuts_rgba(&frames).unwrap();
+// Build one shared palette per scene slice between `cuts`
+```
+
+For stateless per-frame remapping with an estimated quality floor, use
+`remap_rgba` with `with_min_ssim2`.
 When the estimate falls below that floor, the encoder can fall back to
 truecolor for that frame.
 
@@ -169,10 +180,10 @@ match zenquant::quantize(&pixels, width, height, &config) {
 
 Quality metrics and `with_min_ssim2` enforcement also work on the `remap()` path, so you get per-frame quality measurement when using shared palettes for animation.
 
-## Quality presets
+## Quality presets and optimization target
 
 ```rust
-use zenquant::{OutputFormat, Quality, QuantizeConfig};
+use zenquant::{OptimizeFor, OutputFormat, Quality, QuantizeConfig};
 
 // Fast uses uniform weights and histogram-level refinement.
 let config = QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Fast);
@@ -182,6 +193,9 @@ let config = QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Balanc
 
 // Best adds eight pixel-level refinement iterations and Viterbi DP.
 let config = QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Best);
+
+// OptimizeFor::Quality prioritizes perceptual fidelity over compressed size.
+let config = QuantizeConfig::new(OutputFormat::Png).with_optimize_for(OptimizeFor::Quality);
 ```
 
 When `target_ssim2` is set, it overrides the quality preset, run priority, and dither strength with auto-tuned values based on calibrated compression tier data.

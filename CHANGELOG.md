@@ -8,6 +8,46 @@
 
 None.
 
+## [0.2.1] - 2026-12-20
+
+### Added
+
+- **Stateful temporal remapping (`TemporalRemapper`)** for animations and video
+  (`19b4e14`, #32): call `QuantizeResult::temporal_remapper(&config)` and
+  `remap` / `remap_rgba` (plus `_with_stop` variants) to lock perceptually
+  unchanged pixels (`with_tolerance`, default `0.005` OKLab) to the previous
+  frame's palette index. Eliminates dither shimmer on static regions, cuts
+  frame-differenced GIF delta sizes, and speeds up multi-frame remapping, with
+  atomic rollback on cancellation and locked-pixel guards in Viterbi/run-extend
+  refinement.
+- **Lightweight scene-cut detection (`SceneDetector`, `detect_scene_cuts*`)**
+  (`19b4e14`, #32): streaming and batch RGB/RGBA scene-cut detection
+  (~0.03–0.11 ms/frame, <2 KiB RAM, `no_std`) using 4×4 tiled luma AHD,
+  continuous per-tile RGB shift, and 64-bin global color histograms with
+  1-frame flash rejection and single-split cross-fade handling.
+- **Perceptual fidelity mode (`OptimizeFor::Quality`)** (`174f7ed`, #27;
+  `fd5642a`, #31): `QuantizeConfig::with_optimize_for(OptimizeFor::Quality)`
+  (and `EffectiveDispatch::optimize_for`) pairs variance-minimizing Wu seeding,
+  online MacQueen k-means, sRGB-snapped palettes, and serpentine
+  Floyd-Steinberg dithering with an incoming error-radius clamp (`0.05` OKLab)
+  to maximize perceptual fidelity when quality is preferred over compressed size.
+
+### Changed
+
+- Snap `Palette` OKLab lookup entries to the OKLab coordinates of their actual
+  8-bit rendered sRGB entries (`9fa0fd7`, #28), aligning nearest-color search
+  and dithering error diffusion with quantized output pixels.
+
+### Performance
+
+- Hoisted SIMD dispatch and added OKLab conversion caches across pipeline hot
+  paths (`adefd27`, #26).
+- Added exact stack-backed remapping for `<=256`-color images, streaming
+  perceptual masking (-39% peak RSS), split alpha-sorted semi + luminance-sorted
+  opaque slabs for full-alpha RGBA (3.6–9.1× faster), and register-carried SIMD
+  dithering (1.6–1.9× faster dither kernels, 1.3–1.5× faster end-to-end RGB)
+  (`c9559a7`, #30).
+
 ## [0.2.0] - 2026-12-19
 
 ### Breaking changes
