@@ -414,18 +414,73 @@ fn compute_contrast_row_border(
 }
 
 #[inline(always)]
-fn erode_strip_row(
+fn erode_strip_row<T: magetypes::simd::backends::F32x8Convert>(
+    token: T,
     contrast_rows: &[f32],
     rows_in_strip: usize,
     width: usize,
     block_w: usize,
     out_blocks: &mut [f32],
 ) {
+    use magetypes::simd::generic::f32x8;
+
     const WEIGHTS: [f32; 4] = [0.40, 0.25, 0.20, 0.15];
     let full_y = rows_in_strip == 4;
 
-    for (bx, out_slot) in out_blocks.iter_mut().enumerate().take(block_w) {
-        let x_start = bx * 4;
+    let mut bx = 0usize;
+    if full_y {
+        let w0 = f32x8::splat_t(token, WEIGHTS[0]);
+        let w1 = f32x8::splat_t(token, WEIGHTS[1]);
+        let w2 = f32x8::splat_t(token, WEIGHTS[2]);
+        let w3 = f32x8::splat_t(token, WEIGHTS[3]);
+        let inf = f32x8::splat_t(token, f32::INFINITY);
+
+        // Process 8 full 4×4 blocks (32 pixels wide) per iteration using a
+        // branchless min/max insertion network in f32x8.
+        let simd_blocks = width / 4;
+        while bx + 8 <= simd_blocks {
+            let mut m0 = inf;
+            let mut m1 = inf;
+            let mut m2 = inf;
+            let mut m3 = inf;
+            let base_x = bx * 4;
+            for r in 0..4 {
+                let row = &contrast_rows[r * width + base_x..r * width + base_x + 32];
+                for c in 0..4 {
+                    let v = f32x8::from_array_t(
+                        token,
+                        [
+                            row[c],
+                            row[4 + c],
+                            row[8 + c],
+                            row[12 + c],
+                            row[16 + c],
+                            row[20 + c],
+                            row[24 + c],
+                            row[28 + c],
+                        ],
+                    );
+                    let t0 = m0.min(v);
+                    let v1 = m0.max(v);
+                    let t1 = m1.min(v1);
+                    let v2 = m1.max(v1);
+                    let t2 = m2.min(v2);
+                    let v3 = m2.max(v2);
+                    m3 = m3.min(v3);
+                    m2 = t2;
+                    m1 = t1;
+                    m0 = t0;
+                }
+            }
+            let res = m0 * w0 + m1 * w1 + m2 * w2 + m3 * w3;
+            out_blocks[bx..bx + 8].copy_from_slice(&res.to_array());
+            bx += 8;
+        }
+    }
+
+    for (off, out_slot) in out_blocks[bx..block_w].iter_mut().enumerate() {
+        let bx_cur = bx + off;
+        let x_start = bx_cur * 4;
         let x_end = (x_start + 4).min(width);
 
         let mut m0 = f32::INFINITY;
@@ -584,6 +639,7 @@ fn compute_blocks_from_labs_tier(
         }
 
         erode_strip_row(
+            token,
             &contrast_strip,
             rows_in_strip,
             width,

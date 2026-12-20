@@ -668,107 +668,69 @@ fn palette_nearest_generic<T: F32x8Convert, const RELAXED_FUSES: bool>(
 // SIMD seeded neighbor searches (called inside hoisted #[archmage::attune] loops)
 // ============================================================================
 
-/// Exact zero-`sqrt` triangle-inequality pruning check: returns `true` iff
-/// `sqrt(a) + sqrt(b) < sqrt(c)`.
-///
-/// Used with `c = min_sep_sq * 0.9999` (slight safety margin for 1-ULP rounding)
-/// so no neighbor at squared distance `>= c` from the seed can be at squared
-/// distance `<= b` from a query at squared distance `a` from the seed.
-#[inline(always)]
-pub(crate) fn triangle_prunes(a: f32, b: f32, c: f32) -> bool {
-    let rem = c - a - b;
-    rem > 0.0 && 4.0 * a * b < rem * rem
-}
-
-/// Evaluate 8 pre-gathered neighbor squared distances using 1×`f32x8`.
+/// Evaluate all 16 pre-gathered neighbor squared distances using 2×`f32x8`.
 /// Matches `OKLab::distance_sq` arithmetic (`dl*dl + da*da + db*db`) exactly.
 #[inline(always)]
-fn nbr_dists_8<T: F32x8Convert>(token: T, blk: &crate::palette::Nbr8, color: OKLab) -> f32x8<T> {
+fn nbr_dists_16<T: F32x8Convert>(
+    token: T,
+    blk: &crate::palette::NbrBlock,
+    color: OKLab,
+) -> (f32x8<T>, f32x8<T>) {
     let ql = f32x8::splat_t(token, color.l);
     let qa = f32x8::splat_t(token, color.a);
     let qb = f32x8::splat_t(token, color.b);
 
-    let dl = ql - f32x8::load_t(token, &blk.l);
-    let da = qa - f32x8::load_t(token, &blk.a);
-    let db = qb - f32x8::load_t(token, &blk.b);
-    dl * dl + da * da + db * db
+    let dl0 = ql - f32x8::load_t(token, &blk.l[0]);
+    let da0 = qa - f32x8::load_t(token, &blk.a[0]);
+    let db0 = qb - f32x8::load_t(token, &blk.b[0]);
+    let d0 = dl0 * dl0 + da0 * da0 + db0 * db0;
+
+    let dl1 = ql - f32x8::load_t(token, &blk.l[1]);
+    let da1 = qa - f32x8::load_t(token, &blk.a[1]);
+    let db1 = qb - f32x8::load_t(token, &blk.b[1]);
+    let d1 = dl1 * dl1 + da1 * da1 + db1 * db1;
+
+    (d0, d1)
 }
 
 #[inline(always)]
-fn update_best_from_8<T: F32x8Convert>(
+fn update_best_from_block<T: F32x8Convert>(
     token: T,
-    blk: &crate::palette::Nbr8,
-    idx8: &[u8],
+    blk: &crate::palette::NbrBlock,
     color: OKLab,
     best_idx: &mut u8,
     best_dist: &mut f32,
 ) {
-    let d = nbr_dists_8(token, blk, color);
-    let m = d.reduce_min();
+    let (d0, d1) = nbr_dists_16(token, blk, color);
+    let m = d0.min(d1).reduce_min();
     if m < *best_dist {
         let mv = f32x8::splat_t(token, m);
-        let mask = d.simd_eq(mv).bitcast_to_i32().bitmask();
-        let k = (mask.trailing_zeros() as usize) & 7;
+        let mask = d0.simd_eq(mv).bitcast_to_i32().bitmask()
+            | (d1.simd_eq(mv).bitcast_to_i32().bitmask() << 8);
+        let k = (mask.trailing_zeros() as usize) & 15;
         *best_dist = m;
-        *best_idx = idx8[k];
+        *best_idx = blk.idx[k];
     }
 }
 
-/// Evaluate 8 near neighbors (L1d-resident), then conditionally evaluate 8 far
-/// neighbors only when the exact triangle inequality does not rule them out.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn update_best_from_nbrs<T: F32x8Convert>(
-    token: T,
-    nbr_near: &crate::palette::Nbr8,
-    nbr_far: &crate::palette::Nbr8,
-    nbr_idx: &[u8; 16],
-    min_sep8_sq: f32,
-    d_seed: f32,
-    color: OKLab,
-    best_idx: &mut u8,
-    best_dist: &mut f32,
-) {
-    update_best_from_8(token, nbr_near, &nbr_idx[..8], color, best_idx, best_dist);
-    if !min_sep8_sq.is_infinite() && !triangle_prunes(d_seed, *best_dist, min_sep8_sq) {
-        update_best_from_8(token, nbr_far, &nbr_idx[8..16], color, best_idx, best_dist);
-    }
-}
-
-/// SIMD seeded nearest-neighbor search over raw `(centroids, half_min_sep_sq,
-/// min_sep8_sq, nbr_near, nbr_far, neighbors)`.
+/// SIMD seeded nearest-neighbor search over raw `(centroids, half_min_sep_sq, nbr_blocks)`.
 /// Shared by `median_cut` k-means pixel refinement and `Palette`.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn nearest_seeded_raw_simd<T: F32x8Convert>(
     token: T,
     entries: &[OKLab],
     half_min_sep_sq: &[f32],
-    min_sep8_sq: &[f32],
-    nbr_near: &[crate::palette::Nbr8],
-    nbr_far: &[crate::palette::Nbr8],
-    neighbors: &[[u8; 16]],
+    blocks: &[crate::palette::NbrBlock],
     color: OKLab,
     seed: u8,
 ) -> (u8, f32) {
     let s = seed as usize;
     let mut best_idx = seed;
-    let d_seed = color.distance_sq(entries[s]);
-    let mut best_dist = d_seed;
+    let mut best_dist = color.distance_sq(entries[s]);
     if best_dist < half_min_sep_sq[s] {
         return (best_idx, best_dist);
     }
-    update_best_from_nbrs(
-        token,
-        &nbr_near[s],
-        &nbr_far[s],
-        &neighbors[s],
-        min_sep8_sq[s],
-        d_seed,
-        color,
-        &mut best_idx,
-        &mut best_dist,
-    );
+    update_best_from_block(token, &blocks[s], color, &mut best_idx, &mut best_dist);
     (best_idx, best_dist)
 }
 
@@ -785,10 +747,7 @@ pub(crate) fn nearest_seeded_simd<T: F32x8Convert>(
         token,
         palette.entries_oklab(),
         palette.half_min_sep_sq(),
-        palette.min_sep8_sq(),
-        palette.nbr_near(),
-        palette.nbr_far(),
-        palette.neighbor_indices(),
+        palette.nbr_blocks(),
         color,
         seed,
     )
@@ -798,8 +757,7 @@ pub(crate) fn nearest_seeded_simd<T: F32x8Convert>(
 ///
 /// Checks the exact Voronoi ball on `seed1` BEFORE computing the secondary
 /// OKLab-cache seed, saving the float-to-int OKLab cache lookup on every
-/// Voronoi-hit pixel. On miss, evaluates L1d-resident near neighbors first and
-/// skips far neighbors via exact triangle inequality.
+/// Voronoi-hit pixel.
 #[inline(always)]
 pub(crate) fn nearest_seeded_oklab_fallback_simd<T: F32x8Convert>(
     token: T,
@@ -811,17 +769,13 @@ pub(crate) fn nearest_seeded_oklab_fallback_simd<T: F32x8Convert>(
     let half_min_sep = palette.half_min_sep_sq();
     let s1 = seed1 as usize;
     let mut best_idx = seed1;
-    let d1 = color.distance_sq(entries[s1]);
-    let mut best_dist = d1;
+    let mut best_dist = color.distance_sq(entries[s1]);
     if best_dist < half_min_sep[s1] {
         return (best_idx, best_dist);
     }
 
     let seed2 = palette.nearest_cached_oklab(color);
-    let nbr_near = palette.nbr_near();
-    let nbr_far = palette.nbr_far();
-    let neighbors = palette.neighbor_indices();
-    let min_sep8 = palette.min_sep8_sq();
+    let blocks = palette.nbr_blocks();
 
     if seed2 != seed1 {
         let s2 = seed2 as usize;
@@ -833,40 +787,10 @@ pub(crate) fn nearest_seeded_oklab_fallback_simd<T: F32x8Convert>(
             best_dist = d2;
             best_idx = seed2;
         }
-        update_best_from_nbrs(
-            token,
-            &nbr_near[s1],
-            &nbr_far[s1],
-            &neighbors[s1],
-            min_sep8[s1],
-            d1,
-            color,
-            &mut best_idx,
-            &mut best_dist,
-        );
-        update_best_from_nbrs(
-            token,
-            &nbr_near[s2],
-            &nbr_far[s2],
-            &neighbors[s2],
-            min_sep8[s2],
-            d2,
-            color,
-            &mut best_idx,
-            &mut best_dist,
-        );
+        update_best_from_block(token, &blocks[s1], color, &mut best_idx, &mut best_dist);
+        update_best_from_block(token, &blocks[s2], color, &mut best_idx, &mut best_dist);
     } else {
-        update_best_from_nbrs(
-            token,
-            &nbr_near[s1],
-            &nbr_far[s1],
-            &neighbors[s1],
-            min_sep8[s1],
-            d1,
-            color,
-            &mut best_idx,
-            &mut best_dist,
-        );
+        update_best_from_block(token, &blocks[s1], color, &mut best_idx, &mut best_dist);
     }
 
     (best_idx, best_dist)
@@ -874,10 +798,6 @@ pub(crate) fn nearest_seeded_oklab_fallback_simd<T: F32x8Convert>(
 
 /// SIMD seeded top-4 search returning both indices and squared distances,
 /// pruning any neighbor whose distance strictly exceeds `max_dist_sq`.
-///
-/// Uses exact zero-`sqrt` triangle-inequality early exits for both the near
-/// (0..8) and far (8..16) neighbor tiers, plus SIMD bitmasks and 4 register
-/// slots instead of a stack insertion-sort loop.
 #[inline(always)]
 pub(crate) fn k_nearest_seeded_dists_simd<T: F32x8Convert>(
     token: T,
@@ -896,6 +816,7 @@ pub(crate) fn k_nearest_seeded_dists_simd<T: F32x8Convert>(
     let entries = palette.entries_oklab();
     let s = seed as usize;
     let d_seed = color.distance_sq(entries[s]);
+    let blk = &palette.nbr_blocks()[s];
 
     let mut d0_best = f32::MAX;
     let mut d1_best = f32::MAX;
@@ -913,21 +834,11 @@ pub(crate) fn k_nearest_seeded_dists_simd<T: F32x8Convert>(
         filled = 1;
     }
 
-    let count = palette.neighbor_counts()[s];
-    if count > 0 {
-        // Exact triangle inequality against the nearest other palette entry:
-        // if no other entry can lie within `max_dist_sq`, skip both neighbor blocks.
-        let min_sep0_sq = palette.half_min_sep_sq()[s] * (4.0 * 0.9999);
-        if triangle_prunes(d_seed, max_dist_sq, min_sep0_sq) {
-            if filled > 0 {
-                out_idx[0] = i0_best;
-                out_dist[0] = d0_best;
-            }
-            return filled;
-        }
-
-        let nbr_idx = &palette.neighbor_indices()[s];
+    if blk.count > 0 {
+        let (vd0, vd1) = nbr_dists_16(token, blk, color);
         let vmax = f32x8::splat_t(token, max_dist_sq);
+        let mut m0 = vd0.simd_le(vmax).bitcast_to_i32().bitmask();
+        let mut m1 = vd1.simd_le(vmax).bitcast_to_i32().bitmask();
 
         macro_rules! insert4 {
             ($d:expr, $idx:expr) => {{
@@ -968,28 +879,20 @@ pub(crate) fn k_nearest_seeded_dists_simd<T: F32x8Convert>(
             }};
         }
 
-        let vd0 = nbr_dists_8(token, &palette.nbr_near()[s], color);
-        let mut m0 = vd0.simd_le(vmax).bitcast_to_i32().bitmask();
         if m0 != 0 {
             let a0 = vd0.to_array();
             while m0 != 0 {
                 let k = m0.trailing_zeros() as usize;
                 m0 &= m0 - 1;
-                insert4!(a0[k], nbr_idx[k]);
+                insert4!(a0[k], blk.idx[k]);
             }
         }
-
-        let min_sep8_sq = palette.min_sep8_sq()[s];
-        if !min_sep8_sq.is_infinite() && !triangle_prunes(d_seed, max_dist_sq, min_sep8_sq) {
-            let vd1 = nbr_dists_8(token, &palette.nbr_far()[s], color);
-            let mut m1 = vd1.simd_le(vmax).bitcast_to_i32().bitmask();
-            if m1 != 0 {
-                let a1 = vd1.to_array();
-                while m1 != 0 {
-                    let k = m1.trailing_zeros() as usize;
-                    m1 &= m1 - 1;
-                    insert4!(a1[k], nbr_idx[8 + k]);
-                }
+        if m1 != 0 {
+            let a1 = vd1.to_array();
+            while m1 != 0 {
+                let k = m1.trailing_zeros() as usize;
+                m1 &= m1 - 1;
+                insert4!(a1[k], blk.idx[8 + k]);
             }
         }
     }

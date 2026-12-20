@@ -16,28 +16,19 @@ pub enum PaletteSortStrategy {
     Luminance,
 }
 
-/// Pre-gathered 8-wide SoA block of palette neighbor coordinates.
+/// Pre-gathered SoA block of up to 16 nearest palette neighbors for one entry.
 ///
-/// 96 bytes per entry → 24 KB for a full 256-color palette, fitting inside L1d.
-/// Unused slots are padded with `f32::INFINITY` so 1×`f32x8` SIMD evaluation
-/// covers all 8 entries with zero bounds checks.
+/// Unused slots beyond `count` are padded with `f32::INFINITY` so 2×`f32x8`
+/// SIMD evaluations cover all 16 neighbors in parallel with zero branches.
 #[derive(Debug, Clone, Copy)]
-#[repr(C)]
-pub(crate) struct Nbr8 {
-    pub(crate) l: [f32; 8],
-    pub(crate) a: [f32; 8],
-    pub(crate) b: [f32; 8],
+#[repr(C, align(32))]
+pub(crate) struct NbrBlock {
+    pub(crate) l: [[f32; 8]; 2],
+    pub(crate) a: [[f32; 8]; 2],
+    pub(crate) b: [[f32; 8]; 2],
+    pub(crate) idx: [u8; 16],
+    pub(crate) count: u8,
 }
-
-/// Precomputed neighbor tables for `Palette::compute_neighbors`.
-pub(crate) type NeighborTables = (
-    Vec<[u8; 16]>,
-    Vec<u8>,
-    Vec<f32>,
-    Vec<f32>,
-    Vec<Nbr8>,
-    Vec<Nbr8>,
-);
 
 /// A quantized color palette with OKLab-space acceleration.
 #[derive(Debug, Clone)]
@@ -60,15 +51,11 @@ pub struct Palette {
     neighbors: Vec<[u8; 16]>,
     neighbor_counts: Vec<u8>,
     /// `dist_sq(entry, nearest_other) * 0.25`: exact Voronoi ball radius²
-    /// kept separate (<= 1 KB) so early exits stay L1d-resident.
+    /// kept separate (<= 1 KB) so early exits stay L1d-resident without
+    /// touching the `nbr_blocks` table.
     half_min_sep_sq: Vec<f32>,
-    /// `dist_sq(entry, 9th_nearest) * 0.9999` (or `f32::INFINITY` if <= 8 neighbors):
-    /// exact triangle-inequality threshold to skip `nbr_far`.
-    min_sep8_sq: Vec<f32>,
-    /// Hot near-neighbor SoA blocks (neighbors 0..8, 24 KB max — L1d-resident).
-    nbr_near: Vec<Nbr8>,
-    /// Cold far-neighbor SoA blocks (neighbors 8..16, only touched on triangle miss).
-    nbr_far: Vec<Nbr8>,
+    /// Pre-gathered SoA neighbor blocks for branch-free 2×`f32x8` SIMD lookup.
+    nbr_blocks: Vec<NbrBlock>,
     /// AoSoA SIMD layout for fast nearest-neighbor search.
     simd_layout: crate::simd::PaletteSimd,
 }
@@ -125,7 +112,7 @@ impl Palette {
             None
         };
 
-        let (neighbors, neighbor_counts, half_min_sep_sq, min_sep8_sq, nbr_near, nbr_far) =
+        let (neighbors, neighbor_counts, half_min_sep_sq, nbr_blocks) =
             Self::compute_neighbors(&entries_oklab);
 
         let mut pal = Self {
@@ -138,9 +125,7 @@ impl Palette {
             neighbors,
             neighbor_counts,
             half_min_sep_sq,
-            min_sep8_sq,
-            nbr_near,
-            nbr_far,
+            nbr_blocks,
             simd_layout: crate::simd::PaletteSimd::empty(),
         };
         pal.simd_layout = crate::simd::PaletteSimd::from_palette(&pal);
@@ -208,7 +193,7 @@ impl Palette {
             None
         };
 
-        let (neighbors, neighbor_counts, half_min_sep_sq, min_sep8_sq, nbr_near, nbr_far) =
+        let (neighbors, neighbor_counts, half_min_sep_sq, nbr_blocks) =
             Self::compute_neighbors(&entries_oklab);
 
         let mut pal = Self {
@@ -221,9 +206,7 @@ impl Palette {
             neighbors,
             neighbor_counts,
             half_min_sep_sq,
-            min_sep8_sq,
-            nbr_near,
-            nbr_far,
+            nbr_blocks,
             simd_layout: crate::simd::PaletteSimd::empty(),
         };
         pal.simd_layout = crate::simd::PaletteSimd::from_palette(&pal);
@@ -360,15 +343,13 @@ impl Palette {
     }
 
     /// Compute K=16 nearest neighbors for each palette entry and pack them into
-    /// split near (0..8, L1d-resident) and far (8..16) SoA [`Nbr8`] blocks.
-    fn compute_neighbors(entries: &[OKLab]) -> NeighborTables {
+    /// pre-gathered SoA [`NbrBlock`]s for branch-free 2×`f32x8` SIMD lookup.
+    fn compute_neighbors(entries: &[OKLab]) -> (Vec<[u8; 16]>, Vec<u8>, Vec<f32>, Vec<NbrBlock>) {
         let n = entries.len();
         let mut neighbors = vec![[0u8; 16]; n];
         let mut counts = vec![0u8; n];
         let mut half_min_sep_sq = Vec::with_capacity(n);
-        let mut min_sep8_sq = Vec::with_capacity(n);
-        let mut nbr_near = Vec::with_capacity(n);
-        let mut nbr_far = Vec::with_capacity(n);
+        let mut blocks = Vec::with_capacity(n);
         const K: usize = 16;
 
         let mut dists = [(0u8, 0.0f32); 256];
@@ -397,85 +378,39 @@ impl Palette {
             } else {
                 f32::INFINITY
             });
-            min_sep8_sq.push(if count > 8 {
-                slice[8].1 * 0.9999
-            } else {
-                f32::INFINITY
-            });
-            let mut near = Nbr8 {
-                l: [f32::INFINITY; 8],
-                a: [f32::INFINITY; 8],
-                b: [f32::INFINITY; 8],
-            };
-            let mut far = Nbr8 {
-                l: [f32::INFINITY; 8],
-                a: [f32::INFINITY; 8],
-                b: [f32::INFINITY; 8],
+            let mut blk = NbrBlock {
+                l: [[f32::INFINITY; 8]; 2],
+                a: [[f32::INFINITY; 8]; 2],
+                b: [[f32::INFINITY; 8]; 2],
+                idx: [0u8; 16],
+                count: count as u8,
             };
             for k in 0..count {
                 let ni = slice[k].0;
                 neighbors[i][k] = ni;
+                blk.idx[k] = ni;
                 let e = entries[ni as usize];
-                if k < 8 {
-                    near.l[k] = e.l;
-                    near.a[k] = e.a;
-                    near.b[k] = e.b;
-                } else {
-                    let fk = k - 8;
-                    far.l[fk] = e.l;
-                    far.a[fk] = e.a;
-                    far.b[fk] = e.b;
-                }
+                blk.l[k >> 3][k & 7] = e.l;
+                blk.a[k >> 3][k & 7] = e.a;
+                blk.b[k >> 3][k & 7] = e.b;
             }
             counts[i] = count as u8;
-            nbr_near.push(near);
-            nbr_far.push(far);
+            blocks.push(blk);
         }
 
-        (
-            neighbors,
-            counts,
-            half_min_sep_sq,
-            min_sep8_sq,
-            nbr_near,
-            nbr_far,
-        )
+        (neighbors, counts, half_min_sep_sq, blocks)
     }
 
-    /// Hot near-neighbor SoA blocks (0..8).
+    /// Pre-gathered SoA neighbor blocks (one per palette entry).
     #[inline(always)]
-    pub(crate) fn nbr_near(&self) -> &[Nbr8] {
-        &self.nbr_near
-    }
-
-    /// Cold far-neighbor SoA blocks (8..16).
-    #[inline(always)]
-    pub(crate) fn nbr_far(&self) -> &[Nbr8] {
-        &self.nbr_far
-    }
-
-    /// Per-entry neighbor index lists (0..16).
-    #[inline(always)]
-    pub(crate) fn neighbor_indices(&self) -> &[[u8; 16]] {
-        &self.neighbors
-    }
-
-    /// Per-entry neighbor counts (<= 16).
-    #[inline(always)]
-    pub(crate) fn neighbor_counts(&self) -> &[u8] {
-        &self.neighbor_counts
+    pub(crate) fn nbr_blocks(&self) -> &[NbrBlock] {
+        &self.nbr_blocks
     }
 
     /// Per-entry Voronoi ball radius² (`dist_sq(entry, nearest_other) * 0.25`).
     #[inline(always)]
     pub(crate) fn half_min_sep_sq(&self) -> &[f32] {
         &self.half_min_sep_sq
-    }
-
-    /// Per-entry 9th-neighbor squared separation (or `f32::INFINITY` if <= 8 neighbors).
-    #[inline(always)]
-    pub(crate) fn min_sep8_sq(&self) -> &[f32] {
-        &self.min_sep8_sq
     }
 
     /// Find the K nearest palette indices for an OKLab color.
@@ -829,7 +764,7 @@ pub(crate) fn reorder_by_frequency(palette: &Palette, indices: &mut [u8]) -> Pal
         new_oklab.push(palette.entries_oklab[old_idx]);
     }
 
-    let (neighbors, neighbor_counts, half_min_sep_sq, min_sep8_sq, nbr_near, nbr_far) =
+    let (neighbors, neighbor_counts, half_min_sep_sq, nbr_blocks) =
         Palette::compute_neighbors(&new_oklab);
 
     let mut pal = Palette {
@@ -842,9 +777,7 @@ pub(crate) fn reorder_by_frequency(palette: &Palette, indices: &mut [u8]) -> Pal
         neighbors,
         neighbor_counts,
         half_min_sep_sq,
-        min_sep8_sq,
-        nbr_near,
-        nbr_far,
+        nbr_blocks,
         simd_layout: crate::simd::PaletteSimd::empty(),
     };
     pal.simd_layout = crate::simd::PaletteSimd::from_palette(&pal);
