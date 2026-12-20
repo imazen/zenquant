@@ -413,6 +413,12 @@ impl Palette {
         &self.half_min_sep_sq
     }
 
+    /// Pre-built 8-wide SIMD layout for exact full-palette nearest-neighbor search.
+    #[inline(always)]
+    pub(crate) fn simd_layout(&self) -> &crate::simd::PaletteSimd {
+        &self.simd_layout
+    }
+
     /// Find the K nearest palette indices for an OKLab color.
     /// Returns up to K indices sorted by distance (nearest first).
     #[cfg(test)]

@@ -664,6 +664,18 @@ fn palette_nearest_generic<T: F32x8Convert, const RELAXED_FUSES: bool>(
     best_idx as u8
 }
 
+/// Exact full-palette SIMD nearest-neighbor search using an already-hoisted
+/// `#[archmage::attune]` token (avoids per-pixel runtime dispatch when the
+/// caller does not have an `nn_cache`).
+#[inline(always)]
+pub(crate) fn palette_nearest_with_token<T: F32x8Convert>(
+    token: T,
+    pal: &PaletteSimd,
+    color: OKLab,
+) -> u8 {
+    palette_nearest_generic::<_, false>(token, pal, color)
+}
+
 // ============================================================================
 // SIMD seeded neighbor searches (called inside hoisted #[archmage::attune] loops)
 // ============================================================================

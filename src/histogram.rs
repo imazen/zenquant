@@ -243,43 +243,45 @@ impl HistAccum {
 }
 
 /// Fast histogram accumulation for 3D quantized keys (`bits <= 6`).
-/// Uses a direct-indexed slot table + dense `Vec<(u32, HistAccum)>` and a
-/// single-entry last-key cache (skips random `slot_of` loads on runs of
-/// similar pixels), then sorts the dense buckets by key so the output order
-/// is bit-identical to `BTreeMap`.
+/// Uses a direct-indexed slot table (`u16` for `bits <= 5` so the 64 KB table
+/// stays L2-resident, `u32` for `bits == 6`) + dense `Vec<(u32, HistAccum)>`,
+/// then sorts the dense buckets by key so the output order is bit-identical to `BTreeMap`.
+enum SlotTable {
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
 struct FlatHist {
-    slot_of: Vec<u32>,
+    slot_of: SlotTable,
     entries: Vec<(u32, HistAccum)>,
-    last_key: u32,
-    last_slot: usize,
 }
 
 impl FlatHist {
     fn new(bits: u32) -> Self {
         let table_len = 1usize << (bits * 3);
+        let slot_of = if bits <= 5 {
+            SlotTable::U16(vec![u16::MAX; table_len])
+        } else {
+            SlotTable::U32(vec![u32::MAX; table_len])
+        };
         Self {
-            slot_of: vec![u32::MAX; table_len],
+            slot_of,
             entries: Vec::with_capacity(1024),
-            last_key: u32::MAX,
-            last_slot: 0,
         }
     }
 
     #[inline(always)]
-    fn add(&mut self, key: u32, lab: OKLab, w64: f64) {
-        if key == self.last_key {
-            let e = &mut self.entries[self.last_slot].1;
-            e.l_sum += lab.l as f64 * w64;
-            e.a_sum += lab.a as f64 * w64;
-            e.b_sum += lab.b as f64 * w64;
-            e.weight += w64;
-            return;
-        }
-        let slot = &mut self.slot_of[key as usize];
-        let s = if *slot == u32::MAX {
-            let idx = self.entries.len();
-            *slot = idx as u32;
-            self.entries.push((
+    fn add_u16(
+        slot_of: &mut [u16],
+        entries: &mut Vec<(u32, HistAccum)>,
+        key: u32,
+        lab: OKLab,
+        w64: f64,
+    ) {
+        let slot = &mut slot_of[key as usize];
+        if *slot == u16::MAX {
+            *slot = entries.len() as u16;
+            entries.push((
                 key,
                 HistAccum {
                     l_sum: lab.l as f64 * w64,
@@ -288,18 +290,50 @@ impl FlatHist {
                     weight: w64,
                 },
             ));
-            idx
         } else {
-            let idx = *slot as usize;
-            let e = &mut self.entries[idx].1;
+            let e = &mut entries[*slot as usize].1;
             e.l_sum += lab.l as f64 * w64;
             e.a_sum += lab.a as f64 * w64;
             e.b_sum += lab.b as f64 * w64;
             e.weight += w64;
-            idx
-        };
-        self.last_key = key;
-        self.last_slot = s;
+        }
+    }
+
+    #[inline(always)]
+    fn add_u32(
+        slot_of: &mut [u32],
+        entries: &mut Vec<(u32, HistAccum)>,
+        key: u32,
+        lab: OKLab,
+        w64: f64,
+    ) {
+        let slot = &mut slot_of[key as usize];
+        if *slot == u32::MAX {
+            *slot = entries.len() as u32;
+            entries.push((
+                key,
+                HistAccum {
+                    l_sum: lab.l as f64 * w64,
+                    a_sum: lab.a as f64 * w64,
+                    b_sum: lab.b as f64 * w64,
+                    weight: w64,
+                },
+            ));
+        } else {
+            let e = &mut entries[*slot as usize].1;
+            e.l_sum += lab.l as f64 * w64;
+            e.a_sum += lab.a as f64 * w64;
+            e.b_sum += lab.b as f64 * w64;
+            e.weight += w64;
+        }
+    }
+
+    #[inline(always)]
+    fn add(&mut self, key: u32, lab: OKLab, w64: f64) {
+        match &mut self.slot_of {
+            SlotTable::U16(slots) => Self::add_u16(slots, &mut self.entries, key, lab, w64),
+            SlotTable::U32(slots) => Self::add_u32(slots, &mut self.entries, key, lab, w64),
+        }
     }
 
     fn into_centroids(mut self) -> Vec<(OKLab, f32)> {
@@ -332,51 +366,66 @@ fn build_flat_hist_tier(
     let v_half = f32x8::splat_t(token, 0.5);
     let shift_l = bits * 2;
 
-    for (chunk, weight_chunk) in labs
-        .chunks(CANCEL_STRIDE)
-        .zip(weights.chunks(CANCEL_STRIDE))
-    {
-        check_stop(stop)?;
-        let mut i = 0usize;
-        let len = chunk.len();
-        while i + 8 <= len {
-            let mut ls = [0.0f32; 8];
-            let mut as_ = [0.0f32; 8];
-            let mut bs = [0.0f32; 8];
-            for k in 0..8 {
-                let lab = chunk[i + k];
-                ls[k] = lab.l;
-                as_[k] = lab.a;
-                bs[k] = lab.b;
+    macro_rules! run_loop {
+        ($add_fn:ident, $slots:expr, $entries:expr) => {
+            for (chunk, weight_chunk) in labs
+                .chunks(CANCEL_STRIDE)
+                .zip(weights.chunks(CANCEL_STRIDE))
+            {
+                check_stop(stop)?;
+                let mut i = 0usize;
+                let len = chunk.len();
+                while i + 8 <= len {
+                    let mut ls = [0.0f32; 8];
+                    let mut as_ = [0.0f32; 8];
+                    let mut bs = [0.0f32; 8];
+                    for k in 0..8 {
+                        let lab = chunk[i + k];
+                        ls[k] = lab.l;
+                        as_[k] = lab.a;
+                        bs[k] = lab.b;
+                    }
+                    let vl =
+                        f32x8::from_array_t(token, ls).max(v_zero).min(v_one) * v_scale + v_half;
+                    let va = (f32x8::from_array_t(token, as_) + v_p04)
+                        .max(v_zero)
+                        .min(v_p08)
+                        * v_ab_scale
+                        + v_half;
+                    let vb = (f32x8::from_array_t(token, bs) + v_p04)
+                        .max(v_zero)
+                        .min(v_p08)
+                        * v_ab_scale
+                        + v_half;
+                    let lb = vl.to_i32().to_array();
+                    let ab = va.to_i32().to_array();
+                    let bb = vb.to_i32().to_array();
+                    for k in 0..8 {
+                        let key =
+                            ((lb[k] as u32) << shift_l) | ((ab[k] as u32) << bits) | (bb[k] as u32);
+                        FlatHist::$add_fn(
+                            $slots,
+                            $entries,
+                            key,
+                            chunk[i + k],
+                            weight_chunk[i + k] as f64,
+                        );
+                    }
+                    i += 8;
+                }
+                while i < len {
+                    let lab = chunk[i];
+                    let key = quantize_key(lab, bits);
+                    FlatHist::$add_fn($slots, $entries, key, lab, weight_chunk[i] as f64);
+                    i += 1;
+                }
             }
-            let vl = f32x8::from_array_t(token, ls).max(v_zero).min(v_one) * v_scale + v_half;
-            let va = (f32x8::from_array_t(token, as_) + v_p04)
-                .max(v_zero)
-                .min(v_p08)
-                * v_ab_scale
-                + v_half;
-            let vb = (f32x8::from_array_t(token, bs) + v_p04)
-                .max(v_zero)
-                .min(v_p08)
-                * v_ab_scale
-                + v_half;
-            let lb = vl.to_i32().to_array();
-            let ab = va.to_i32().to_array();
-            let bb = vb.to_i32().to_array();
-            for k in 0..8 {
-                let key = (((lb[k] as u32).min(max_val)) << shift_l)
-                    | (((ab[k] as u32).min(max_val)) << bits)
-                    | (bb[k] as u32).min(max_val);
-                flat.add(key, chunk[i + k], weight_chunk[i + k] as f64);
-            }
-            i += 8;
-        }
-        while i < len {
-            let lab = chunk[i];
-            let key = quantize_key(lab, bits);
-            flat.add(key, lab, weight_chunk[i] as f64);
-            i += 1;
-        }
+        };
+    }
+
+    match &mut flat.slot_of {
+        SlotTable::U16(slots) => run_loop!(add_u16, slots, &mut flat.entries),
+        SlotTable::U32(slots) => run_loop!(add_u32, slots, &mut flat.entries),
     }
 
     Ok(())
