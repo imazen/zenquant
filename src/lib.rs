@@ -70,13 +70,20 @@ pub mod error;
 pub(crate) mod joint;
 #[cfg(feature = "joint")]
 mod joint_predict;
+mod scene;
 pub(crate) mod simd;
+mod temporal;
 // #[cfg(feature = "zennode")]
 // pub mod zennode_defs;
 
 pub use error::{QuantizeError, Result};
 pub use imgref::{Img, ImgRef, ImgVec};
 pub use rgb::{RGB, RGBA};
+pub use scene::{
+    SceneDetector, detect_scene_cuts, detect_scene_cuts_rgba, detect_scene_cuts_rgba_with_stop,
+    detect_scene_cuts_with_stop,
+};
+pub use temporal::TemporalRemapper;
 
 // Re-export internal helpers used by tests and benchmarking examples.
 // Not part of the public API — may change without notice.
@@ -296,7 +303,9 @@ impl QuantizeTuning {
 }
 
 /// Resolve effective configuration, tuning, metric requirement, and quality-first flag.
-fn resolve_config(config: &QuantizeConfig) -> (QuantizeConfig, QuantizeTuning, bool, bool) {
+pub(crate) fn resolve_config(
+    config: &QuantizeConfig,
+) -> (QuantizeConfig, QuantizeTuning, bool, bool) {
     let needs_metric =
         config.compute_metric || config.target_ssim2.is_some() || config.min_ssim2.is_some();
     let quality_first =
@@ -1556,6 +1565,17 @@ impl QuantizeResult {
         remap_rgba_impl(&self.palette, pixels, width, height, config, None, stop)
     }
 
+    /// Create a stateful [`TemporalRemapper`] bound to this palette and config
+    /// for temporally stable video and animation remapping.
+    ///
+    /// Keeps the palette lookup caches and per-pixel reference OKLab values
+    /// across frames, locking static and near-static dithered pixels without
+    /// slow-fade ghosting and avoiding per-frame palette clones.
+    #[must_use]
+    pub fn temporal_remapper(&self, config: &QuantizeConfig) -> TemporalRemapper {
+        TemporalRemapper::from_palette(&self.palette, config)
+    }
+
     /// Remap with temporal clamping. Pixels whose undithered nearest palette
     /// match matches `prev_indices[i]` retain that index, preventing flicker.
     ///
@@ -2776,7 +2796,7 @@ fn check_quality_floor(config: &QuantizeConfig, metric: Option<&metric::MpeResul
 /// Applies to `quantize`, `remap` and `build_palette` alike: each one allocates
 /// that scratch, so capping only `quantize` would leave the other two open to
 /// the same untrusted-dimension pressure.
-fn check_pixel_cap(pixels: usize, config: &QuantizeConfig) -> Result<()> {
+pub(crate) fn check_pixel_cap(pixels: usize, config: &QuantizeConfig) -> Result<()> {
     if let Some(max) = config.max_pixels
         && pixels > max
     {
