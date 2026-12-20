@@ -61,6 +61,13 @@ pub enum DitherMode {
     /// error buffer. Good quality for 256-color palettes at ~3-5x the speed
     /// of Adaptive.
     Ordered,
+    /// Unattenuated serpentine OKLab Floyd-Steinberg — prioritizes visual
+    /// fidelity over compressed file size.
+    ///
+    /// Like [`Ordered`](Self::Ordered) (serpentine 2-row buffer, no edge map,
+    /// no error damping, no undithered fallback), except diffused error is NOT
+    /// attenuated by AQ masking weights.
+    FloydSteinberg,
 }
 
 /// 2-row L1-resident 3-channel error diffusion kernel (horizontal in `cur_row`,
@@ -742,8 +749,9 @@ pub fn dither_image(
         return dither_image_blue_noise(pixels, params, mpe_acc, stop).at();
     }
 
-    if mode == DitherMode::Ordered {
-        return dither_image_ordered(pixels, params, mpe_acc, stop).at();
+    if matches!(mode, DitherMode::Ordered | DitherMode::FloydSteinberg) {
+        return dither_image_ordered(pixels, params, mode == DitherMode::Ordered, mpe_acc, stop)
+            .at();
     }
 
     let run_bias = run_priority.bias();
@@ -1056,8 +1064,15 @@ pub fn dither_image_rgba(
         return dither_image_rgba_blue_noise(pixels, params, mpe_acc, stop).at();
     }
 
-    if mode == DitherMode::Ordered {
-        return dither_image_rgba_ordered(pixels, params, mpe_acc, stop).at();
+    if matches!(mode, DitherMode::Ordered | DitherMode::FloydSteinberg) {
+        return dither_image_rgba_ordered(
+            pixels,
+            params,
+            mode == DitherMode::Ordered,
+            mpe_acc,
+            stop,
+        )
+        .at();
     }
 
     let run_bias = run_priority.bias();
@@ -1373,8 +1388,15 @@ pub fn dither_image_rgba_alpha(
         return dither_image_rgba_alpha_blue_noise(pixels, params, mpe_acc, stop).at();
     }
 
-    if mode == DitherMode::Ordered {
-        return dither_image_rgba_alpha_ordered(pixels, params, mpe_acc, stop).at();
+    if matches!(mode, DitherMode::Ordered | DitherMode::FloydSteinberg) {
+        return dither_image_rgba_alpha_ordered(
+            pixels,
+            params,
+            mode == DitherMode::Ordered,
+            mpe_acc,
+            stop,
+        )
+        .at();
     }
 
     let run_bias = run_priority.bias();
@@ -1596,6 +1618,7 @@ pub fn dither_image_rgba_alpha(
 fn dither_image_ordered(
     pixels: &[rgb::RGB<u8>],
     params: &DitherParams<'_>,
+    adaptive: bool,
     mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
@@ -1603,7 +1626,15 @@ fn dither_image_ordered(
     let mut indices = vec![0u8; pixels.len()];
 
     archmage::attuned!(
-        dither_image_ordered_rows_tier(pixels, &mut indices, params, run_bias, mpe_acc, stop),
+        dither_image_ordered_rows_tier(
+            pixels,
+            &mut indices,
+            params,
+            run_bias,
+            adaptive,
+            mpe_acc,
+            stop
+        ),
         [_v3, _neon, _wasm128, _scalar]
     )?;
 
@@ -1618,6 +1649,7 @@ fn dither_image_ordered_rows_tier(
     indices: &mut [u8],
     params: &DitherParams<'_>,
     run_bias: f32,
+    adaptive: bool,
     mut mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
 ) -> crate::Result<()> {
@@ -1739,7 +1771,7 @@ fn dither_image_ordered_rows_tier(
                 next_row,
                 diffuse_err_3ch,
                 weights,
-                true,
+                adaptive,
                 err_l,
                 err_a,
                 err_b,
@@ -1759,6 +1791,7 @@ fn dither_image_ordered_rows_tier(
 fn dither_image_rgba_ordered(
     pixels: &[rgb::RGBA<u8>],
     params: &DitherParams<'_>,
+    adaptive: bool,
     mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
@@ -1775,6 +1808,7 @@ fn dither_image_rgba_ordered(
             transparent_index,
             transparent_idx,
             run_bias,
+            adaptive,
             mpe_acc,
             stop
         ),
@@ -1794,6 +1828,7 @@ fn dither_image_rgba_ordered_rows_tier(
     transparent_index: Option<u8>,
     transparent_idx: u8,
     run_bias: f32,
+    adaptive: bool,
     mut mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
 ) -> crate::Result<()> {
@@ -1921,7 +1956,7 @@ fn dither_image_rgba_ordered_rows_tier(
                 next_row,
                 diffuse_err_3ch,
                 weights,
-                true,
+                adaptive,
                 pixels,
                 err_l,
                 err_a,
@@ -1942,6 +1977,7 @@ fn dither_image_rgba_ordered_rows_tier(
 fn dither_image_rgba_alpha_ordered(
     pixels: &[rgb::RGBA<u8>],
     params: &DitherParams<'_>,
+    adaptive: bool,
     mut mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
@@ -2066,7 +2102,7 @@ fn dither_image_rgba_alpha_ordered(
                 lab_buf,
                 diffuse_err_4ch,
                 weights,
-                true,
+                adaptive,
                 pixels,
                 err_l,
                 err_a,

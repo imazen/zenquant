@@ -78,13 +78,38 @@ impl Palette {
         has_transparency: bool,
         strategy: PaletteSortStrategy,
     ) -> Self {
+        Self::from_centroids_sorted_inner(centroids, has_transparency, strategy, false)
+    }
+
+    /// Build a palette from OKLab centroids, snapping each entry's stored OKLab
+    /// value to the exact 8-bit sRGB color it renders as so error diffusion
+    /// compensates for `f32 -> u8` palette rounding.
+    pub(crate) fn from_centroids_snapped(
+        centroids: Vec<OKLab>,
+        has_transparency: bool,
+        strategy: PaletteSortStrategy,
+    ) -> Self {
+        Self::from_centroids_sorted_inner(centroids, has_transparency, strategy, true)
+    }
+
+    fn from_centroids_sorted_inner(
+        centroids: Vec<OKLab>,
+        has_transparency: bool,
+        strategy: PaletteSortStrategy,
+        snap_srgb: bool,
+    ) -> Self {
         // Even without opaque centroids, transparency needs a real entry.
         // Convert to sRGB and keep OKLab paired
         let mut pairs: Vec<(OKLab, [u8; 3])> = centroids
             .into_iter()
             .map(|lab| {
                 let (r, g, b) = oklab_to_srgb(lab);
-                (lab, [r, g, b])
+                let stored_lab = if snap_srgb {
+                    crate::oklab::srgb_to_oklab(r, g, b)
+                } else {
+                    lab
+                };
+                (stored_lab, [r, g, b])
             })
             .collect();
 
@@ -139,6 +164,24 @@ impl Palette {
         has_transparency: bool,
         strategy: PaletteSortStrategy,
     ) -> Self {
+        Self::from_centroids_alpha_inner(centroids, has_transparency, strategy, false)
+    }
+
+    /// Alpha-aware equivalent of [`from_centroids_snapped`](Self::from_centroids_snapped).
+    pub(crate) fn from_centroids_alpha_snapped(
+        centroids: Vec<OKLabA>,
+        has_transparency: bool,
+        strategy: PaletteSortStrategy,
+    ) -> Self {
+        Self::from_centroids_alpha_inner(centroids, has_transparency, strategy, true)
+    }
+
+    fn from_centroids_alpha_inner(
+        centroids: Vec<OKLabA>,
+        has_transparency: bool,
+        strategy: PaletteSortStrategy,
+        snap_srgb: bool,
+    ) -> Self {
         // Even without nonzero-alpha centroids, transparency needs a real entry.
         // Convert to sRGB+alpha, keep OKLab paired
         let pairs: Vec<(OKLab, [u8; 3], u8)> = centroids
@@ -146,7 +189,12 @@ impl Palette {
             .map(|laba| {
                 let (r, g, b) = oklab_to_srgb(laba.lab);
                 let a = (laba.alpha * 255.0).round().clamp(0.0, 255.0) as u8;
-                (laba.lab, [r, g, b], a)
+                let stored_lab = if snap_srgb {
+                    crate::oklab::srgb_to_oklab(r, g, b)
+                } else {
+                    laba.lab
+                };
+                (stored_lab, [r, g, b], a)
             })
             .collect();
 

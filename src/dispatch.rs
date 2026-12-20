@@ -1,5 +1,7 @@
 //! Opt-in observation of the same values consumed by the quantizer.
-use crate::{AlphaMode, OutputFormat, Quality, QuantizeConfig, QuantizeTuning, dither, remap};
+use crate::{
+    AlphaMode, OptimizeFor, OutputFormat, Quality, QuantizeConfig, QuantizeTuning, dither, remap,
+};
 
 /// Effective settings and executed stages for one successful quantization.
 ///
@@ -12,6 +14,8 @@ use crate::{AlphaMode, OutputFormat, Quality, QuantizeConfig, QuantizeTuning, di
 pub struct EffectiveDispatch {
     /// Requested output format; format defaults have already been resolved below.
     pub format: OutputFormat,
+    /// Optimization objective (`Balanced` or `Quality`).
+    pub optimize_for: OptimizeFor,
     /// Quality after any target-tier override.
     pub quality: Quality,
     /// `Quality`, `Balanced` or `Compression`, after target-tier override.
@@ -76,6 +80,7 @@ impl Sink for Capture {
         };
         self.0 = Some(EffectiveDispatch {
             format: c.output_format,
+            optimize_for: c.optimize_for,
             quality: c.quality,
             run_priority: priority,
             target_tier: c.target_ssim2.map(|_| match (c.quality, c.run_priority) {
@@ -92,6 +97,7 @@ impl Sink for Capture {
                 dither::DitherMode::BlueNoise => "BlueNoise",
                 dither::DitherMode::Linear => "Linear",
                 dither::DitherMode::Ordered => "Ordered",
+                dither::DitherMode::FloydSteinberg => "FloydSteinberg",
             },
             dither_used: false,
             dither_strength: t.dither_strength,
