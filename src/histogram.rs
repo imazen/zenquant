@@ -218,13 +218,40 @@ fn build_histogram_dedup_rgb(
         .map(Some)
 }
 
+/// Compact 32-byte accumulator (half a cache line, drops unused `count`) for
+/// `FlatHist` hot-path accumulation.
+#[derive(Debug, Clone, Copy)]
+struct HistAccum {
+    l_sum: f64,
+    a_sum: f64,
+    b_sum: f64,
+    weight: f64,
+}
+
+impl HistAccum {
+    #[inline(always)]
+    fn centroid(&self) -> OKLab {
+        if self.weight < 1e-10 {
+            return OKLab::new(0.0, 0.0, 0.0);
+        }
+        OKLab::new(
+            (self.l_sum / self.weight) as f32,
+            (self.a_sum / self.weight) as f32,
+            (self.b_sum / self.weight) as f32,
+        )
+    }
+}
+
 /// Fast histogram accumulation for 3D quantized keys (`bits <= 6`).
-/// Uses a direct-indexed slot table + dense `Vec<(u32, HistEntry)>` instead of
-/// per-pixel `BTreeMap` tree walks, then sorts the dense buckets by key so the
-/// output order is bit-identical to `BTreeMap`.
+/// Uses a direct-indexed slot table + dense `Vec<(u32, HistAccum)>` and a
+/// single-entry last-key cache (skips random `slot_of` loads on runs of
+/// similar pixels), then sorts the dense buckets by key so the output order
+/// is bit-identical to `BTreeMap`.
 struct FlatHist {
     slot_of: Vec<u32>,
-    entries: Vec<(u32, HistEntry)>,
+    entries: Vec<(u32, HistAccum)>,
+    last_key: u32,
+    last_slot: usize,
 }
 
 impl FlatHist {
@@ -233,32 +260,46 @@ impl FlatHist {
         Self {
             slot_of: vec![u32::MAX; table_len],
             entries: Vec::with_capacity(1024),
+            last_key: u32::MAX,
+            last_slot: 0,
         }
     }
 
     #[inline(always)]
     fn add(&mut self, key: u32, lab: OKLab, w64: f64) {
-        let slot = &mut self.slot_of[key as usize];
-        if *slot == u32::MAX {
-            *slot = self.entries.len() as u32;
-            self.entries.push((
-                key,
-                HistEntry {
-                    l_sum: lab.l as f64 * w64,
-                    a_sum: lab.a as f64 * w64,
-                    b_sum: lab.b as f64 * w64,
-                    weight: w64,
-                    count: 1,
-                },
-            ));
-        } else {
-            let e = &mut self.entries[*slot as usize].1;
+        if key == self.last_key {
+            let e = &mut self.entries[self.last_slot].1;
             e.l_sum += lab.l as f64 * w64;
             e.a_sum += lab.a as f64 * w64;
             e.b_sum += lab.b as f64 * w64;
             e.weight += w64;
-            e.count += 1;
+            return;
         }
+        let slot = &mut self.slot_of[key as usize];
+        let s = if *slot == u32::MAX {
+            let idx = self.entries.len();
+            *slot = idx as u32;
+            self.entries.push((
+                key,
+                HistAccum {
+                    l_sum: lab.l as f64 * w64,
+                    a_sum: lab.a as f64 * w64,
+                    b_sum: lab.b as f64 * w64,
+                    weight: w64,
+                },
+            ));
+            idx
+        } else {
+            let idx = *slot as usize;
+            let e = &mut self.entries[idx].1;
+            e.l_sum += lab.l as f64 * w64;
+            e.a_sum += lab.a as f64 * w64;
+            e.b_sum += lab.b as f64 * w64;
+            e.weight += w64;
+            idx
+        };
+        self.last_key = key;
+        self.last_slot = s;
     }
 
     fn into_centroids(mut self) -> Vec<(OKLab, f32)> {
@@ -270,6 +311,77 @@ impl FlatHist {
     }
 }
 
+#[archmage::attune(_*_t, define(f32x8))]
+fn build_flat_hist_tier(
+    token: Token,
+    labs: &[OKLab],
+    weights: &[f32],
+    bits: u32,
+    flat: &mut FlatHist,
+    stop: &dyn enough::Stop,
+) -> Result<()> {
+    let max_val = (1u32 << bits) - 1;
+    let scale = max_val as f32;
+    let ab_scale = scale * (1.0 / 0.8);
+    let v_zero = f32x8::splat_t(token, 0.0);
+    let v_one = f32x8::splat_t(token, 1.0);
+    let v_p04 = f32x8::splat_t(token, 0.4);
+    let v_p08 = f32x8::splat_t(token, 0.8);
+    let v_scale = f32x8::splat_t(token, scale);
+    let v_ab_scale = f32x8::splat_t(token, ab_scale);
+    let v_half = f32x8::splat_t(token, 0.5);
+    let shift_l = bits * 2;
+
+    for (chunk, weight_chunk) in labs
+        .chunks(CANCEL_STRIDE)
+        .zip(weights.chunks(CANCEL_STRIDE))
+    {
+        check_stop(stop)?;
+        let mut i = 0usize;
+        let len = chunk.len();
+        while i + 8 <= len {
+            let mut ls = [0.0f32; 8];
+            let mut as_ = [0.0f32; 8];
+            let mut bs = [0.0f32; 8];
+            for k in 0..8 {
+                let lab = chunk[i + k];
+                ls[k] = lab.l;
+                as_[k] = lab.a;
+                bs[k] = lab.b;
+            }
+            let vl = f32x8::from_array_t(token, ls).max(v_zero).min(v_one) * v_scale + v_half;
+            let va = (f32x8::from_array_t(token, as_) + v_p04)
+                .max(v_zero)
+                .min(v_p08)
+                * v_ab_scale
+                + v_half;
+            let vb = (f32x8::from_array_t(token, bs) + v_p04)
+                .max(v_zero)
+                .min(v_p08)
+                * v_ab_scale
+                + v_half;
+            let lb = vl.to_i32().to_array();
+            let ab = va.to_i32().to_array();
+            let bb = vb.to_i32().to_array();
+            for k in 0..8 {
+                let key = (((lb[k] as u32).min(max_val)) << shift_l)
+                    | (((ab[k] as u32).min(max_val)) << bits)
+                    | (bb[k] as u32).min(max_val);
+                flat.add(key, chunk[i + k], weight_chunk[i + k] as f64);
+            }
+            i += 8;
+        }
+        while i < len {
+            let lab = chunk[i];
+            let key = quantize_key(lab, bits);
+            flat.add(key, lab, weight_chunk[i] as f64);
+            i += 1;
+        }
+    }
+
+    Ok(())
+}
+
 pub(crate) fn build_hist_at_depth(
     labs: &[OKLab],
     weights: &[f32],
@@ -278,16 +390,10 @@ pub(crate) fn build_hist_at_depth(
 ) -> Result<Vec<(OKLab, f32)>> {
     if bits <= 6 {
         let mut flat = FlatHist::new(bits);
-        for (chunk, weight_chunk) in labs
-            .chunks(CANCEL_STRIDE)
-            .zip(weights.chunks(CANCEL_STRIDE))
-        {
-            check_stop(stop)?;
-            for (lab, &weight) in chunk.iter().zip(weight_chunk) {
-                let key = quantize_key(*lab, bits);
-                flat.add(key, *lab, weight as f64);
-            }
-        }
+        archmage::attuned!(
+            build_flat_hist_tier(labs, weights, bits, &mut flat, stop),
+            [_v3, _neon, _wasm128, _scalar]
+        )?;
         return Ok(flat.into_centroids());
     }
 
@@ -411,6 +517,120 @@ pub(crate) fn build_histogram_rgba_from_labs_with_stop(
     Ok((flat.into_centroids(), has_transparent))
 }
 
+/// Fast open-addressed hash table for 4D alpha histogram accumulation.
+/// Replaces per-pixel `BTreeMap<u64, AlphaHistEntry>` tree walks; sorts dense
+/// entries by key on finish so output order is bit-identical to `BTreeMap`.
+struct FlatAlphaHist {
+    keys: Vec<u32>,
+    slots: Vec<u32>,
+    entries: Vec<(u32, AlphaHistEntry)>,
+    mask: usize,
+    last_key: u32,
+    last_slot: usize,
+}
+
+impl FlatAlphaHist {
+    fn new() -> Self {
+        let cap = 4096usize;
+        Self {
+            keys: vec![u32::MAX; cap],
+            slots: vec![0u32; cap],
+            entries: Vec::with_capacity(1024),
+            mask: cap - 1,
+            last_key: u32::MAX,
+            last_slot: 0,
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_cap = self.keys.len() * 2;
+        let new_mask = new_cap - 1;
+        let mut new_keys = vec![u32::MAX; new_cap];
+        let mut new_slots = vec![0u32; new_cap];
+        for (i, &(k, _)) in self.entries.iter().enumerate() {
+            let mut slot = ((k.wrapping_mul(0x9E37_79B1)) as usize) & new_mask;
+            while new_keys[slot] != u32::MAX {
+                slot = (slot + 1) & new_mask;
+            }
+            new_keys[slot] = k;
+            new_slots[slot] = i as u32;
+        }
+        self.keys = new_keys;
+        self.slots = new_slots;
+        self.mask = new_mask;
+    }
+
+    #[inline(always)]
+    fn add(&mut self, key: u32, lab: OKLab, alpha_f: f32, w64: f64) {
+        if key == self.last_key {
+            let e = &mut self.entries[self.last_slot].1;
+            e.l_sum += lab.l as f64 * w64;
+            e.a_sum += lab.a as f64 * w64;
+            e.b_sum += lab.b as f64 * w64;
+            e.alpha_sum += alpha_f as f64 * w64;
+            e.weight += w64;
+            return;
+        }
+        if self.entries.len() * 2 >= self.keys.len() {
+            self.grow();
+        }
+        let mut slot = ((key.wrapping_mul(0x9E37_79B1)) as usize) & self.mask;
+        let idx = loop {
+            let existing = self.keys[slot];
+            if existing == key {
+                let idx = self.slots[slot] as usize;
+                let e = &mut self.entries[idx].1;
+                e.l_sum += lab.l as f64 * w64;
+                e.a_sum += lab.a as f64 * w64;
+                e.b_sum += lab.b as f64 * w64;
+                e.alpha_sum += alpha_f as f64 * w64;
+                e.weight += w64;
+                break idx;
+            }
+            if existing == u32::MAX {
+                let idx = self.entries.len();
+                self.keys[slot] = key;
+                self.slots[slot] = idx as u32;
+                self.entries.push((
+                    key,
+                    AlphaHistEntry {
+                        l_sum: lab.l as f64 * w64,
+                        a_sum: lab.a as f64 * w64,
+                        b_sum: lab.b as f64 * w64,
+                        alpha_sum: alpha_f as f64 * w64,
+                        weight: w64,
+                    },
+                ));
+                break idx;
+            }
+            slot = (slot + 1) & self.mask;
+        };
+        self.last_key = key;
+        self.last_slot = idx;
+    }
+
+    fn into_centroids(mut self) -> Vec<(OKLabA, f32)> {
+        self.entries.sort_unstable_by_key(|(k, _)| *k);
+        self.entries
+            .into_iter()
+            .map(|(_, e)| {
+                if e.weight < 1e-10 {
+                    (OKLabA::new(0.0, 0.0, 0.0, 0.0), 0.0)
+                } else {
+                    let laba = OKLabA::new(
+                        (e.l_sum / e.weight) as f32,
+                        (e.a_sum / e.weight) as f32,
+                        (e.b_sum / e.weight) as f32,
+                        (e.alpha_sum / e.weight) as f32,
+                    );
+                    (laba, e.weight as f32)
+                }
+            })
+            .collect()
+    }
+}
+
 /// Build a weighted histogram from RGBA pixels and pre-computed OKLab values
 /// with alpha as a quantizable dimension.
 pub(crate) fn build_histogram_alpha_from_labs(
@@ -423,12 +643,12 @@ pub(crate) fn build_histogram_alpha_from_labs(
     assert_eq!(pixels.len(), weights.len());
 
     let bits: u32 = 5;
-    let alpha_bits: u32 = 6; // 64 alpha levels
+    let alpha_bits: u32 = 6; // 64 alpha levels (total key = 21 bits, never u32::MAX)
     let alpha_max = (1u32 << alpha_bits) - 1;
     let alpha_scale = alpha_max as f32;
 
     let mut has_transparent = false;
-    let mut buckets: BTreeMap<u64, AlphaHistEntry> = BTreeMap::new();
+    let mut flat = FlatAlphaHist::new();
 
     for ((pchunk, lchunk), wchunk) in pixels
         .chunks(CANCEL_STRIDE)
@@ -441,49 +661,16 @@ pub(crate) fn build_histogram_alpha_from_labs(
                 has_transparent = true;
                 continue;
             }
-            let alpha_f = pixel.a as f32 / 255.0;
+            let alpha_f = pixel.a as f32 * (1.0 / 255.0);
             let color_key = quantize_key(lab, bits);
-            let alpha_bin = ((alpha_f * alpha_scale).round() as u32).min(alpha_max);
-            let key = (color_key as u64) << alpha_bits | alpha_bin as u64;
-
-            let w64 = weight as f64;
-            buckets
-                .entry(key)
-                .and_modify(|e| {
-                    e.l_sum += lab.l as f64 * w64;
-                    e.a_sum += lab.a as f64 * w64;
-                    e.b_sum += lab.b as f64 * w64;
-                    e.alpha_sum += alpha_f as f64 * w64;
-                    e.weight += w64;
-                })
-                .or_insert_with(|| AlphaHistEntry {
-                    l_sum: lab.l as f64 * w64,
-                    a_sum: lab.a as f64 * w64,
-                    b_sum: lab.b as f64 * w64,
-                    alpha_sum: alpha_f as f64 * w64,
-                    weight: w64,
-                });
+            // Branchless non-negative round-to-nearest (alpha_f >= 0).
+            let alpha_bin = ((alpha_f * alpha_scale + 0.5) as u32).min(alpha_max);
+            let key = (color_key << alpha_bits) | alpha_bin;
+            flat.add(key, lab, alpha_f, weight as f64);
         }
     }
 
-    let entries = buckets
-        .into_values()
-        .map(|e| {
-            if e.weight < 1e-10 {
-                (OKLabA::new(0.0, 0.0, 0.0, 0.0), 0.0)
-            } else {
-                let laba = OKLabA::new(
-                    (e.l_sum / e.weight) as f32,
-                    (e.a_sum / e.weight) as f32,
-                    (e.b_sum / e.weight) as f32,
-                    (e.alpha_sum / e.weight) as f32,
-                );
-                (laba, e.weight as f32)
-            }
-        })
-        .collect();
-
-    Ok((entries, has_transparent))
+    Ok((flat.into_centroids(), has_transparent))
 }
 
 /// Build a weighted histogram from RGBA pixels with alpha as a quantizable dimension.
