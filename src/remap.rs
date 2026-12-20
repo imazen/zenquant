@@ -123,6 +123,7 @@ fn viterbi_scanline_with_labs_simd<T: magetypes::simd::backends::F32x8Convert, P
     weights: &[f32],
     palette: &Palette,
     indices: &mut [u8],
+    locked: Option<&[u8]>,
     lambda: f32,
     k: usize,
     bufs: &mut ViterbiBufs,
@@ -145,6 +146,12 @@ fn viterbi_scanline_with_labs_simd<T: magetypes::simd::backends::F32x8Convert, P
 
     for x in 0..n {
         let current_idx = indices[x];
+        if locked.is_some_and(|m| m[x] != 0) {
+            candidates[x][0] = current_idx;
+            cand_counts[x] = 1;
+            quality_costs[x][0] = 0.0;
+            continue;
+        }
         let w = weights[x];
         // Exact pruning bound: switching away from `current_idx` (emission cost 0)
         // can save at most the transition cost entering x plus the transition cost
@@ -315,6 +322,7 @@ fn viterbi_refine_rgb_tier(
     weights: &[f32],
     palette: &Palette,
     indices: &mut [u8],
+    locked: Option<&[u8]>,
     lambda: f32,
     stop: &dyn enough::Stop,
 ) -> crate::Result<()> {
@@ -329,6 +337,7 @@ fn viterbi_refine_rgb_tier(
         let row_labs = &labs[row_start..row_start + width];
         let row_weights = &weights[row_start..row_start + width];
         let row_indices = &mut indices[row_start..row_start + width];
+        let row_locked = locked.map(|m| &m[row_start..row_start + width]);
 
         viterbi_scanline_with_labs_simd(
             token,
@@ -338,6 +347,7 @@ fn viterbi_refine_rgb_tier(
             row_weights,
             palette,
             row_indices,
+            row_locked,
             lambda,
             K,
             &mut bufs,
@@ -357,6 +367,7 @@ fn viterbi_refine_rgba_tier(
     weights: &[f32],
     palette: &Palette,
     indices: &mut [u8],
+    locked: Option<&[u8]>,
     lambda: f32,
     stop: &dyn enough::Stop,
 ) -> crate::Result<()> {
@@ -382,6 +393,7 @@ fn viterbi_refine_rgba_tier(
                         let seg_labs = &labs[row_start + start..row_start + x];
                         let seg_weights = &weights[row_start + start..row_start + x];
                         let seg_indices = &mut indices[row_start + start..row_start + x];
+                        let seg_locked = locked.map(|m| &m[row_start + start..row_start + x]);
 
                         bufs.ensure_capacity(seg_len);
                         viterbi_scanline_with_labs_simd(
@@ -392,6 +404,7 @@ fn viterbi_refine_rgba_tier(
                             seg_weights,
                             palette,
                             seg_indices,
+                            seg_locked,
                             lambda,
                             K,
                             &mut bufs,
@@ -426,12 +439,30 @@ pub fn viterbi_refine_with_labs(
     lambda: f32,
     stop: &dyn enough::Stop,
 ) -> crate::Result<()> {
+    viterbi_refine_locked_with_labs(
+        pixels, labs, width, height, weights, palette, indices, None, lambda, stop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn viterbi_refine_locked_with_labs(
+    pixels: &[rgb::RGB<u8>],
+    labs: &[OKLab],
+    width: usize,
+    height: usize,
+    weights: &[f32],
+    palette: &Palette,
+    indices: &mut [u8],
+    locked: Option<&[u8]>,
+    lambda: f32,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
     if width <= 1 || lambda <= 0.0 {
         return Ok(());
     }
     archmage::attuned!(
         viterbi_refine_rgb_tier(
-            pixels, labs, width, height, weights, palette, indices, lambda, stop
+            pixels, labs, width, height, weights, palette, indices, locked, lambda, stop
         ),
         [_v3, _neon, _wasm128, _scalar]
     )
@@ -450,12 +481,30 @@ pub fn viterbi_refine_rgba_with_labs(
     lambda: f32,
     stop: &dyn enough::Stop,
 ) -> crate::Result<()> {
+    viterbi_refine_rgba_locked_with_labs(
+        pixels, labs, width, height, weights, palette, indices, None, lambda, stop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn viterbi_refine_rgba_locked_with_labs(
+    pixels: &[rgb::RGBA<u8>],
+    labs: &[OKLab],
+    width: usize,
+    height: usize,
+    weights: &[f32],
+    palette: &Palette,
+    indices: &mut [u8],
+    locked: Option<&[u8]>,
+    lambda: f32,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
     if width <= 1 || lambda <= 0.0 {
         return Ok(());
     }
     archmage::attuned!(
         viterbi_refine_rgba_tier(
-            pixels, labs, width, height, weights, palette, indices, lambda, stop
+            pixels, labs, width, height, weights, palette, indices, locked, lambda, stop
         ),
         [_v3, _neon, _wasm128, _scalar]
     )
@@ -473,6 +522,23 @@ pub fn run_extend_refine_with_labs(
     lambda: f32,
     stop: &dyn enough::Stop,
 ) -> crate::Result<()> {
+    run_extend_refine_locked_with_labs(
+        labs, width, height, weights, palette, indices, None, lambda, stop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_extend_refine_locked_with_labs(
+    labs: &[OKLab],
+    width: usize,
+    height: usize,
+    weights: &[f32],
+    palette: &Palette,
+    indices: &mut [u8],
+    locked: Option<&[u8]>,
+    lambda: f32,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
     if width <= 1 || lambda <= 0.0 {
         return Ok(());
     }
@@ -483,6 +549,9 @@ pub fn run_extend_refine_with_labs(
         let row_start = y * width;
         for x in 1..width {
             let i = row_start + x;
+            if locked.is_some_and(|m| m[i] != 0) {
+                continue;
+            }
             if indices[i] != indices[i - 1] {
                 let w = weights[i];
                 if w > 0.7 {
@@ -514,6 +583,24 @@ pub fn run_extend_refine_rgba_with_labs(
     lambda: f32,
     stop: &dyn enough::Stop,
 ) -> crate::Result<()> {
+    run_extend_refine_rgba_locked_with_labs(
+        pixels, labs, width, height, weights, palette, indices, None, lambda, stop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_extend_refine_rgba_locked_with_labs(
+    pixels: &[rgb::RGBA<u8>],
+    labs: &[OKLab],
+    width: usize,
+    height: usize,
+    weights: &[f32],
+    palette: &Palette,
+    indices: &mut [u8],
+    locked: Option<&[u8]>,
+    lambda: f32,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
     if width <= 1 || lambda <= 0.0 {
         return Ok(());
     }
@@ -524,7 +611,7 @@ pub fn run_extend_refine_rgba_with_labs(
         let row_start = y * width;
         for x in 1..width {
             let i = row_start + x;
-            if pixels[i].a == 0 || pixels[i - 1].a == 0 {
+            if locked.is_some_and(|m| m[i] != 0) || pixels[i].a == 0 || pixels[i - 1].a == 0 {
                 continue;
             }
             if indices[i] != indices[i - 1] {
