@@ -331,14 +331,26 @@ fn variance_from_stats_3d(w: f64, sl: f64, sa: f64, sb: f64, sl2: f64, sa2: f64,
 /// cluster at the position minimizing total within-cluster variance.
 ///
 /// If `refine` is true, follows up with k-means refinement on histogram entries.
-#[allow(dead_code)] // Retained for tests; production uses farthest_point_quantize
+#[allow(dead_code)]
 pub fn wu_quantize(histogram: Vec<(OKLab, f32)>, max_colors: usize, refine: bool) -> Vec<OKLab> {
+    wu_quantize_with_stop(histogram, max_colors, refine, &enough::Unstoppable)
+        .expect("unstoppable wu_quantize")
+}
+
+/// Variance-minimizing Wu quantization with cooperative cancellation.
+pub(crate) fn wu_quantize_with_stop(
+    histogram: Vec<(OKLab, f32)>,
+    max_colors: usize,
+    refine: bool,
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<OKLab>> {
+    crate::error::check_stop(stop)?;
     if histogram.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     if histogram.len() <= max_colors {
-        return histogram.into_iter().map(|(lab, _)| lab).collect();
+        return Ok(histogram.into_iter().map(|(lab, _)| lab).collect());
     }
 
     let n = histogram.len();
@@ -371,6 +383,7 @@ pub fn wu_quantize(histogram: Vec<(OKLab, f32)>, max_colors: usize, refine: bool
     let mut best_sorted: Vec<usize> = Vec::with_capacity(n);
 
     while boxes.len() < max_colors {
+        crate::error::check_stop(stop)?;
         // Find splittable box with highest variance
         let best = boxes
             .iter()
@@ -535,13 +548,10 @@ pub fn wu_quantize(histogram: Vec<(OKLab, f32)>, max_colors: usize, refine: bool
         .collect();
 
     if refine {
-        // wu_quantize is test-only (production uses farthest_point_quantize),
-        // so there is no caller token to thread here.
-        palette = kmeans_refine(palette, &histogram, &enough::Unstoppable)
-            .expect("unstoppable refinement");
+        palette = kmeans_refine(palette, &histogram, stop).at()?;
     }
 
-    palette
+    Ok(palette)
 }
 
 // =====================================================================
@@ -1354,6 +1364,7 @@ pub fn refine_against_pixels_from_labs(
 /// Refine centroids against original RGBA pixel data.
 /// Transparent pixels (alpha == 0) are skipped.
 /// When `pixels.len() > max_samples`, stride-subsamples internally.
+#[cfg_attr(not(any(test, feature = "_dev")), allow(dead_code))]
 pub fn refine_against_pixels_rgba(
     centroids: Vec<OKLab>,
     pixels: &[rgb::RGBA<u8>],
@@ -1500,6 +1511,353 @@ pub fn refine_against_pixels_rgba_from_labs(
     }
 
     Ok(centroids)
+}
+
+// =====================================================================
+// Online MacQueen k-means refinement (for quality-first mode)
+// =====================================================================
+
+const MACQUEEN_CANCEL_STRIDE: usize = 4096;
+const MACQUEEN_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+
+#[inline(always)]
+fn macqueen_next_idx(state: &mut u64, n: usize) -> usize {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    (((*state as u128) * (n as u128)) >> 64) as usize
+}
+
+#[allow(clippy::too_many_arguments)]
+#[archmage::attune(_*_t, define(f32x8))]
+fn macqueen_3d_tier(
+    token: Token,
+    cl: &mut [[f32; 8]],
+    ca: &mut [[f32; 8]],
+    cb: &mut [[f32; 8]],
+    counts: &mut [f32],
+    labs: &[OKLab],
+    weights: &[f32],
+    rgba_alpha: Option<&[rgb::RGBA<u8>]>,
+    samples: usize,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
+    let n = labs.len();
+    let num_chunks = cl.len();
+    let eight = f32x8::splat_t(token, 8.0);
+    let init_idx = f32x8::from_array_t(token, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    let mut state = MACQUEEN_SEED;
+    let max_attempts = if rgba_alpha.is_some() {
+        samples.saturating_mul(8)
+    } else {
+        samples
+    };
+    let mut processed = 0usize;
+    let mut attempt = 0usize;
+
+    while processed < samples && attempt < max_attempts {
+        crate::error::check_stop(stop)?;
+        let band_end = attempt
+            .saturating_add(MACQUEEN_CANCEL_STRIDE)
+            .min(max_attempts);
+        while processed < samples && attempt < band_end {
+            attempt += 1;
+            let idx = macqueen_next_idx(&mut state, n);
+            if let Some(px) = rgba_alpha
+                && px[idx].a == 0
+            {
+                continue;
+            }
+            processed += 1;
+
+            let lab = labs[idx];
+            let w = weights[idx];
+            let ql = f32x8::splat_t(token, lab.l);
+            let qa = f32x8::splat_t(token, lab.a);
+            let qb = f32x8::splat_t(token, lab.b);
+
+            let mut best_d = f32x8::splat_t(token, f32::INFINITY);
+            let mut best_i = init_idx;
+            let mut cur_i = init_idx;
+
+            for c in 0..num_chunks {
+                let dl = ql - f32x8::load_t(token, &cl[c]);
+                let da = qa - f32x8::load_t(token, &ca[c]);
+                let db = qb - f32x8::load_t(token, &cb[c]);
+                let dist = dl * dl + da * da + db * db;
+                let improves = dist.simd_lt(best_d);
+                best_i = f32x8::blend(improves, cur_i, best_i);
+                best_d = f32x8::blend(improves, dist, best_d);
+                cur_i += eight;
+            }
+
+            let min_d = best_d.reduce_min();
+            let ds = best_d.to_array();
+            let is = best_i.to_array();
+            let mut best_idx = 0usize;
+            let mut best_packed = f32::INFINITY;
+            for (&d, &i) in ds.iter().zip(is.iter()) {
+                if d == min_d && i < best_packed {
+                    best_packed = i;
+                    best_idx = i as usize;
+                }
+            }
+
+            let chunk = best_idx >> 3;
+            let lane = best_idx & 7;
+            let cnt = counts[best_idx] + w;
+            counts[best_idx] = cnt;
+            let rate = if cnt > 0.0 {
+                (w / cnt.sqrt()).min(1.0)
+            } else {
+                0.0
+            };
+            cl[chunk][lane] += rate * (lab.l - cl[chunk][lane]);
+            ca[chunk][lane] += rate * (lab.a - ca[chunk][lane]);
+            cb[chunk][lane] += rate * (lab.b - cb[chunk][lane]);
+        }
+    }
+
+    Ok(())
+}
+
+/// Online MacQueen k-means refinement for RGB pixels in OKLab space.
+///
+/// Uses a single stochastic pass with decaying per-centroid learning rate
+/// `w / sqrt(count)` and exact AoSoA SIMD nearest-centroid assignment,
+/// escaping batch-Lloyd local minima while staying deterministic and
+/// bit-identical across SIMD tiers.
+pub(crate) fn refine_macqueen_from_labs(
+    centroids: Vec<OKLab>,
+    labs: &[OKLab],
+    weights: &[f32],
+    max_samples: usize,
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<OKLab>> {
+    refine_macqueen_3d(centroids, labs, weights, None, max_samples, stop)
+}
+
+/// Online MacQueen k-means refinement for RGBA pixels (binary alpha; skips `a == 0`).
+pub(crate) fn refine_macqueen_rgba_from_labs(
+    centroids: Vec<OKLab>,
+    pixels: &[rgb::RGBA<u8>],
+    labs: &[OKLab],
+    weights: &[f32],
+    max_samples: usize,
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<OKLab>> {
+    refine_macqueen_3d(centroids, labs, weights, Some(pixels), max_samples, stop)
+}
+
+fn refine_macqueen_3d(
+    centroids: Vec<OKLab>,
+    labs: &[OKLab],
+    weights: &[f32],
+    rgba_alpha: Option<&[rgb::RGBA<u8>]>,
+    max_samples: usize,
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<OKLab>> {
+    let k = centroids.len();
+    if k == 0 || labs.is_empty() {
+        return Ok(centroids);
+    }
+    crate::error::check_stop(stop)?;
+
+    let num_chunks = k.div_ceil(8);
+    let mut cl = vec![[f32::INFINITY; 8]; num_chunks];
+    let mut ca = vec![[f32::INFINITY; 8]; num_chunks];
+    let mut cb = vec![[f32::INFINITY; 8]; num_chunks];
+    for (i, c) in centroids.iter().enumerate() {
+        cl[i >> 3][i & 7] = c.l;
+        ca[i >> 3][i & 7] = c.a;
+        cb[i >> 3][i & 7] = c.b;
+    }
+    let mut counts = vec![0.0f32; num_chunks * 8];
+    let samples = if max_samples == 0 {
+        labs.len()
+    } else {
+        labs.len().min(max_samples)
+    };
+
+    archmage::attuned!(
+        macqueen_3d_tier(
+            &mut cl,
+            &mut ca,
+            &mut cb,
+            &mut counts,
+            labs,
+            weights,
+            rgba_alpha,
+            samples,
+            stop
+        ),
+        [_v3, _neon, _wasm128, _scalar]
+    )?;
+
+    Ok((0..k)
+        .map(|i| OKLab::new(cl[i >> 3][i & 7], ca[i >> 3][i & 7], cb[i >> 3][i & 7]))
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[archmage::attune(_*_t, define(f32x8))]
+fn macqueen_4d_tier(
+    token: Token,
+    cl: &mut [[f32; 8]],
+    ca: &mut [[f32; 8]],
+    cb: &mut [[f32; 8]],
+    cal: &mut [[f32; 8]],
+    counts: &mut [f32],
+    pixels: &[rgb::RGBA<u8>],
+    labs: &[OKLab],
+    weights: &[f32],
+    samples: usize,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
+    let n = pixels.len();
+    let num_chunks = cl.len();
+    let half = f32x8::splat_t(token, 0.5);
+    let eight = f32x8::splat_t(token, 8.0);
+    let init_idx = f32x8::from_array_t(token, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    let mut state = MACQUEEN_SEED;
+    let max_attempts = samples.saturating_mul(8);
+    let mut processed = 0usize;
+    let mut attempt = 0usize;
+
+    while processed < samples && attempt < max_attempts {
+        crate::error::check_stop(stop)?;
+        let band_end = attempt
+            .saturating_add(MACQUEEN_CANCEL_STRIDE)
+            .min(max_attempts);
+        while processed < samples && attempt < band_end {
+            attempt += 1;
+            let idx = macqueen_next_idx(&mut state, n);
+            let px = pixels[idx];
+            if px.a == 0 {
+                continue;
+            }
+            processed += 1;
+
+            let lab = labs[idx];
+            let alpha = px.a as f32 * (1.0 / 255.0);
+            let w = weights[idx];
+            let ql = f32x8::splat_t(token, lab.l);
+            let qa = f32x8::splat_t(token, lab.a);
+            let qb = f32x8::splat_t(token, lab.b);
+            let qal = f32x8::splat_t(token, alpha);
+
+            let mut best_d = f32x8::splat_t(token, f32::INFINITY);
+            let mut best_i = init_idx;
+            let mut cur_i = init_idx;
+
+            for c in 0..num_chunks {
+                let vcl = f32x8::load_t(token, &cl[c]);
+                let vca = f32x8::load_t(token, &ca[c]);
+                let vcb = f32x8::load_t(token, &cb[c]);
+                let vcal = f32x8::load_t(token, &cal[c]);
+                let dl = ql - vcl;
+                let da = qa - vca;
+                let db = qb - vcb;
+                let dal = qal - vcal;
+                let avg_a = (qal + vcal) * half;
+                let dist = (dl * dl + da * da + db * db) * avg_a + dal * dal;
+                let improves = dist.simd_lt(best_d);
+                best_i = f32x8::blend(improves, cur_i, best_i);
+                best_d = f32x8::blend(improves, dist, best_d);
+                cur_i += eight;
+            }
+
+            let min_d = best_d.reduce_min();
+            let ds = best_d.to_array();
+            let is = best_i.to_array();
+            let mut best_idx = 0usize;
+            let mut best_packed = f32::INFINITY;
+            for (&d, &i) in ds.iter().zip(is.iter()) {
+                if d == min_d && i < best_packed {
+                    best_packed = i;
+                    best_idx = i as usize;
+                }
+            }
+
+            let chunk = best_idx >> 3;
+            let lane = best_idx & 7;
+            let cnt = counts[best_idx] + w;
+            counts[best_idx] = cnt;
+            let rate = if cnt > 0.0 {
+                (w / cnt.sqrt()).min(1.0)
+            } else {
+                0.0
+            };
+            cl[chunk][lane] += rate * (lab.l - cl[chunk][lane]);
+            ca[chunk][lane] += rate * (lab.a - ca[chunk][lane]);
+            cb[chunk][lane] += rate * (lab.b - cb[chunk][lane]);
+            cal[chunk][lane] =
+                (cal[chunk][lane] + rate * (alpha - cal[chunk][lane])).clamp(0.0, 1.0);
+        }
+    }
+
+    Ok(())
+}
+
+/// Online MacQueen k-means refinement for full-alpha RGBA pixels in 4D OKLabA space.
+pub(crate) fn refine_macqueen_alpha_from_labs(
+    centroids: Vec<OKLabA>,
+    pixels: &[rgb::RGBA<u8>],
+    labs: &[OKLab],
+    weights: &[f32],
+    max_samples: usize,
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<OKLabA>> {
+    let k = centroids.len();
+    if k == 0 || pixels.is_empty() {
+        return Ok(centroids);
+    }
+    crate::error::check_stop(stop)?;
+
+    let num_chunks = k.div_ceil(8);
+    let mut cl = vec![[f32::INFINITY; 8]; num_chunks];
+    let mut ca = vec![[f32::INFINITY; 8]; num_chunks];
+    let mut cb = vec![[f32::INFINITY; 8]; num_chunks];
+    let mut cal = vec![[f32::INFINITY; 8]; num_chunks];
+    for (i, c) in centroids.iter().enumerate() {
+        cl[i >> 3][i & 7] = c.lab.l;
+        ca[i >> 3][i & 7] = c.lab.a;
+        cb[i >> 3][i & 7] = c.lab.b;
+        cal[i >> 3][i & 7] = c.alpha;
+    }
+    let mut counts = vec![0.0f32; num_chunks * 8];
+    let samples = if max_samples == 0 {
+        pixels.len()
+    } else {
+        pixels.len().min(max_samples)
+    };
+
+    archmage::attuned!(
+        macqueen_4d_tier(
+            &mut cl,
+            &mut ca,
+            &mut cb,
+            &mut cal,
+            &mut counts,
+            pixels,
+            labs,
+            weights,
+            samples,
+            stop
+        ),
+        [_v3, _neon, _wasm128, _scalar]
+    )?;
+
+    Ok((0..k)
+        .map(|i| {
+            OKLabA::new(
+                cl[i >> 3][i & 7],
+                ca[i >> 3][i & 7],
+                cb[i >> 3][i & 7],
+                cal[i >> 3][i & 7],
+            )
+        })
+        .collect())
 }
 
 /// Find the index of the nearest centroid to a given color.
@@ -2267,5 +2625,54 @@ mod interrupted_refinement_tests {
             got.unwrap_err().error(),
             crate::QuantizeError::Cancelled(_)
         ));
+    }
+
+    #[test]
+    fn macqueen_and_wu_honor_stop() {
+        let labs: Vec<OKLab> = (0..16_384)
+            .map(|i| {
+                OKLab::new(
+                    (i % 256) as f32 / 255.0,
+                    ((i / 256) as f32 / 64.0) * 0.4 - 0.2,
+                    0.0,
+                )
+            })
+            .collect();
+        let weights = vec![1.0f32; labs.len()];
+        let seeds: Vec<OKLab> = (0..16)
+            .map(|i| OKLab::new(i as f32 / 15.0, 0.0, 0.0))
+            .collect();
+
+        let err = refine_macqueen_from_labs(
+            seeds.clone(),
+            &labs,
+            &weights,
+            65_536,
+            &StopAfter(AtomicUsize::new(2)),
+        )
+        .expect_err("macqueen 3d must cancel");
+        assert!(matches!(err.error(), crate::QuantizeError::Cancelled(_)));
+
+        let rgba: Vec<rgb::RGBA<u8>> = (0..labs.len())
+            .map(|i| rgb::RGBA::new(i as u8, 128, 64, 200))
+            .collect();
+        let seeds_a: Vec<OKLabA> = seeds.iter().map(|&l| l.with_alpha(0.8)).collect();
+        let err = refine_macqueen_alpha_from_labs(
+            seeds_a,
+            &rgba,
+            &labs,
+            &weights,
+            65_536,
+            &StopAfter(AtomicUsize::new(2)),
+        )
+        .expect_err("macqueen 4d must cancel");
+        assert!(matches!(err.error(), crate::QuantizeError::Cancelled(_)));
+
+        let hist: Vec<(OKLab, f32)> = (0..256)
+            .map(|i| (OKLab::new(i as f32 / 255.0, 0.0, 0.0), 1.0))
+            .collect();
+        let err = wu_quantize_with_stop(hist, 16, true, &StopAfter(AtomicUsize::new(3)))
+            .expect_err("wu must cancel");
+        assert!(matches!(err.error(), crate::QuantizeError::Cancelled(_)));
     }
 }

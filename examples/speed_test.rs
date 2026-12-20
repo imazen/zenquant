@@ -13,7 +13,7 @@ use std::io::Write;
 use std::time::Instant;
 use zensim::{Zensim, ZensimProfile};
 
-use zenquant::{OutputFormat, Quality, QuantizeConfig};
+use zenquant::{OptimizeFor, OutputFormat, Quality, QuantizeConfig};
 
 fn codec_corpus_dir() -> std::path::PathBuf {
     let dir = std::path::PathBuf::from(
@@ -94,6 +94,19 @@ fn main() {
         (
             "zq best",
             QuantizeConfig::new(OutputFormat::Png).with_compute_quality_metric(true),
+        ),
+        (
+            "zq quality",
+            QuantizeConfig::new(OutputFormat::Png)
+                .with_optimize_for(OptimizeFor::Quality)
+                .with_compute_quality_metric(true),
+        ),
+        (
+            "zq quality fast",
+            QuantizeConfig::new(OutputFormat::Png)
+                .with_quality(Quality::Fast)
+                .with_optimize_for(OptimizeFor::Quality)
+                .with_compute_quality_metric(true),
         ),
     ];
 

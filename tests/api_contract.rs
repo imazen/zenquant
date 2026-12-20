@@ -330,3 +330,135 @@ fn joint_rgba_quality_reports_the_final_indices_and_enforces_the_floor() {
         if *min_ssim2 == floor && *achieved_ssim2 == measured.ssimulacra2_estimate
     ));
 }
+
+#[test]
+fn optimize_for_quality_resolves_dispatch_and_works_across_formats_and_entry_points() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    let (w, h) = (64usize, 64usize);
+    let rgb: Vec<RGB<u8>> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            RGB::new((x * 4) as u8, (y * 4) as u8, ((x + y) * 2) as u8)
+        })
+        .collect();
+    let rgba_full: Vec<RGBA<u8>> = rgb
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let a = if i % 17 == 0 {
+                0
+            } else {
+                ((i * 7) % 255 + 1) as u8
+            };
+            RGBA::new(p.r, p.g, p.b, a)
+        })
+        .collect();
+
+    for fmt in [
+        OutputFormat::Png,
+        OutputFormat::Gif,
+        OutputFormat::WebpLossless,
+    ] {
+        for q in [Quality::Fast, Quality::Balanced, Quality::Best] {
+            let cfg = QuantizeConfig::new(fmt)
+                .with_quality(q)
+                .with_optimize_for(OptimizeFor::Quality)
+                .with_max_colors(32)
+                .with_compute_quality_metric(true);
+
+            let (res, disp) =
+                quantize_with_dispatch(&rgb, w, h, &cfg, &enough::Unstoppable).unwrap();
+            assert_eq!(disp.optimize_for, OptimizeFor::Quality);
+            assert_eq!(disp.dither, "FloydSteinberg");
+            assert_eq!(disp.dither_strength, 0.75);
+            assert_eq!(disp.run_priority, "Quality");
+            assert_eq!(disp.run_lambda, 0.0);
+            assert!(res.palette().len() <= 32);
+            assert_eq!(res.indices().len(), w * h);
+            assert!(res.mpe_score().is_some());
+
+            let (res_rgba, disp_rgba) =
+                quantize_rgba_with_dispatch(&rgba_full, w, h, &cfg, &enough::Unstoppable).unwrap();
+            assert_eq!(disp_rgba.optimize_for, OptimizeFor::Quality);
+            assert_eq!(disp_rgba.dither, "FloydSteinberg");
+            assert_eq!(disp_rgba.dither_strength, 0.75);
+            assert!(res_rgba.palette_rgba().len() <= 32);
+            let t_idx = res_rgba.transparent_index().expect("transparent entry");
+            for (px, &idx) in rgba_full.iter().zip(res_rgba.indices()) {
+                if px.a == 0 {
+                    assert_eq!(idx, t_idx);
+                }
+            }
+        }
+    }
+
+    // Shared palette + remap (with and without metrics, exercising zero-weights remap path)
+    let cfg_no_metric = QuantizeConfig::new(OutputFormat::Png)
+        .with_optimize_for(OptimizeFor::Quality)
+        .with_max_colors(32);
+    let shared_rgb = build_palette(&[ImgRef::new(&rgb, w, h)], &cfg_no_metric).unwrap();
+    let remapped_rgb = shared_rgb.remap(&rgb, w, h, &cfg_no_metric).unwrap();
+    assert_eq!(remapped_rgb.indices().len(), w * h);
+    let remapped_rgb_m = shared_rgb
+        .remap(
+            &rgb,
+            w,
+            h,
+            &cfg_no_metric.clone().with_compute_quality_metric(true),
+        )
+        .unwrap();
+    assert!(remapped_rgb_m.mpe_score().is_some());
+
+    let shared_rgba = build_palette_rgba(&[ImgRef::new(&rgba_full, w, h)], &cfg_no_metric).unwrap();
+    let remapped_rgba = shared_rgba
+        .remap_rgba(&rgba_full, w, h, &cfg_no_metric)
+        .unwrap();
+    assert_eq!(remapped_rgba.indices().len(), w * h);
+
+    // Explicit dither override wins over OptimizeFor::Quality default,
+    // while PngMinSize's implicit BlueNoise does NOT block OptimizeFor::Quality.
+    let explicit_no_dither = QuantizeConfig::new(OutputFormat::Png)
+        .with_optimize_for(OptimizeFor::Quality)
+        ._with_no_dither();
+    let (_, disp) =
+        quantize_with_dispatch(&rgb, w, h, &explicit_no_dither, &enough::Unstoppable).unwrap();
+    assert_eq!(disp.dither, "None");
+
+    #[cfg(feature = "joint")]
+    {
+        let min_size_override = QuantizeConfig::new(OutputFormat::PngMinSize)
+            .with_optimize_for(OptimizeFor::Quality)
+            .with_max_colors(32);
+        let (_, disp) =
+            quantize_with_dispatch(&rgb, w, h, &min_size_override, &enough::Unstoppable).unwrap();
+        assert_eq!(disp.dither, "FloydSteinberg");
+        assert_eq!(disp.dither_strength, 0.75);
+    }
+
+    // Cooperative cancellation inside OptimizeFor::Quality
+    struct StopAfter(AtomicUsize);
+    impl enough::Stop for StopAfter {
+        fn check(&self) -> core::result::Result<(), enough::StopReason> {
+            if self.0.fetch_sub(1, Ordering::Relaxed) == 0 {
+                Err(enough::StopReason::Cancelled)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let err = quantize_with_stop(&rgb, w, h, &cfg_no_metric, &StopAfter(AtomicUsize::new(5)))
+        .expect_err("must cancel");
+    assert!(matches!(err.error(), QuantizeError::Cancelled(_)));
+
+    // Sparse/nearly-transparent RGBA image must terminate cleanly under MacQueen
+    let mut sparse = vec![RGBA::new(0, 0, 0, 0); w * h];
+    for i in 0..40 {
+        sparse[i * 10] = RGBA::new((i * 6) as u8, 120, 200, 255);
+    }
+    let gif_q = QuantizeConfig::new(OutputFormat::Gif)
+        .with_optimize_for(OptimizeFor::Quality)
+        .with_max_colors(16);
+    let sparse_res = quantize_rgba(&sparse, w, h, &gif_q).unwrap();
+    assert_eq!(sparse_res.indices().len(), w * h);
+}

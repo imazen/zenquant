@@ -143,13 +143,37 @@ const CANCEL_STRIDE: usize = 8192;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Quality {
-    /// Fast mode — no masking, histogram-only k-means. Roughly 25ms per 512x512 image.
+    /// Fast mode — no masking, histogram-only k-means. Roughly 16ms per 512x512 image.
     Fast,
     /// Balanced — AQ masking + 2 k-means iterations + greedy run extension.
     Balanced,
     /// Best quality — AQ masking + 8 k-means iterations + Viterbi DP.
     #[default]
     Best,
+}
+
+/// Optimization priority between visual quality and compressed file size.
+///
+/// Orthogonal to [`OutputFormat`] (which controls container/codec conventions
+/// like palette sorting, binary vs full alpha, and GIF frequency reordering)
+/// and [`Quality`] (which controls compute budget).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum OptimizeFor {
+    /// Balance visual quality with compressed file size (default).
+    ///
+    /// Uses AQ-attenuated adaptive dithering, format-tuned dither strength,
+    /// and run-length optimization for smaller PNG/GIF/WebP files.
+    #[default]
+    Balanced,
+    /// Prioritize perceptual visual fidelity over compressed file size.
+    ///
+    /// Uses variance-minimizing Wu seeding, online MacQueen k-means refinement,
+    /// sRGB-snapped palette entries, and unattenuated serpentine Floyd-Steinberg
+    /// dithering. Produces higher SSIMULACRA2 and Zensim scores (especially on
+    /// high-resolution photographs and low color counts) at ~5–10% larger
+    /// compressed size than [`Balanced`](Self::Balanced).
+    Quality,
 }
 
 /// Target output format — controls palette sorting, dither strength, and compression tuning.
@@ -252,12 +276,89 @@ impl QuantizeTuning {
             ),
         };
 
+        let quality_first =
+            config.optimize_for == OptimizeFor::Quality && config.target_ssim2.is_none();
+        let default_dither = if quality_first { 0.75 } else { default_dither };
+        let lambda_scale = if quality_first && config.viterbi_lambda.is_none() {
+            0.0
+        } else {
+            lambda_scale
+        };
+
         Self {
             dither_strength: config.dither_strength.unwrap_or(default_dither),
             sort_strategy: sort,
             gif_frequency_reorder: gif_reorder,
             alpha_mode: alpha,
             viterbi_lambda_scale: lambda_scale,
+        }
+    }
+}
+
+/// Resolve effective configuration, tuning, metric requirement, and quality-first flag.
+fn resolve_config(config: &QuantizeConfig) -> (QuantizeConfig, QuantizeTuning, bool, bool) {
+    let needs_metric =
+        config.compute_metric || config.target_ssim2.is_some() || config.min_ssim2.is_some();
+    let quality_first =
+        config.optimize_for == OptimizeFor::Quality && config.target_ssim2.is_none();
+
+    let (effective_quality, effective_run_priority, effective_dither_strength) =
+        if let Some(target) = config.target_ssim2 {
+            let tier = select_compression_tier(target);
+            (
+                tier.quality,
+                tier.run_priority,
+                config
+                    .dither_strength
+                    .map(|s| s * tier.dither_strength_mult),
+            )
+        } else if quality_first {
+            (
+                config.quality,
+                remap::RunPriority::Quality,
+                config.dither_strength,
+            )
+        } else {
+            (config.quality, config.run_priority, config.dither_strength)
+        };
+
+    let effective_dither_mode = if quality_first && !config.dither_mode_explicit {
+        dither::DitherMode::FloydSteinberg
+    } else if effective_quality == Quality::Fast
+        && config.dither_mode == dither::DitherMode::Adaptive
+    {
+        dither::DitherMode::Ordered
+    } else {
+        config.dither_mode
+    };
+
+    let effective_config = QuantizeConfig {
+        quality: effective_quality,
+        run_priority: effective_run_priority,
+        dither_strength: effective_dither_strength,
+        dither_mode: effective_dither_mode,
+        compute_metric: needs_metric,
+        ..config.clone()
+    };
+    let tuning = QuantizeTuning::from_config(&effective_config);
+    (effective_config, tuning, needs_metric, quality_first)
+}
+
+/// Gentle AQ palette weights (`[0.5, 1.0]`): keeps smooth-region priority
+/// without starving textured areas of palette entries.
+fn gentle_aq_weights(weights: &[f32]) -> alloc::vec::Vec<f32> {
+    weights.iter().map(|&w| 0.5 + 0.5 * w).collect()
+}
+
+/// Sample count for online MacQueen k-means in quality-first mode.
+fn macqueen_samples(config: &QuantizeConfig, quality: Quality) -> usize {
+    if config.kmeans_sample_cap_explicit {
+        config.kmeans_sample_cap
+    } else {
+        match quality {
+            Quality::Best => 262_144,
+            Quality::Balanced => 131_072,
+            Quality::Fast => 0,
         }
     }
 }
@@ -279,10 +380,12 @@ impl QuantizeTuning {
 pub struct QuantizeConfig {
     max_colors: u32,
     quality: Quality,
+    optimize_for: OptimizeFor,
     output_format: OutputFormat,
     // Internal knobs — not part of the public API.
     run_priority: remap::RunPriority,
     dither_mode: dither::DitherMode,
+    dither_mode_explicit: bool,
     dither_strength: Option<f32>,
     viterbi_lambda: Option<f32>,
     compute_metric: bool,
@@ -296,6 +399,7 @@ pub struct QuantizeConfig {
     /// Maximum pixels sampled per k-means iteration. Larger images are
     /// stride-subsampled internally. Default: 131072.
     kmeans_sample_cap: usize,
+    kmeans_sample_cap_explicit: bool,
     /// Maximum total pixels (`width × height`) accepted by [`quantize`]. Bounds
     /// the secondary full-image scratch allocations (OKLab/masking/histogram
     /// buffers, ~12–16 B/px on top of the caller's input) when dimensions come
@@ -307,12 +411,13 @@ pub struct QuantizeConfig {
 impl QuantizeConfig {
     /// Create a new config for the given output format.
     ///
-    /// Defaults: 256 colors, [`Quality::Best`], adaptive dithering.
+    /// Defaults: 256 colors, [`Quality::Best`], [`OptimizeFor::Balanced`], adaptive dithering.
     #[must_use]
     pub fn new(format: OutputFormat) -> Self {
         Self {
             max_colors: 256,
             quality: Quality::Best,
+            optimize_for: OptimizeFor::Balanced,
             output_format: format,
             run_priority: match format {
                 OutputFormat::PngMinSize => remap::RunPriority::Compression,
@@ -322,6 +427,7 @@ impl QuantizeConfig {
                 OutputFormat::PngMinSize => dither::DitherMode::BlueNoise,
                 _ => dither::DitherMode::Adaptive,
             },
+            dither_mode_explicit: false,
             dither_strength: None,
             viterbi_lambda: None,
             compute_metric: false,
@@ -330,6 +436,7 @@ impl QuantizeConfig {
             joint_deflate_effort: 10,
             joint_tolerance: 0.01,
             kmeans_sample_cap: 131_072,
+            kmeans_sample_cap_explicit: false,
             max_pixels: Some(120_000_000),
         }
     }
@@ -347,6 +454,16 @@ impl QuantizeConfig {
     #[must_use]
     pub fn with_quality(mut self, q: Quality) -> Self {
         self.quality = q;
+        self
+    }
+
+    /// Optimization priority between visual quality and compressed file size.
+    ///
+    /// Default: [`OptimizeFor::Balanced`]. Pass [`OptimizeFor::Quality`] to
+    /// maximize visual fidelity (SSIMULACRA2/Zensim/Butteraugli) over file size.
+    #[must_use]
+    pub fn with_optimize_for(mut self, target: OptimizeFor) -> Self {
+        self.optimize_for = target;
         self
     }
 
@@ -391,6 +508,7 @@ impl QuantizeConfig {
     #[must_use]
     pub fn with_kmeans_sample_cap(mut self, cap: usize) -> Self {
         self.kmeans_sample_cap = cap;
+        self.kmeans_sample_cap_explicit = true;
         self
     }
 
@@ -412,6 +530,7 @@ impl QuantizeConfig {
     #[must_use]
     pub fn _with_no_dither(mut self) -> Self {
         self.dither_mode = dither::DitherMode::None;
+        self.dither_mode_explicit = true;
         self
     }
 
@@ -420,6 +539,7 @@ impl QuantizeConfig {
     #[must_use]
     pub fn _with_adaptive_dither(mut self) -> Self {
         self.dither_mode = dither::DitherMode::Adaptive;
+        self.dither_mode_explicit = true;
         self
     }
 
@@ -460,6 +580,7 @@ impl QuantizeConfig {
     #[must_use]
     pub fn _with_blue_noise_dither(mut self) -> Self {
         self.dither_mode = dither::DitherMode::BlueNoise;
+        self.dither_mode_explicit = true;
         self
     }
 
@@ -468,6 +589,7 @@ impl QuantizeConfig {
     #[must_use]
     pub fn _with_sierra_lite_dither(mut self) -> Self {
         self.dither_mode = dither::DitherMode::SierraLite;
+        self.dither_mode_explicit = true;
         self
     }
 
@@ -478,6 +600,7 @@ impl QuantizeConfig {
     #[must_use]
     pub fn _with_linear_dither(mut self) -> Self {
         self.dither_mode = dither::DitherMode::Linear;
+        self.dither_mode_explicit = true;
         self
     }
 
@@ -488,6 +611,7 @@ impl QuantizeConfig {
     #[must_use]
     pub fn _with_ordered_dither(mut self) -> Self {
         self.dither_mode = dither::DitherMode::Ordered;
+        self.dither_mode_explicit = true;
         self
     }
 
@@ -528,47 +652,9 @@ macro_rules! quantize_body {
         $($signature)* {
         validate_inputs($pixels.len(), $width, $height, $config).at().at_str("validate input")?;
 
-        // When target_ssim2 or min_ssim2 is set, force metric computation
-        let needs_metric =
-            $config.compute_metric || $config.target_ssim2.is_some() || $config.min_ssim2.is_some();
-
-        // Apply compression tier overrides when target_ssim2 is set
-        let (effective_quality, effective_run_priority, effective_dither_strength) =
-            if let Some(target) = $config.target_ssim2 {
-                let tier = select_compression_tier(target);
-                (
-                    tier.quality,
-                    tier.run_priority,
-                    $config
-                        .dither_strength
-                        .map(|s| s * tier.dither_strength_mult),
-                )
-            } else {
-                (
-                    $config.quality,
-                    $config.run_priority,
-                    $config.dither_strength,
-                )
-            };
-
-        // Build tuning from effective settings
-        // Fast quality: promote Adaptive → Ordered for ~3-5x faster dithering
-        let effective_dither_mode = if effective_quality == Quality::Fast
-            && $config.dither_mode == dither::DitherMode::Adaptive
-        {
-            dither::DitherMode::Ordered
-        } else {
-            $config.dither_mode
-        };
-        let effective_config = QuantizeConfig {
-            quality: effective_quality,
-            run_priority: effective_run_priority,
-            dither_strength: effective_dither_strength,
-            dither_mode: effective_dither_mode,
-            compute_metric: needs_metric,
-            ..$config.clone()
-        };
-        let tuning = QuantizeTuning::from_config(&effective_config);
+        let (effective_config, tuning, needs_metric, quality_first) = resolve_config($config);
+        let effective_quality = effective_config.quality;
+        let effective_run_priority = effective_config.run_priority;
         dispatch_call!($mode, $observer, resolved, &effective_config, &tuning);
         let max_colors = $config.max_colors as usize;
 
@@ -625,35 +711,74 @@ macro_rules! quantize_body {
             vec![1.0f32; $pixels.len()]
         };
 
-        // 2. Build weighted histogram (adaptive depth: bumps bit resolution if too few entries)
-        let (hist, _hist_bumped) =
-            histogram::build_histogram_from_labs_with_stop(&labs, &weights, max_colors, $stop).at().at_str("build RGB histogram")?;
+        // 2. Build weighted histogram + palette seeding & pixel refinement
+        let pal = if quality_first {
+            let pal_weights = if use_masking {
+                gentle_aq_weights(&weights)
+            } else {
+                weights.clone()
+            };
+            let (hist, _hist_bumped) =
+                histogram::build_histogram_from_labs_with_stop(&labs, &pal_weights, max_colors, $stop)
+                    .at()
+                    .at_str("build RGB histogram")?;
+            let mut centroids = median_cut::wu_quantize_with_stop(hist, max_colors, true, $stop)
+                .at()
+                .at_str("split and refine palette")?;
+            if kmeans_iters > 0 {
+                let samples = macqueen_samples($config, effective_quality);
+                centroids = median_cut::refine_macqueen_from_labs(
+                    centroids,
+                    &labs,
+                    &pal_weights,
+                    samples,
+                    $stop,
+                )
+                .at()
+                .at_str("refine RGB palette")?;
+            }
+            check_stop($stop).at_str("after RGB palette refinement")?;
+            let mut pal =
+                palette::Palette::from_centroids_snapped(centroids, false, tuning.sort_strategy);
+            pal.build_nn_cache();
+            pal
+        } else {
+            let (hist, _hist_bumped) =
+                histogram::build_histogram_from_labs_with_stop(&labs, &weights, max_colors, $stop)
+                    .at()
+                    .at_str("build RGB histogram")?;
 
-        // 3. Farthest-point seeding with histogram-level k-means refinement
-        let mut centroids = median_cut::farthest_point_quantize(hist, max_colors, $stop).at().at_str("seed and refine palette")?;
+            // 3. Farthest-point seeding with histogram-level k-means refinement
+            let mut centroids = median_cut::farthest_point_quantize(hist, max_colors, $stop)
+                .at()
+                .at_str("seed and refine palette")?;
 
-        // 3b. Pixel-level k-means refinement (skip for Fast — histogram refinement suffices).
-        if kmeans_iters > 0 {
-            centroids = median_cut::refine_against_pixels_from_labs(
-                centroids,
-                $pixels,
-                &labs,
-                &weights,
-                kmeans_iters,
-                $config.kmeans_sample_cap,
-                $stop,
-            ).at().at_str("refine RGB palette")?;
-        }
+            // 3b. Pixel-level k-means refinement (skip for Fast — histogram refinement suffices).
+            if kmeans_iters > 0 {
+                centroids = median_cut::refine_against_pixels_from_labs(
+                    centroids,
+                    $pixels,
+                    &labs,
+                    &weights,
+                    kmeans_iters,
+                    $config.kmeans_sample_cap,
+                    $stop,
+                )
+                .at()
+                .at_str("refine RGB palette")?;
+            }
 
-        // Phase boundary: decide cancellation after the k-means refine step.
-        check_stop($stop).at_str("after RGB palette refinement")?;
+            // Phase boundary: decide cancellation after the k-means refine step.
+            check_stop($stop).at_str("after RGB palette refinement")?;
 
-        // 4. Build palette with format-specific sort
-        let mut pal =
-            palette::Palette::from_centroids_sorted(centroids, false, tuning.sort_strategy);
-        // Build sRGB nearest-neighbor cache — always pays for itself
-        // (32K cells vs 262K+ $pixels, each saving 256 distance checks)
-        pal.build_nn_cache();
+            // 4. Build palette with format-specific sort
+            let mut pal =
+                palette::Palette::from_centroids_sorted(centroids, false, tuning.sort_strategy);
+            // Build sRGB nearest-neighbor cache — always pays for itself
+            // (32K cells vs 262K+ $pixels, each saving 256 distance checks)
+            pal.build_nn_cache();
+            pal
+        };
 
         // 5. Dither / remap
         // Keep greedy run-bias during dithering even when Viterbi will run.
@@ -787,45 +912,9 @@ macro_rules! quantize_rgba_body {
         $($signature)* {
         validate_inputs($pixels.len(), $width, $height, $config).at().at_str("validate input")?;
 
-        // When target_ssim2 or min_ssim2 is set, force metric computation
-        let needs_metric =
-            $config.compute_metric || $config.target_ssim2.is_some() || $config.min_ssim2.is_some();
-
-        // Apply compression tier overrides when target_ssim2 is set
-        let (effective_quality, effective_run_priority, effective_dither_strength) =
-            if let Some(target) = $config.target_ssim2 {
-                let tier = select_compression_tier(target);
-                (
-                    tier.quality,
-                    tier.run_priority,
-                    $config
-                        .dither_strength
-                        .map(|s| s * tier.dither_strength_mult),
-                )
-            } else {
-                (
-                    $config.quality,
-                    $config.run_priority,
-                    $config.dither_strength,
-                )
-            };
-
-        let effective_dither_mode = if effective_quality == Quality::Fast
-            && $config.dither_mode == dither::DitherMode::Adaptive
-        {
-            dither::DitherMode::Ordered
-        } else {
-            $config.dither_mode
-        };
-        let effective_config = QuantizeConfig {
-            quality: effective_quality,
-            run_priority: effective_run_priority,
-            dither_strength: effective_dither_strength,
-            dither_mode: effective_dither_mode,
-            compute_metric: needs_metric,
-            ..$config.clone()
-        };
-        let tuning = QuantizeTuning::from_config(&effective_config);
+        let (effective_config, tuning, needs_metric, quality_first) = resolve_config($config);
+        let effective_quality = effective_config.quality;
+        let effective_run_priority = effective_config.run_priority;
         dispatch_call!($mode, $observer, resolved, &effective_config, &tuning);
         let max_colors = $config.max_colors as usize;
 
@@ -916,34 +1005,81 @@ macro_rules! quantize_rgba_body {
 
         let (pal, mut indices) = if tuning.alpha_mode == AlphaMode::Full {
             // Full alpha quantization: 4D OKLabA pipeline
-            let (hist, has_transparent) =
-                histogram::build_histogram_alpha_from_labs($pixels, &labs, &weights, $stop).at().at_str("build alpha histogram")?;
-            let opaque_colors = if has_transparent {
-                max_colors.saturating_sub(1)
-            } else {
-                max_colors
-            };
-            let mut centroids = median_cut::wu_quantize_alpha(hist, opaque_colors, true, $stop).at().at_str("split and refine alpha palette")?;
-
-            if kmeans_iters > 0 {
-                centroids = median_cut::refine_against_pixels_alpha(
+            let pal = if quality_first {
+                let pal_weights = if use_masking {
+                    gentle_aq_weights(&weights)
+                } else {
+                    weights.clone()
+                };
+                let (hist, has_transparent) =
+                    histogram::build_histogram_alpha_from_labs($pixels, &labs, &pal_weights, $stop)
+                        .at()
+                        .at_str("build alpha histogram")?;
+                let opaque_colors = if has_transparent {
+                    max_colors.saturating_sub(1)
+                } else {
+                    max_colors
+                };
+                let mut centroids =
+                    median_cut::wu_quantize_alpha(hist, opaque_colors, true, $stop)
+                        .at()
+                        .at_str("split and refine alpha palette")?;
+                if kmeans_iters > 0 {
+                    let samples = macqueen_samples($config, effective_quality);
+                    centroids = median_cut::refine_macqueen_alpha_from_labs(
+                        centroids,
+                        $pixels,
+                        &labs,
+                        &pal_weights,
+                        samples,
+                        $stop,
+                    )
+                    .at()
+                    .at_str("refine alpha palette")?;
+                }
+                check_stop($stop).at_str("after alpha palette refinement")?;
+                palette::Palette::from_centroids_alpha_snapped(
                     centroids,
-                    $pixels,
-                    &weights,
-                    kmeans_iters,
-                    $config.kmeans_sample_cap,
-                    $stop,
-                ).at().at_str("refine alpha palette")?;
-            }
+                    has_transparent,
+                    tuning.sort_strategy,
+                )
+            } else {
+                let (hist, has_transparent) =
+                    histogram::build_histogram_alpha_from_labs($pixels, &labs, &weights, $stop)
+                        .at()
+                        .at_str("build alpha histogram")?;
+                let opaque_colors = if has_transparent {
+                    max_colors.saturating_sub(1)
+                } else {
+                    max_colors
+                };
+                let mut centroids =
+                    median_cut::wu_quantize_alpha(hist, opaque_colors, true, $stop)
+                        .at()
+                        .at_str("split and refine alpha palette")?;
 
-            // Phase boundary: decide cancellation after the k-means refine step.
-            check_stop($stop).at_str("after alpha palette refinement")?;
+                if kmeans_iters > 0 {
+                    centroids = median_cut::refine_against_pixels_alpha(
+                        centroids,
+                        $pixels,
+                        &weights,
+                        kmeans_iters,
+                        $config.kmeans_sample_cap,
+                        $stop,
+                    )
+                    .at()
+                    .at_str("refine alpha palette")?;
+                }
 
-            let pal = palette::Palette::from_centroids_alpha(
-                centroids,
-                has_transparent,
-                tuning.sort_strategy,
-            );
+                // Phase boundary: decide cancellation after the k-means refine step.
+                check_stop($stop).at_str("after alpha palette refinement")?;
+
+                palette::Palette::from_centroids_alpha(
+                    centroids,
+                    has_transparent,
+                    tuning.sort_strategy,
+                )
+            };
 
             let viterbi_lambda = if use_masking {
                 $config
@@ -1003,36 +1139,93 @@ macro_rules! quantize_rgba_body {
             (pal, indices)
         } else {
             // Binary transparency: opaque pipeline with transparent index
-            let (hist, has_transparent) =
-                histogram::build_histogram_rgba_from_labs_with_stop($pixels, &labs, &weights, $stop).at().at_str("build RGBA histogram")?;
-            let opaque_colors = if has_transparent {
-                max_colors.saturating_sub(1)
-            } else {
-                max_colors
-            };
-            let mut centroids = median_cut::farthest_point_quantize(hist, opaque_colors, $stop).at().at_str("seed and refine palette")?;
-
-            if kmeans_iters > 0 {
-                centroids = median_cut::refine_against_pixels_rgba_from_labs(
+            let pal = if quality_first {
+                let pal_weights = if use_masking {
+                    gentle_aq_weights(&weights)
+                } else {
+                    weights.clone()
+                };
+                let (hist, has_transparent) =
+                    histogram::build_histogram_rgba_from_labs_with_stop(
+                        $pixels,
+                        &labs,
+                        &pal_weights,
+                        $stop,
+                    )
+                    .at()
+                    .at_str("build RGBA histogram")?;
+                let opaque_colors = if has_transparent {
+                    max_colors.saturating_sub(1)
+                } else {
+                    max_colors
+                };
+                let mut centroids =
+                    median_cut::wu_quantize_with_stop(hist, opaque_colors, true, $stop)
+                        .at()
+                        .at_str("split and refine RGBA palette")?;
+                if kmeans_iters > 0 {
+                    let samples = macqueen_samples($config, effective_quality);
+                    centroids = median_cut::refine_macqueen_rgba_from_labs(
+                        centroids,
+                        $pixels,
+                        &labs,
+                        &pal_weights,
+                        samples,
+                        $stop,
+                    )
+                    .at()
+                    .at_str("refine RGBA palette")?;
+                }
+                check_stop($stop).at_str("after RGBA palette refinement")?;
+                let mut pal = palette::Palette::from_centroids_snapped(
                     centroids,
-                    $pixels,
-                    &labs,
-                    &weights,
-                    kmeans_iters,
-                    $config.kmeans_sample_cap,
-                    $stop,
-                ).at().at_str("refine RGBA palette")?;
-            }
+                    has_transparent,
+                    tuning.sort_strategy,
+                );
+                pal.build_nn_cache();
+                pal
+            } else {
+                let (hist, has_transparent) =
+                    histogram::build_histogram_rgba_from_labs_with_stop(
+                        $pixels, &labs, &weights, $stop,
+                    )
+                    .at()
+                    .at_str("build RGBA histogram")?;
+                let opaque_colors = if has_transparent {
+                    max_colors.saturating_sub(1)
+                } else {
+                    max_colors
+                };
+                let mut centroids =
+                    median_cut::farthest_point_quantize(hist, opaque_colors, $stop)
+                        .at()
+                        .at_str("seed and refine palette")?;
 
-            // Phase boundary: decide cancellation after the k-means refine step.
-            check_stop($stop).at_str("after RGBA palette refinement")?;
+                if kmeans_iters > 0 {
+                    centroids = median_cut::refine_against_pixels_rgba_from_labs(
+                        centroids,
+                        $pixels,
+                        &labs,
+                        &weights,
+                        kmeans_iters,
+                        $config.kmeans_sample_cap,
+                        $stop,
+                    )
+                    .at()
+                    .at_str("refine RGBA palette")?;
+                }
 
-            let mut pal = palette::Palette::from_centroids_sorted(
-                centroids,
-                has_transparent,
-                tuning.sort_strategy,
-            );
-            pal.build_nn_cache();
+                // Phase boundary: decide cancellation after the k-means refine step.
+                check_stop($stop).at_str("after RGBA palette refinement")?;
+
+                let mut pal = palette::Palette::from_centroids_sorted(
+                    centroids,
+                    has_transparent,
+                    tuning.sort_strategy,
+                );
+                pal.build_nn_cache();
+                pal
+            };
 
             let viterbi_lambda = if use_masking {
                 $config
@@ -1699,10 +1892,13 @@ pub fn build_palette_with_stop(
         Quality::Balanced => 2,
         Quality::Fast => 0,
     };
+    let quality_first =
+        config.optimize_for == OptimizeFor::Quality && config.target_ssim2.is_none();
 
     // Build merged histogram from all frames
     let mut merged_hist: Vec<(oklab::OKLab, f32)> = Vec::new();
     let mut all_pixels: Vec<rgb::RGB<u8>> = Vec::new();
+    let mut all_labs: Vec<oklab::OKLab> = Vec::new();
     let mut all_weights: Vec<f32> = Vec::new();
 
     for frame in frames {
@@ -1711,38 +1907,69 @@ pub fn build_palette_with_stop(
         let w = frame.width();
         let h = frame.height();
 
+        let labs = simd::batch_srgb_to_oklab_vec(&pixels);
         let weights = if use_masking {
-            masking::compute_masking_weights_with_stop(&pixels, w, h, stop).at()?
+            let aq =
+                masking::compute_masking_weights_from_labs_with_stop(&labs, w, h, stop).at()?;
+            if quality_first {
+                gentle_aq_weights(&aq)
+            } else {
+                aq
+            }
         } else {
             vec![1.0f32; pixels.len()]
         };
 
-        let hist = histogram::build_histogram_with_stop(&pixels, &weights, stop).at()?;
+        let (hist, _) =
+            histogram::build_histogram_from_labs_with_stop(&labs, &weights, max_colors, stop)
+                .at()?;
         merged_hist.extend_from_slice(&hist);
 
         if kmeans_iters > 0 {
-            all_pixels.extend_from_slice(&pixels);
+            if quality_first {
+                all_labs.extend_from_slice(&labs);
+            } else {
+                all_pixels.extend_from_slice(&pixels);
+            }
             all_weights.extend_from_slice(&weights);
         }
     }
 
-    // Farthest-point seeding on merged histogram
-    let mut centroids = median_cut::farthest_point_quantize(merged_hist, max_colors, stop).at()?;
+    let mut pal = if quality_first {
+        let mut centroids =
+            median_cut::wu_quantize_with_stop(merged_hist, max_colors, true, stop).at()?;
+        if kmeans_iters > 0 {
+            let samples = macqueen_samples(config, config.quality);
+            centroids = median_cut::refine_macqueen_from_labs(
+                centroids,
+                &all_labs,
+                &all_weights,
+                samples,
+                stop,
+            )
+            .at()?;
+        }
+        palette::Palette::from_centroids_snapped(centroids, false, tuning.sort_strategy)
+    } else {
+        // Farthest-point seeding on merged histogram
+        let mut centroids =
+            median_cut::farthest_point_quantize(merged_hist, max_colors, stop).at()?;
 
-    // K-means refinement against all pixels (internally subsampled)
-    if kmeans_iters > 0 {
-        centroids = median_cut::refine_against_pixels(
-            centroids,
-            &all_pixels,
-            &all_weights,
-            kmeans_iters,
-            config.kmeans_sample_cap,
-            stop,
-        )
-        .at()?;
-    }
+        // K-means refinement against all pixels (internally subsampled)
+        if kmeans_iters > 0 {
+            centroids = median_cut::refine_against_pixels(
+                centroids,
+                &all_pixels,
+                &all_weights,
+                kmeans_iters,
+                config.kmeans_sample_cap,
+                stop,
+            )
+            .at()?;
+        }
 
-    let mut pal = palette::Palette::from_centroids_sorted(centroids, false, tuning.sort_strategy);
+        palette::Palette::from_centroids_sorted(centroids, false, tuning.sort_strategy)
+    };
     pal.build_nn_cache();
 
     // Poll after building the palette cache.
@@ -1853,8 +2080,11 @@ pub fn build_palette_rgba_with_stop(
         Quality::Balanced => 2,
         Quality::Fast => 0,
     };
+    let quality_first =
+        config.optimize_for == OptimizeFor::Quality && config.target_ssim2.is_none();
 
     let mut all_pixels: Vec<rgb::RGBA<u8>> = Vec::new();
+    let mut all_labs: Vec<oklab::OKLab> = Vec::new();
     let mut all_weights: Vec<f32> = Vec::new();
 
     // Collect pixels and weights from all frames (masking is per-frame/spatial)
@@ -1864,46 +2094,77 @@ pub fn build_palette_rgba_with_stop(
         let w = frame.width();
         let h = frame.height();
 
+        let labs = simd::batch_srgb_rgba_to_oklab_vec(&pixels);
         let weights = if use_masking {
-            masking::compute_masking_weights_rgba_with_stop(&pixels, w, h, stop).at()?
+            let aq =
+                masking::compute_masking_weights_from_labs_with_stop(&labs, w, h, stop).at()?;
+            if quality_first {
+                gentle_aq_weights(&aq)
+            } else {
+                aq
+            }
         } else {
             vec![1.0f32; pixels.len()]
         };
 
         all_pixels.extend_from_slice(&pixels);
+        all_labs.extend_from_slice(&labs);
         all_weights.extend_from_slice(&weights);
     }
 
     let pal = if tuning.alpha_mode == AlphaMode::Full {
         // Full alpha: 4D OKLabA histogram and median cut
         let (merged_hist, has_transparent) =
-            histogram::build_histogram_alpha(&all_pixels, &all_weights, stop).at()?;
+            histogram::build_histogram_alpha_from_labs(&all_pixels, &all_labs, &all_weights, stop)
+                .at()?;
         let colors = max_colors - usize::from(has_transparent);
         let mut centroids = median_cut::wu_quantize_alpha(merged_hist, colors, true, stop).at()?;
 
         if kmeans_iters > 0 {
-            centroids = median_cut::refine_against_pixels_alpha(
-                centroids,
-                &all_pixels,
-                &all_weights,
-                kmeans_iters,
-                config.kmeans_sample_cap,
-                stop,
-            )
-            .at()?;
+            if quality_first {
+                let samples = macqueen_samples(config, config.quality);
+                centroids = median_cut::refine_macqueen_alpha_from_labs(
+                    centroids,
+                    &all_pixels,
+                    &all_labs,
+                    &all_weights,
+                    samples,
+                    stop,
+                )
+                .at()?;
+            } else {
+                centroids = median_cut::refine_against_pixels_alpha(
+                    centroids,
+                    &all_pixels,
+                    &all_weights,
+                    kmeans_iters,
+                    config.kmeans_sample_cap,
+                    stop,
+                )
+                .at()?;
+            }
         }
 
-        let mut p = palette::Palette::from_centroids_alpha(
-            centroids,
-            has_transparent,
-            tuning.sort_strategy,
-        );
+        let mut p = if quality_first {
+            palette::Palette::from_centroids_alpha_snapped(
+                centroids,
+                has_transparent,
+                tuning.sort_strategy,
+            )
+        } else {
+            palette::Palette::from_centroids_alpha(centroids, has_transparent, tuning.sort_strategy)
+        };
         p.build_nn_cache();
         p
     } else {
         // Binary alpha: 3D OKLab histogram, transparent pixels excluded
-        let (merged_hist, has_transparent) =
-            histogram::build_histogram_rgba_with_stop(&all_pixels, &all_weights, stop).at()?;
+        let (merged_hist, has_transparent) = histogram::build_histogram_rgba_from_labs_with_stop(
+            &all_pixels,
+            &all_labs,
+            &all_weights,
+            stop,
+        )
+        .at()?;
 
         let opaque_colors = if has_transparent {
             max_colors.saturating_sub(1)
@@ -1911,26 +2172,49 @@ pub fn build_palette_rgba_with_stop(
             max_colors
         };
 
-        let mut centroids =
-            median_cut::farthest_point_quantize(merged_hist, opaque_colors, stop).at()?;
-
-        if kmeans_iters > 0 {
-            centroids = median_cut::refine_against_pixels_rgba(
+        let mut p = if quality_first {
+            let mut centroids =
+                median_cut::wu_quantize_with_stop(merged_hist, opaque_colors, true, stop).at()?;
+            if kmeans_iters > 0 {
+                let samples = macqueen_samples(config, config.quality);
+                centroids = median_cut::refine_macqueen_rgba_from_labs(
+                    centroids,
+                    &all_pixels,
+                    &all_labs,
+                    &all_weights,
+                    samples,
+                    stop,
+                )
+                .at()?;
+            }
+            palette::Palette::from_centroids_snapped(
                 centroids,
-                &all_pixels,
-                &all_weights,
-                kmeans_iters,
-                config.kmeans_sample_cap,
-                stop,
+                has_transparent,
+                tuning.sort_strategy,
             )
-            .at()?;
-        }
+        } else {
+            let mut centroids =
+                median_cut::farthest_point_quantize(merged_hist, opaque_colors, stop).at()?;
 
-        let mut p = palette::Palette::from_centroids_sorted(
-            centroids,
-            has_transparent,
-            tuning.sort_strategy,
-        );
+            if kmeans_iters > 0 {
+                centroids = median_cut::refine_against_pixels_rgba_from_labs(
+                    centroids,
+                    &all_pixels,
+                    &all_labs,
+                    &all_weights,
+                    kmeans_iters,
+                    config.kmeans_sample_cap,
+                    stop,
+                )
+                .at()?;
+            }
+
+            palette::Palette::from_centroids_sorted(
+                centroids,
+                has_transparent,
+                tuning.sort_strategy,
+            )
+        };
         p.build_nn_cache();
         p
     };
@@ -2039,41 +2323,9 @@ fn remap_rgb_impl(
         return Err(at!(QuantizeError::NoVisibleColors));
     }
 
-    // When target_ssim2 or min_ssim2 is set, force metric computation
-    let needs_metric =
-        config.compute_metric || config.target_ssim2.is_some() || config.min_ssim2.is_some();
-
-    // Apply compression tier overrides when target_ssim2 is set
-    let (effective_quality, effective_run_priority, effective_dither_strength) =
-        if let Some(target) = config.target_ssim2 {
-            let tier = select_compression_tier(target);
-            (
-                tier.quality,
-                tier.run_priority,
-                config
-                    .dither_strength
-                    .map(|s| s * tier.dither_strength_mult),
-            )
-        } else {
-            (config.quality, config.run_priority, config.dither_strength)
-        };
-
-    let effective_dither_mode = if effective_quality == Quality::Fast
-        && config.dither_mode == dither::DitherMode::Adaptive
-    {
-        dither::DitherMode::Ordered
-    } else {
-        config.dither_mode
-    };
-    let effective_config = QuantizeConfig {
-        quality: effective_quality,
-        run_priority: effective_run_priority,
-        dither_strength: effective_dither_strength,
-        dither_mode: effective_dither_mode,
-        compute_metric: needs_metric,
-        ..config.clone()
-    };
-    let tuning = QuantizeTuning::from_config(&effective_config);
+    let (effective_config, tuning, needs_metric, quality_first) = resolve_config(config);
+    let effective_quality = effective_config.quality;
+    let effective_run_priority = effective_config.run_priority;
 
     let mut pal = source_palette.clone();
     if !pal.has_nn_cache() {
@@ -2083,13 +2335,34 @@ fn remap_rgb_impl(
     let use_masking = matches!(effective_quality, Quality::Balanced | Quality::Best);
     let use_viterbi = matches!(effective_quality, Quality::Best);
 
+    let run_lambda = if use_masking {
+        config
+            .viterbi_lambda
+            .unwrap_or(match effective_run_priority {
+                remap::RunPriority::Quality => 0.0,
+                remap::RunPriority::Balanced => 0.01,
+                remap::RunPriority::Compression => 0.02,
+            })
+            * tuning.viterbi_lambda_scale
+    } else {
+        config.viterbi_lambda.unwrap_or(0.0)
+    };
+
     // Compute OKLab once — shared across masking, dither, viterbi
     let labs = simd::batch_srgb_to_oklab_vec(pixels);
 
-    let weights = if use_masking {
-        masking::compute_masking_weights_from_labs_with_stop(&labs, width, height, stop).at()?
+    let need_weights = !(quality_first
+        && !needs_metric
+        && effective_config.dither_mode == dither::DitherMode::FloydSteinberg
+        && run_lambda == 0.0);
+    let weights = if need_weights {
+        if use_masking {
+            masking::compute_masking_weights_from_labs_with_stop(&labs, width, height, stop).at()?
+        } else {
+            vec![1.0f32; pixels.len()]
+        }
     } else {
-        vec![1.0f32; pixels.len()]
+        Vec::new()
     };
 
     let dither_params = dither::DitherParams {
@@ -2105,18 +2378,6 @@ fn remap_rgb_impl(
     };
     let mut indices = dither::dither_image(pixels, &dither_params, None, stop).at()?;
 
-    let run_lambda = if use_masking {
-        config
-            .viterbi_lambda
-            .unwrap_or(match effective_run_priority {
-                remap::RunPriority::Quality => 0.0,
-                remap::RunPriority::Balanced => 0.01,
-                remap::RunPriority::Compression => 0.02,
-            })
-            * tuning.viterbi_lambda_scale
-    } else {
-        config.viterbi_lambda.unwrap_or(0.0)
-    };
     if run_lambda > 0.0 {
         if use_viterbi {
             remap::viterbi_refine_with_labs(
@@ -2224,41 +2485,9 @@ fn remap_rgba_impl(
         }
     }
 
-    // When target_ssim2 or min_ssim2 is set, force metric computation
-    let needs_metric =
-        config.compute_metric || config.target_ssim2.is_some() || config.min_ssim2.is_some();
-
-    // Apply compression tier overrides when target_ssim2 is set
-    let (effective_quality, effective_run_priority, effective_dither_strength) =
-        if let Some(target) = config.target_ssim2 {
-            let tier = select_compression_tier(target);
-            (
-                tier.quality,
-                tier.run_priority,
-                config
-                    .dither_strength
-                    .map(|s| s * tier.dither_strength_mult),
-            )
-        } else {
-            (config.quality, config.run_priority, config.dither_strength)
-        };
-
-    let effective_dither_mode = if effective_quality == Quality::Fast
-        && config.dither_mode == dither::DitherMode::Adaptive
-    {
-        dither::DitherMode::Ordered
-    } else {
-        config.dither_mode
-    };
-    let effective_config = QuantizeConfig {
-        quality: effective_quality,
-        run_priority: effective_run_priority,
-        dither_strength: effective_dither_strength,
-        dither_mode: effective_dither_mode,
-        compute_metric: needs_metric,
-        ..config.clone()
-    };
-    let tuning = QuantizeTuning::from_config(&effective_config);
+    let (effective_config, tuning, needs_metric, quality_first) = resolve_config(config);
+    let effective_quality = effective_config.quality;
+    let effective_run_priority = effective_config.run_priority;
 
     let mut pal = source_palette.clone();
     if !pal.has_nn_cache() {
@@ -2268,17 +2497,34 @@ fn remap_rgba_impl(
     let use_masking = matches!(effective_quality, Quality::Balanced | Quality::Best);
     let use_viterbi = matches!(effective_quality, Quality::Best);
 
-    // Compute OKLab once from RGB channels — shared across dither, viterbi
-    let rgb_pixels: Vec<rgb::RGB<u8>> = pixels
-        .iter()
-        .map(|p| rgb::RGB::new(p.r, p.g, p.b))
-        .collect();
-    let labs = simd::batch_srgb_to_oklab_vec(&rgb_pixels);
-
-    let weights = if use_masking {
-        masking::compute_masking_weights_rgba_with_stop(pixels, width, height, stop).at()?
+    let run_lambda = if use_masking {
+        config
+            .viterbi_lambda
+            .unwrap_or(match effective_run_priority {
+                remap::RunPriority::Quality => 0.0,
+                remap::RunPriority::Balanced => 0.01,
+                remap::RunPriority::Compression => 0.02,
+            })
+            * tuning.viterbi_lambda_scale
     } else {
-        vec![1.0f32; pixels.len()]
+        config.viterbi_lambda.unwrap_or(0.0)
+    };
+
+    // Compute OKLab once from RGB channels — shared across masking, dither, viterbi
+    let labs = simd::batch_srgb_rgba_to_oklab_vec(pixels);
+
+    let need_weights = !(quality_first
+        && !needs_metric
+        && effective_config.dither_mode == dither::DitherMode::FloydSteinberg
+        && run_lambda == 0.0);
+    let weights = if need_weights {
+        if use_masking {
+            masking::compute_masking_weights_from_labs_with_stop(&labs, width, height, stop).at()?
+        } else {
+            vec![1.0f32; pixels.len()]
+        }
+    } else {
+        Vec::new()
     };
 
     // Detect alpha mode from the palette: if any entry has alpha between 1-254,
@@ -2302,18 +2548,6 @@ fn remap_rgba_impl(
         dither::dither_image_rgba(pixels, &dither_params, None, stop).at()?
     };
 
-    let run_lambda = if use_masking {
-        config
-            .viterbi_lambda
-            .unwrap_or(match effective_run_priority {
-                remap::RunPriority::Quality => 0.0,
-                remap::RunPriority::Balanced => 0.01,
-                remap::RunPriority::Compression => 0.02,
-            })
-            * tuning.viterbi_lambda_scale
-    } else {
-        config.viterbi_lambda.unwrap_or(0.0)
-    };
     if run_lambda > 0.0 {
         if use_viterbi {
             remap::viterbi_refine_rgba_with_labs(

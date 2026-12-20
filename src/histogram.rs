@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 #[allow(unused_imports)]
 use num_traits::Float;
 
-use crate::oklab::{OKLab, OKLabA, srgb_to_oklab};
+use crate::oklab::{OKLab, OKLabA};
 use crate::{Result, error::check_stop};
 
 /// Pixel-iteration stride between cancellation checks inside histogram
@@ -492,186 +492,6 @@ pub(crate) fn build_histogram_alpha_from_labs(
 /// (alpha == 0) are excluded and flagged separately.
 /// Returns histogram entries as (OKLabA, weight) pairs.
 ///
-/// For images with many duplicate RGBA values (unique < total/4), deduplicates
-/// pixels first to reduce sRGB→OKLab conversions.
-pub(crate) fn build_histogram_alpha(
-    pixels: &[rgb::RGBA<u8>],
-    weights: &[f32],
-    stop: &dyn enough::Stop,
-) -> Result<AlphaHistogram> {
-    assert_eq!(pixels.len(), weights.len());
-
-    // Try RGBA dedup for large images
-    if pixels.len() >= 65_536
-        && let Some(result) = build_histogram_alpha_dedup(pixels, weights, stop).at()?
-    {
-        return Ok(result);
-    }
-
-    build_histogram_alpha_direct(pixels, weights, stop).at()
-}
-
-fn build_histogram_alpha_direct(
-    pixels: &[rgb::RGBA<u8>],
-    weights: &[f32],
-    stop: &dyn enough::Stop,
-) -> Result<AlphaHistogram> {
-    let bits: u32 = 5;
-    let alpha_bits: u32 = 6; // 64 alpha levels
-    let alpha_max = (1u32 << alpha_bits) - 1;
-    let alpha_scale = alpha_max as f32;
-
-    let mut has_transparent = false;
-    let mut buckets: BTreeMap<u64, AlphaHistEntry> = BTreeMap::new();
-
-    for (chunk, weight_chunk) in pixels
-        .chunks(CANCEL_STRIDE)
-        .zip(weights.chunks(CANCEL_STRIDE))
-    {
-        check_stop(stop)?;
-        for (pixel, &weight) in chunk.iter().zip(weight_chunk) {
-            if pixel.a == 0 {
-                has_transparent = true;
-                continue;
-            }
-
-            let lab = srgb_to_oklab(pixel.r, pixel.g, pixel.b);
-            let alpha_f = pixel.a as f32 / 255.0;
-            let color_key = quantize_key(lab, bits);
-            let alpha_bin = ((alpha_f * alpha_scale).round() as u32).min(alpha_max);
-            let key = (color_key as u64) << alpha_bits | alpha_bin as u64;
-
-            let w64 = weight as f64;
-            buckets
-                .entry(key)
-                .and_modify(|e| {
-                    e.l_sum += lab.l as f64 * w64;
-                    e.a_sum += lab.a as f64 * w64;
-                    e.b_sum += lab.b as f64 * w64;
-                    e.alpha_sum += alpha_f as f64 * w64;
-                    e.weight += w64;
-                })
-                .or_insert_with(|| AlphaHistEntry {
-                    l_sum: lab.l as f64 * w64,
-                    a_sum: lab.a as f64 * w64,
-                    b_sum: lab.b as f64 * w64,
-                    alpha_sum: alpha_f as f64 * w64,
-                    weight: w64,
-                });
-        }
-    }
-
-    let entries = buckets
-        .into_values()
-        .map(|e| {
-            if e.weight < 1e-10 {
-                (OKLabA::new(0.0, 0.0, 0.0, 0.0), 0.0)
-            } else {
-                let laba = OKLabA::new(
-                    (e.l_sum / e.weight) as f32,
-                    (e.a_sum / e.weight) as f32,
-                    (e.b_sum / e.weight) as f32,
-                    (e.alpha_sum / e.weight) as f32,
-                );
-                (laba, e.weight as f32)
-            }
-        })
-        .collect();
-
-    Ok((entries, has_transparent))
-}
-
-/// RGBA dedup: aggregate weights by exact RGBA value using BTreeMap.
-fn build_histogram_alpha_dedup(
-    pixels: &[rgb::RGBA<u8>],
-    weights: &[f32],
-    stop: &dyn enough::Stop,
-) -> Result<Option<AlphaHistogram>> {
-    let mut has_transparent = false;
-
-    // Count unique RGBA values and aggregate weights in one pass
-    let mut weight_map: BTreeMap<u32, f32> = BTreeMap::new();
-    for (chunk, weight_chunk) in pixels
-        .chunks(CANCEL_STRIDE)
-        .zip(weights.chunks(CANCEL_STRIDE))
-    {
-        check_stop(stop)?;
-        for (p, &w) in chunk.iter().zip(weight_chunk) {
-            if p.a == 0 {
-                has_transparent = true;
-                continue;
-            }
-            let key =
-                ((p.r as u32) << 24) | ((p.g as u32) << 16) | ((p.b as u32) << 8) | p.a as u32;
-            *weight_map.entry(key).or_default() += w;
-        }
-    }
-
-    // Only proceed with dedup if unique colors are < 1/4 of total opaque pixels
-    let opaque_count = pixels.len() - if has_transparent { 1 } else { 0 };
-    if weight_map.len() >= opaque_count / 4 {
-        return Ok(None);
-    }
-
-    // Build histogram from deduplicated entries
-    let bits: u32 = 5;
-    let alpha_bits: u32 = 6;
-    let alpha_max = (1u32 << alpha_bits) - 1;
-    let alpha_scale = alpha_max as f32;
-
-    let mut buckets: BTreeMap<u64, AlphaHistEntry> = BTreeMap::new();
-
-    for (&rgba_key, &weight) in &weight_map {
-        let r = (rgba_key >> 24) as u8;
-        let g = (rgba_key >> 16) as u8;
-        let b = (rgba_key >> 8) as u8;
-        let a = rgba_key as u8;
-
-        let lab = srgb_to_oklab(r, g, b);
-        let alpha_f = a as f32 / 255.0;
-        let color_key = quantize_key(lab, bits);
-        let alpha_bin = ((alpha_f * alpha_scale).round() as u32).min(alpha_max);
-        let key = (color_key as u64) << alpha_bits | alpha_bin as u64;
-
-        let w64 = weight as f64;
-        buckets
-            .entry(key)
-            .and_modify(|e| {
-                e.l_sum += lab.l as f64 * w64;
-                e.a_sum += lab.a as f64 * w64;
-                e.b_sum += lab.b as f64 * w64;
-                e.alpha_sum += alpha_f as f64 * w64;
-                e.weight += w64;
-            })
-            .or_insert_with(|| AlphaHistEntry {
-                l_sum: lab.l as f64 * w64,
-                a_sum: lab.a as f64 * w64,
-                b_sum: lab.b as f64 * w64,
-                alpha_sum: alpha_f as f64 * w64,
-                weight: w64,
-            });
-    }
-
-    let entries = buckets
-        .into_values()
-        .map(|e| {
-            if e.weight < 1e-10 {
-                (OKLabA::new(0.0, 0.0, 0.0, 0.0), 0.0)
-            } else {
-                let laba = OKLabA::new(
-                    (e.l_sum / e.weight) as f32,
-                    (e.a_sum / e.weight) as f32,
-                    (e.b_sum / e.weight) as f32,
-                    (e.alpha_sum / e.weight) as f32,
-                );
-                (laba, e.weight as f32)
-            }
-        })
-        .collect();
-
-    Ok(Some((entries, has_transparent)))
-}
-
 /// Histogram entry with alpha accumulation.
 #[derive(Debug, Clone)]
 struct AlphaHistEntry {
@@ -753,6 +573,7 @@ pub(crate) fn detect_exact_palette_rgba(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oklab::srgb_to_oklab;
 
     #[test]
     fn single_color_one_bucket() {

@@ -28,6 +28,7 @@ impl Sink for Observer {
                 dither::DitherMode::BlueNoise => "BlueNoise",
                 dither::DitherMode::Linear => "Linear",
                 dither::DitherMode::Ordered => "Ordered",
+                dither::DitherMode::FloydSteinberg => "FloydSteinberg",
             },
             match p.run_priority {
                 remap::RunPriority::Quality => "Quality",
