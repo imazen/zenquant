@@ -4,6 +4,9 @@ use whereat::ResultAtExt;
 use alloc::vec;
 use alloc::vec::Vec;
 
+#[allow(unused_imports)]
+use num_traits::Float;
+
 use crate::blue_noise;
 use crate::metric::MpeAccumulator;
 use crate::oklab::{OKLab, srgb_to_oklab};
@@ -2124,9 +2127,22 @@ fn dither_ordered_fast_rows<
                 let lab = row_labs[x];
                 let ce = cur_err[x];
                 let w_in = if ADAPTIVE { row_w[x] } else { 1.0 };
-                let cur_l = (lab.l + (ce[0] + carry_l) * w_in).clamp(-0.05, 1.05);
-                let cur_a = (lab.a + (ce[1] + carry_a) * w_in).clamp(-0.55, 0.55);
-                let cur_b = (lab.b + (ce[2] + carry_b) * w_in).clamp(-0.55, 0.55);
+                let mut in_l = (ce[0] + carry_l) * w_in;
+                let mut in_a = (ce[1] + carry_a) * w_in;
+                let mut in_b = (ce[2] + carry_b) * w_in;
+                if !ADAPTIVE {
+                    const MAX_IN_ERR_SQ: f32 = 0.0025; // 0.05 OKLab radius
+                    let m2 = in_l * in_l + in_a * in_a + in_b * in_b;
+                    if m2 > MAX_IN_ERR_SQ {
+                        let s = (MAX_IN_ERR_SQ / m2).sqrt();
+                        in_l *= s;
+                        in_a *= s;
+                        in_b *= s;
+                    }
+                }
+                let cur_l = (lab.l + in_l).clamp(-0.05, 1.05);
+                let cur_a = (lab.a + in_a).clamp(-0.55, 0.55);
+                let cur_b = (lab.b + in_b).clamp(-0.55, 0.55);
                 let current = OKLab::new(cur_l, cur_a, cur_b);
 
                 let p = row_px[x];
@@ -2336,9 +2352,29 @@ fn dither_image_ordered_rows_tier(
         for x_step in 0..width {
             let x = if forward { x_step } else { width - 1 - x_step };
             let idx = row_start + x;
-            let current = OKLab::new(cur_row[x][0], cur_row[x][1], cur_row[x][2]);
-
             let p = pixels[idx];
+            let current = if !adaptive {
+                const MAX_IN_ERR_SQ: f32 = 0.0025;
+                let orig =
+                    precomputed_labs.map_or_else(|| srgb_to_oklab(p.r, p.g, p.b), |labs| labs[idx]);
+                let mut in_l = cur_row[x][0] - orig.l;
+                let mut in_a = cur_row[x][1] - orig.a;
+                let mut in_b = cur_row[x][2] - orig.b;
+                let m2 = in_l * in_l + in_a * in_a + in_b * in_b;
+                if m2 > MAX_IN_ERR_SQ {
+                    let s = (MAX_IN_ERR_SQ / m2).sqrt();
+                    in_l *= s;
+                    in_a *= s;
+                    in_b *= s;
+                }
+                OKLab::new(
+                    (orig.l + in_l).clamp(-0.05, 1.05),
+                    (orig.a + in_a).clamp(-0.55, 0.55),
+                    (orig.b + in_b).clamp(-0.55, 0.55),
+                )
+            } else {
+                OKLab::new(cur_row[x][0], cur_row[x][1], cur_row[x][2])
+            };
             let seed = if has_cache || prev_indices.is_some() {
                 palette.nearest_cached(p.r, p.g, p.b)
             } else {
