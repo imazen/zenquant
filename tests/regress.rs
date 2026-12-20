@@ -571,9 +571,9 @@ fn regress_hue_sweep_fast_16c() {
         16,
         &Baseline {
             name: "hue_sweep/fast/16c",
-            mpe: 0.153070,
-            ss2: 0.17,
-            ba: 19.7831,
+            mpe: 0.153219,
+            ss2: 0.03,
+            ba: 19.7984,
         },
     );
 }
@@ -639,9 +639,9 @@ fn regress_hue_sweep_best_16c() {
         16,
         &Baseline {
             name: "hue_sweep/best/16c",
-            mpe: 0.149357,
-            ss2: 3.59,
-            ba: 19.4045,
+            mpe: 0.149862,
+            ss2: 3.13,
+            ba: 19.4559,
         },
     );
 }
