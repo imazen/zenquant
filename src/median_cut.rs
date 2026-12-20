@@ -998,42 +998,63 @@ pub fn refine_against_pixels(
     .at()
 }
 
-/// Fill pre-gathered SoA `NbrBlock`s and separate L1-friendly Voronoi radii
+/// Fill split near/far SoA `Nbr8` blocks and separate L1-friendly Voronoi radii
 /// for all centroids from their neighbor lists.
 fn fill_centroid_nbr_blocks(
     centroids: &[OKLab],
     neighbors: &[[u8; 16]],
     half_min_sep_sq: &mut Vec<f32>,
-    blocks: &mut Vec<crate::palette::NbrBlock>,
+    min_sep8_sq: &mut Vec<f32>,
+    nbr_near: &mut Vec<crate::palette::Nbr8>,
+    nbr_far: &mut Vec<crate::palette::Nbr8>,
 ) {
     let k = centroids.len();
     let count = k.saturating_sub(1).min(16);
     half_min_sep_sq.clear();
     half_min_sep_sq.reserve(k);
-    blocks.clear();
-    blocks.reserve(k);
+    min_sep8_sq.clear();
+    min_sep8_sq.reserve(k);
+    nbr_near.clear();
+    nbr_near.reserve(k);
+    nbr_far.clear();
+    nbr_far.reserve(k);
     for i in 0..k {
         half_min_sep_sq.push(if count > 0 {
             centroids[i].distance_sq(centroids[neighbors[i][0] as usize]) * 0.25
         } else {
             f32::INFINITY
         });
-        let mut blk = crate::palette::NbrBlock {
-            l: [[f32::INFINITY; 8]; 2],
-            a: [[f32::INFINITY; 8]; 2],
-            b: [[f32::INFINITY; 8]; 2],
-            idx: [0u8; 16],
-            count: count as u8,
+        min_sep8_sq.push(if count > 8 {
+            centroids[i].distance_sq(centroids[neighbors[i][8] as usize]) * 0.9999
+        } else {
+            f32::INFINITY
+        });
+        let mut near = crate::palette::Nbr8 {
+            l: [f32::INFINITY; 8],
+            a: [f32::INFINITY; 8],
+            b: [f32::INFINITY; 8],
+        };
+        let mut far = crate::palette::Nbr8 {
+            l: [f32::INFINITY; 8],
+            a: [f32::INFINITY; 8],
+            b: [f32::INFINITY; 8],
         };
         for j in 0..count {
             let ni = neighbors[i][j];
-            blk.idx[j] = ni;
             let e = centroids[ni as usize];
-            blk.l[j >> 3][j & 7] = e.l;
-            blk.a[j >> 3][j & 7] = e.a;
-            blk.b[j >> 3][j & 7] = e.b;
+            if j < 8 {
+                near.l[j] = e.l;
+                near.a[j] = e.a;
+                near.b[j] = e.b;
+            } else {
+                let fk = j - 8;
+                far.l[fk] = e.l;
+                far.a[fk] = e.a;
+                far.b[fk] = e.b;
+            }
         }
-        blocks.push(blk);
+        nbr_near.push(near);
+        nbr_far.push(far);
     }
 }
 
@@ -1043,7 +1064,10 @@ fn refine_rgb_assign_tier(
     token: Token,
     centroids: &[OKLab],
     half_min_sep_sq: &[f32],
-    blocks: &[crate::palette::NbrBlock],
+    min_sep8_sq: &[f32],
+    nbr_near: &[crate::palette::Nbr8],
+    nbr_far: &[crate::palette::Nbr8],
+    neighbors: &[[u8; 16]],
     grid_labs: &[OKLab],
     nn_cache: &mut [u8],
     rebuild_cache: bool,
@@ -1067,7 +1091,10 @@ fn refine_rgb_assign_tier(
                 token,
                 centroids,
                 half_min_sep_sq,
-                blocks,
+                min_sep8_sq,
+                nbr_near,
+                nbr_far,
+                neighbors,
                 *lab,
                 seed,
             )
@@ -1101,7 +1128,10 @@ fn refine_rgb_assign_tier(
                         token,
                         centroids,
                         half_min_sep_sq,
-                        blocks,
+                        min_sep8_sq,
+                        nbr_near,
+                        nbr_far,
+                        neighbors,
                         lab,
                         seed,
                     )
@@ -1113,7 +1143,10 @@ fn refine_rgb_assign_tier(
                     token,
                     centroids,
                     half_min_sep_sq,
-                    blocks,
+                    min_sep8_sq,
+                    nbr_near,
+                    nbr_far,
+                    neighbors,
                     lab,
                     seed,
                 )
@@ -1143,7 +1176,10 @@ fn refine_rgba_assign_tier(
     token: Token,
     centroids: &[OKLab],
     half_min_sep_sq: &[f32],
-    blocks: &[crate::palette::NbrBlock],
+    min_sep8_sq: &[f32],
+    nbr_near: &[crate::palette::Nbr8],
+    nbr_far: &[crate::palette::Nbr8],
+    neighbors: &[[u8; 16]],
     grid_labs: &[OKLab],
     nn_cache: &mut [u8],
     rebuild_cache: bool,
@@ -1167,7 +1203,10 @@ fn refine_rgba_assign_tier(
                 token,
                 centroids,
                 half_min_sep_sq,
-                blocks,
+                min_sep8_sq,
+                nbr_near,
+                nbr_far,
+                neighbors,
                 *lab,
                 seed,
             )
@@ -1205,7 +1244,10 @@ fn refine_rgba_assign_tier(
                         token,
                         centroids,
                         half_min_sep_sq,
-                        blocks,
+                        min_sep8_sq,
+                        nbr_near,
+                        nbr_far,
+                        neighbors,
                         lab,
                         seed,
                     )
@@ -1217,7 +1259,10 @@ fn refine_rgba_assign_tier(
                     token,
                     centroids,
                     half_min_sep_sq,
-                    blocks,
+                    min_sep8_sq,
+                    nbr_near,
+                    nbr_far,
+                    neighbors,
                     lab,
                     seed,
                 )
@@ -1270,8 +1315,17 @@ pub fn refine_against_pixels_from_labs(
     let mut nn_cache = build_centroid_nn_cache(&centroids, &grid_labs);
     let mut neighbors = build_centroid_neighbors(&centroids);
     let mut half_min_sep_sq = Vec::with_capacity(k);
-    let mut blocks = Vec::with_capacity(k);
-    fill_centroid_nbr_blocks(&centroids, &neighbors, &mut half_min_sep_sq, &mut blocks);
+    let mut min_sep8_sq = Vec::with_capacity(k);
+    let mut nbr_near = Vec::with_capacity(k);
+    let mut nbr_far = Vec::with_capacity(k);
+    fill_centroid_nbr_blocks(
+        &centroids,
+        &neighbors,
+        &mut half_min_sep_sq,
+        &mut min_sep8_sq,
+        &mut nbr_near,
+        &mut nbr_far,
+    );
     let mut old_centroids = centroids.clone();
 
     // Per-pixel assignments for triangle-inequality skip on iterations 1+
@@ -1294,7 +1348,14 @@ pub fn refine_against_pixels_from_labs(
         crate::error::check_stop(stop)?;
         if iter > 0 {
             rebuild_neighbors_incremental(&centroids, &old_centroids, &mut neighbors);
-            fill_centroid_nbr_blocks(&centroids, &neighbors, &mut half_min_sep_sq, &mut blocks);
+            fill_centroid_nbr_blocks(
+                &centroids,
+                &neighbors,
+                &mut half_min_sep_sq,
+                &mut min_sep8_sq,
+                &mut nbr_near,
+                &mut nbr_far,
+            );
         }
 
         sums_l.fill(0.0);
@@ -1312,7 +1373,10 @@ pub fn refine_against_pixels_from_labs(
             refine_rgb_assign_tier(
                 &centroids,
                 &half_min_sep_sq,
-                &blocks,
+                &min_sep8_sq,
+                &nbr_near,
+                &nbr_far,
+                &neighbors,
                 &grid_labs,
                 &mut nn_cache,
                 iter > 0,
@@ -1428,8 +1492,17 @@ pub fn refine_against_pixels_rgba_from_labs(
     let mut nn_cache = build_centroid_nn_cache(&centroids, &grid_labs);
     let mut neighbors = build_centroid_neighbors(&centroids);
     let mut half_min_sep_sq = Vec::with_capacity(k);
-    let mut blocks = Vec::with_capacity(k);
-    fill_centroid_nbr_blocks(&centroids, &neighbors, &mut half_min_sep_sq, &mut blocks);
+    let mut min_sep8_sq = Vec::with_capacity(k);
+    let mut nbr_near = Vec::with_capacity(k);
+    let mut nbr_far = Vec::with_capacity(k);
+    fill_centroid_nbr_blocks(
+        &centroids,
+        &neighbors,
+        &mut half_min_sep_sq,
+        &mut min_sep8_sq,
+        &mut nbr_near,
+        &mut nbr_far,
+    );
     let mut old_centroids = centroids.clone();
     let mut assignments = vec![0u8; n];
 
@@ -1447,7 +1520,14 @@ pub fn refine_against_pixels_rgba_from_labs(
         crate::error::check_stop(stop)?;
         if iter > 0 {
             rebuild_neighbors_incremental(&centroids, &old_centroids, &mut neighbors);
-            fill_centroid_nbr_blocks(&centroids, &neighbors, &mut half_min_sep_sq, &mut blocks);
+            fill_centroid_nbr_blocks(
+                &centroids,
+                &neighbors,
+                &mut half_min_sep_sq,
+                &mut min_sep8_sq,
+                &mut nbr_near,
+                &mut nbr_far,
+            );
         }
 
         sums_l.fill(0.0);
@@ -1465,7 +1545,10 @@ pub fn refine_against_pixels_rgba_from_labs(
             refine_rgba_assign_tier(
                 &centroids,
                 &half_min_sep_sq,
-                &blocks,
+                &min_sep8_sq,
+                &nbr_near,
+                &nbr_far,
+                &neighbors,
                 &grid_labs,
                 &mut nn_cache,
                 iter > 0,

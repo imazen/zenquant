@@ -141,6 +141,9 @@ fn viterbi_scanline_with_labs_simd<T: magetypes::simd::backends::F32x8Convert, P
     let mut knn_idx = [0u8; 4];
     let mut knn_dist = [0.0f32; 4];
     let has_cache = palette.has_nn_cache();
+    let entries = palette.entries_oklab();
+    let half_min_sep = palette.half_min_sep_sq();
+    let mut any_multi = false;
 
     for x in 0..n {
         let current_idx = indices[x];
@@ -166,6 +169,22 @@ fn viterbi_scanline_with_labs_simd<T: magetypes::simd::backends::F32x8Convert, P
 
         let max_dist_sq = if w > 0.0 { budget / w } else { f32::INFINITY };
         let lab = labs[x];
+
+        // Exact triangle-inequality early exit around `current_idx`: if no other
+        // palette entry can lie within `max_dist_sq` of `lab`, skip `pixels[x]`,
+        // `nn_cache`, and neighbor blocks completely.
+        let ci = current_idx as usize;
+        let min_sep0_sq = half_min_sep[ci] * (4.0 * 0.9999);
+        if max_dist_sq < min_sep0_sq {
+            let d_curr = lab.distance_sq(entries[ci]);
+            if crate::simd::triangle_prunes(d_curr, max_dist_sq, min_sep0_sq) {
+                candidates[x][0] = current_idx;
+                cand_counts[x] = 1;
+                quality_costs[x][0] = 0.0;
+                continue;
+            }
+        }
+
         let found = if has_cache {
             let (r, g, b) = rgb_of(&pixels[x]);
             let seed = palette.nearest_cached(r, g, b);
@@ -213,7 +232,14 @@ fn viterbi_scanline_with_labs_simd<T: magetypes::simd::backends::F32x8Convert, P
             count += 1;
         }
 
+        if count > 1 {
+            any_multi = true;
+        }
         cand_counts[x] = count as u8;
+    }
+
+    if !any_multi {
+        return;
     }
 
     let k0 = cand_counts[0] as usize;
