@@ -504,26 +504,59 @@ struct AlphaHistEntry {
 
 /// Detect if an RGB image uses at most `max_colors` unique colors.
 /// Returns the exact palette if so, `None` if more colors exist.
-/// Uses early exit — scans until `max_colors + 1` unique colors found.
+/// Uses early exit with a stack-allocated open-addressed table (zero heap
+/// allocations on the common >max_colors rejection path).
 pub(crate) fn detect_exact_palette(
     pixels: &[rgb::RGB<u8>],
     max_colors: usize,
     stop: &dyn enough::Stop,
 ) -> Result<Option<Vec<rgb::RGB<u8>>>> {
-    let mut seen = alloc::collections::BTreeSet::new();
+    // 1024-slot open-addressed table (4 KB, L1d-resident); max_colors <= 256
+    // so load factor never exceeds 25%. 24-bit RGB keys never equal u32::MAX.
+    const TABLE_BITS: u32 = 10;
+    const TABLE_LEN: usize = 1 << TABLE_BITS;
+    const TABLE_MASK: usize = TABLE_LEN - 1;
+    const EMPTY: u32 = u32::MAX;
+
+    let mut table = [EMPTY; TABLE_LEN];
+    let mut unique = [0u32; 256];
+    let mut count = 0usize;
+    let mut last_key = EMPTY;
+
     for chunk in pixels.chunks(CANCEL_STRIDE) {
         check_stop(stop)?;
         for p in chunk {
             let key = (p.r as u32) << 16 | (p.g as u32) << 8 | p.b as u32;
-            seen.insert(key);
-            if seen.len() > max_colors {
-                return Ok(None);
+            if key == last_key {
+                continue;
+            }
+            last_key = key;
+            let mut slot = ((key.wrapping_mul(0x9E37_79B1)) >> (32 - TABLE_BITS)) as usize;
+            loop {
+                let entry = table[slot];
+                if entry == key {
+                    break;
+                }
+                if entry == EMPTY {
+                    if count >= max_colors {
+                        return Ok(None);
+                    }
+                    table[slot] = key;
+                    unique[count] = key;
+                    count += 1;
+                    break;
+                }
+                slot = (slot + 1) & TABLE_MASK;
             }
         }
     }
+
+    let slice = &mut unique[..count];
+    slice.sort_unstable();
     Ok(Some(
-        seen.into_iter()
-            .map(|k| rgb::RGB {
+        slice
+            .iter()
+            .map(|&k| rgb::RGB {
                 r: (k >> 16) as u8,
                 g: (k >> 8) as u8,
                 b: k as u8,
@@ -539,28 +572,60 @@ pub(crate) fn detect_exact_palette_rgba(
     max_colors: usize,
     stop: &dyn enough::Stop,
 ) -> Result<Option<RgbaExactPalette>> {
-    let mut seen = alloc::collections::BTreeSet::new();
+    // Non-transparent keys always have low byte `a != 0`, so 0 is an exact empty sentinel.
+    const TABLE_BITS: u32 = 10;
+    const TABLE_LEN: usize = 1 << TABLE_BITS;
+    const TABLE_MASK: usize = TABLE_LEN - 1;
+    const EMPTY: u32 = 0;
+
+    let mut table = [EMPTY; TABLE_LEN];
+    let mut unique = [0u32; 256];
+    let mut count = 0usize;
     let mut has_transparent = false;
+    let mut last_key = EMPTY;
+
     for chunk in pixels.chunks(CANCEL_STRIDE) {
         check_stop(stop)?;
         for p in chunk {
             if p.a == 0 {
-                has_transparent = true;
-                if seen.len() + 1 > max_colors {
-                    return Ok(None);
+                if !has_transparent {
+                    has_transparent = true;
+                    if count + 1 > max_colors {
+                        return Ok(None);
+                    }
                 }
                 continue; // All transparent pixels share the one reserved slot.
             }
             let key = (p.r as u32) << 24 | (p.g as u32) << 16 | (p.b as u32) << 8 | p.a as u32;
-            seen.insert(key);
-            if seen.len() + usize::from(has_transparent) > max_colors {
-                return Ok(None);
+            if key == last_key {
+                continue;
+            }
+            last_key = key;
+            let mut slot = ((key.wrapping_mul(0x9E37_79B1)) >> (32 - TABLE_BITS)) as usize;
+            loop {
+                let entry = table[slot];
+                if entry == key {
+                    break;
+                }
+                if entry == EMPTY {
+                    if count + 1 + usize::from(has_transparent) > max_colors {
+                        return Ok(None);
+                    }
+                    table[slot] = key;
+                    unique[count] = key;
+                    count += 1;
+                    break;
+                }
+                slot = (slot + 1) & TABLE_MASK;
             }
         }
     }
-    let colors = seen
-        .into_iter()
-        .map(|k| rgb::RGBA {
+
+    let slice = &mut unique[..count];
+    slice.sort_unstable();
+    let colors = slice
+        .iter()
+        .map(|&k| rgb::RGBA {
             r: (k >> 24) as u8,
             g: (k >> 16) as u8,
             b: (k >> 8) as u8,
