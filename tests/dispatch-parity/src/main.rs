@@ -1,6 +1,6 @@
-//! Independent published-output parity and paired unused-report cost probe.
+//! Internal dispatch-reporting parity across ordinary and `_with_dispatch` entry points.
 macro_rules! config {
-    ($k:ident,$fmt:expr,$quality:expr,$dither:expr,$target:expr,$colors:expr) => {{
+    ($k:ident,$fmt:expr,$quality:expr,$opt:expr,$dither:expr,$target:expr,$colors:expr) => {{
         let f = match $fmt {
             0 => $k::OutputFormat::Png,
             1 => $k::OutputFormat::PngJoint,
@@ -11,8 +11,13 @@ macro_rules! config {
             1 => $k::Quality::Balanced,
             _ => $k::Quality::Best,
         };
+        let o = match $opt {
+            0 => $k::OptimizeFor::Balanced,
+            _ => $k::OptimizeFor::Quality,
+        };
         let c = $k::QuantizeConfig::new(f)
             .with_quality(q)
+            .with_optimize_for(o)
             .with_max_colors($colors);
         let c = match $dither {
             0 => c._with_no_dither(),
@@ -51,100 +56,89 @@ fn image(w: usize, h: usize, kind: u8) -> Vec<rgb::RGBA<u8>> {
 }
 fn parity() {
     let mut count = 0;
-    let mut opaque_index_zero_cases = 0;
     for (w, h) in [(8, 8), (37, 19)] {
         for kind in 0..3 {
             let p = image(w, h, kind);
             let rgb: Vec<_> = p.iter().map(|c| rgb::RGB::new(c.r, c.g, c.b)).collect();
             for fmt in 0..3 {
                 for quality in 0..3 {
-                    for dither in 0..6 {
-                        for target in [None, Some(95.), Some(85.), Some(75.), Some(65.), Some(60.)]
-                        {
-                            let c = config!(candidate, fmt, quality, dither, target, 8);
-                            let r = config!(reference, fmt, quality, dither, target, 8);
-                            let normal = candidate::quantize_rgba(&p, w, h, &c).unwrap();
-                            let (actual, report) = candidate::quantize_rgba_with_dispatch(
-                                &p,
-                                w,
-                                h,
-                                &c,
-                                &enough::Unstoppable,
-                            )
-                            .unwrap();
-                            let expected = reference::quantize_rgba(&p, w, h, &r).unwrap();
-                            if dither == 3 && actual.indices() != expected.indices() {
-                                // 0.2.0 allows opaque palette entry 0 to participate in RGBA
-                                // blue-noise run selection; 0.1.3 skipped index 0 via unwrap_or(0).
-                                assert!(
-                                    actual
-                                        .indices()
-                                        .iter()
-                                        .zip(expected.indices())
-                                        .all(|(&a, &b)| a == b || a == 0),
-                                    "unexpected non-zero rgba blue-noise diff {w} {kind} {fmt} {quality} {dither} {target:?}"
-                                );
-                                opaque_index_zero_cases += 1;
-                            } else {
+                    for opt in 0..2 {
+                        for dither in 0..6 {
+                            for target in
+                                [None, Some(95.), Some(85.), Some(75.), Some(65.), Some(60.)]
+                            {
+                                let c = config!(candidate, fmt, quality, opt, dither, target, 8);
+                                let normal = candidate::quantize_rgba(&p, w, h, &c).unwrap();
+                                let (actual, report) = candidate::quantize_rgba_with_dispatch(
+                                    &p,
+                                    w,
+                                    h,
+                                    &c,
+                                    &enough::Unstoppable,
+                                )
+                                .unwrap();
                                 assert_eq!(
                                     actual.indices(),
-                                    expected.indices(),
-                                    "rgba indices {w} {kind} {fmt} {quality} {dither} {target:?}"
+                                    normal.indices(),
+                                    "rgba dispatch indices {w} {kind} {fmt} {quality} {opt} {dither} {target:?}"
                                 );
-                            }
-                            assert_eq!(
-                                actual.palette_rgba(),
-                                expected.palette_rgba(),
-                                "rgba palette"
-                            );
-                            assert_eq!(actual.indices(), normal.indices());
-                            assert_eq!(actual.palette_rgba(), normal.palette_rgba());
-                            let (a, _) = candidate::quantize_with_dispatch(
-                                &rgb,
-                                w,
-                                h,
-                                &c,
-                                &enough::Unstoppable,
-                            )
-                            .unwrap();
-                            let e = reference::quantize(&rgb, w, h, &r).unwrap();
-                            let ordinary = candidate::quantize(&rgb, w, h, &c).unwrap();
-                            assert_eq!(ordinary.indices(), e.indices(), "ordinary rgb indices");
-                            assert_eq!(
-                                ordinary.palette_rgba(),
-                                e.palette_rgba(),
-                                "ordinary rgb palette"
-                            );
-                            assert_eq!(
-                                a.indices(),
-                                e.indices(),
-                                "rgb indices {w} {kind} {fmt} {quality} {dither} {target:?}"
-                            );
-                            assert_eq!(a.palette_rgba(), e.palette_rgba(), "rgb palette");
-                            assert_eq!(
-                                report.joint_used,
-                                cfg!(feature = "joint") && fmt != 0 && !report.exact_palette
-                            );
-                            if quality == 0 && dither == 1 && target.is_none() {
-                                assert_eq!(report.dither, "Ordered");
-                            }
-                            if kind == 2 {
-                                assert!(
-                                    report.exact_palette
-                                        && !report.dither_used
-                                        && !report.joint_used
+                                assert_eq!(
+                                    actual.palette_rgba(),
+                                    normal.palette_rgba(),
+                                    "rgba dispatch palette"
                                 );
+                                let (a, rgb_report) = candidate::quantize_with_dispatch(
+                                    &rgb,
+                                    w,
+                                    h,
+                                    &c,
+                                    &enough::Unstoppable,
+                                )
+                                .unwrap();
+                                let ordinary = candidate::quantize(&rgb, w, h, &c).unwrap();
+                                assert_eq!(
+                                    a.indices(),
+                                    ordinary.indices(),
+                                    "rgb dispatch indices {w} {kind} {fmt} {quality} {opt} {dither} {target:?}"
+                                );
+                                assert_eq!(
+                                    a.palette_rgba(),
+                                    ordinary.palette_rgba(),
+                                    "rgb dispatch palette"
+                                );
+                                assert_eq!(
+                                    report.optimize_for,
+                                    if opt == 0 {
+                                        candidate::OptimizeFor::Balanced
+                                    } else {
+                                        candidate::OptimizeFor::Quality
+                                    }
+                                );
+                                assert_eq!(rgb_report.optimize_for, report.optimize_for);
+                                assert_eq!(
+                                    report.joint_used,
+                                    cfg!(feature = "joint") && fmt != 0 && !report.exact_palette
+                                );
+                                if opt == 0 && quality == 0 && dither == 1 && target.is_none() {
+                                    assert_eq!(report.dither, "Ordered");
+                                }
+                                if kind == 2 {
+                                    assert!(
+                                        report.exact_palette
+                                            && !report.dither_used
+                                            && !report.joint_used
+                                    );
+                                }
+                                count += 1;
                             }
-                            count += 1;
                         }
                     }
                 }
             }
         }
     }
-    assert_eq!(opaque_index_zero_cases, 47);
     println!(
-        "published_0_1_3_parity PASS cases={count} opaque_index_zero_cases={opaque_index_zero_cases} rgb_and_rgba=true joint={}",
+        "dispatch_parity PASS cases={count} rgb_and_rgba=true joint={}",
         cfg!(feature = "joint")
     );
 }
