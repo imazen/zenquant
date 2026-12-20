@@ -664,7 +664,7 @@ macro_rules! quantize_body {
             let centroids = simd::batch_srgb_to_oklab_vec(&exact_colors);
             let pal =
                 palette::Palette::from_centroids_sorted(centroids, false, tuning.sort_strategy);
-            let mut indices = dither::simple_remap($pixels, &pal, $stop).at().at_str("map exact RGB palette")?;
+            let mut indices = dither::exact_remap_rgb($pixels, &pal, $stop).at().at_str("map exact RGB palette")?;
             let pal = if tuning.gif_frequency_reorder {
                 palette::reorder_by_frequency(&pal, &mut indices)
             } else {
@@ -946,13 +946,15 @@ macro_rules! quantize_rgba_body {
                 )
             };
             let transparent_idx = pal.transparent_index().unwrap_or(0);
-            let mut indices = if tuning.alpha_mode == AlphaMode::Full {
-                dither::simple_remap_rgba_alpha($pixels, &pal, transparent_idx, $stop)
-                    .at().at_str("map exact RGBA palette")?
-            } else {
-                dither::simple_remap_rgba($pixels, &pal, transparent_idx, $stop)
-                    .at().at_str("map exact RGBA palette")?
-            };
+            let mut indices = dither::exact_remap_rgba(
+                $pixels,
+                &pal,
+                transparent_idx,
+                tuning.alpha_mode == AlphaMode::Full,
+                $stop,
+            )
+            .at()
+            .at_str("map exact RGBA palette")?;
             let pal = if tuning.gif_frequency_reorder {
                 palette::reorder_by_frequency(&pal, &mut indices)
             } else {
@@ -1059,9 +1061,10 @@ macro_rules! quantize_rgba_body {
                         .at_str("split and refine alpha palette")?;
 
                 if kmeans_iters > 0 {
-                    centroids = median_cut::refine_against_pixels_alpha(
+                    centroids = median_cut::refine_against_pixels_alpha_from_labs(
                         centroids,
                         $pixels,
+                        &labs,
                         &weights,
                         kmeans_iters,
                         $config.kmeans_sample_cap,
@@ -2133,9 +2136,10 @@ pub fn build_palette_rgba_with_stop(
                 )
                 .at()?;
             } else {
-                centroids = median_cut::refine_against_pixels_alpha(
+                centroids = median_cut::refine_against_pixels_alpha_from_labs(
                     centroids,
                     &all_pixels,
+                    &all_labs,
                     &all_weights,
                     kmeans_iters,
                     config.kmeans_sample_cap,

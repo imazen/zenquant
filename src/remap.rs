@@ -141,6 +141,7 @@ fn viterbi_scanline_with_labs_simd<T: magetypes::simd::backends::F32x8Convert, P
     let mut knn_idx = [0u8; 4];
     let mut knn_dist = [0.0f32; 4];
     let has_cache = palette.has_nn_cache();
+    let mut any_multi = false;
 
     for x in 0..n {
         let current_idx = indices[x];
@@ -213,7 +214,14 @@ fn viterbi_scanline_with_labs_simd<T: magetypes::simd::backends::F32x8Convert, P
             count += 1;
         }
 
+        if count > 1 {
+            any_multi = true;
+        }
         cand_counts[x] = count as u8;
+    }
+
+    if !any_multi {
+        return;
     }
 
     let k0 = cand_counts[0] as usize;

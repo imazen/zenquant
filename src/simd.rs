@@ -664,6 +664,18 @@ fn palette_nearest_generic<T: F32x8Convert, const RELAXED_FUSES: bool>(
     best_idx as u8
 }
 
+/// Exact full-palette SIMD nearest-neighbor search using an already-hoisted
+/// `#[archmage::attune]` token (avoids per-pixel runtime dispatch when the
+/// caller does not have an `nn_cache`).
+#[inline(always)]
+pub(crate) fn palette_nearest_with_token<T: F32x8Convert>(
+    token: T,
+    pal: &PaletteSimd,
+    color: OKLab,
+) -> u8 {
+    palette_nearest_generic::<_, false>(token, pal, color)
+}
+
 // ============================================================================
 // SIMD seeded neighbor searches (called inside hoisted #[archmage::attune] loops)
 // ============================================================================
@@ -754,15 +766,16 @@ pub(crate) fn nearest_seeded_simd<T: F32x8Convert>(
 }
 
 /// SIMD two-seed nearest-neighbor search returning `(best_idx, best_dist_sq)`.
-/// Checks exact Voronoi balls on both seeds before scanning pre-gathered
-/// 2×`f32x8` neighbor blocks.
+///
+/// Checks the exact Voronoi ball on `seed1` BEFORE computing the secondary
+/// OKLab-cache seed, saving the float-to-int OKLab cache lookup on every
+/// Voronoi-hit pixel.
 #[inline(always)]
-pub(crate) fn nearest_seeded_2_simd<T: F32x8Convert>(
+pub(crate) fn nearest_seeded_oklab_fallback_simd<T: F32x8Convert>(
     token: T,
     palette: &crate::palette::Palette,
     color: OKLab,
     seed1: u8,
-    seed2: u8,
 ) -> (u8, f32) {
     let entries = palette.entries_oklab();
     let half_min_sep = palette.half_min_sep_sq();
@@ -772,6 +785,9 @@ pub(crate) fn nearest_seeded_2_simd<T: F32x8Convert>(
     if best_dist < half_min_sep[s1] {
         return (best_idx, best_dist);
     }
+
+    let seed2 = palette.nearest_cached_oklab(color);
+    let blocks = palette.nbr_blocks();
 
     if seed2 != seed1 {
         let s2 = seed2 as usize;
@@ -783,17 +799,10 @@ pub(crate) fn nearest_seeded_2_simd<T: F32x8Convert>(
             best_dist = d2;
             best_idx = seed2;
         }
-        let blocks = palette.nbr_blocks();
         update_best_from_block(token, &blocks[s1], color, &mut best_idx, &mut best_dist);
         update_best_from_block(token, &blocks[s2], color, &mut best_idx, &mut best_dist);
     } else {
-        update_best_from_block(
-            token,
-            &palette.nbr_blocks()[s1],
-            color,
-            &mut best_idx,
-            &mut best_dist,
-        );
+        update_best_from_block(token, &blocks[s1], color, &mut best_idx, &mut best_dist);
     }
 
     (best_idx, best_dist)
@@ -801,9 +810,6 @@ pub(crate) fn nearest_seeded_2_simd<T: F32x8Convert>(
 
 /// SIMD seeded top-4 search returning both indices and squared distances,
 /// pruning any neighbor whose distance strictly exceeds `max_dist_sq`.
-///
-/// Uses a Voronoi radius early exit and a SIMD bitmask to skip rejected lanes,
-/// with 4 register-allocated slots instead of a stack insertion-sort loop.
 #[inline(always)]
 pub(crate) fn k_nearest_seeded_dists_simd<T: F32x8Convert>(
     token: T,
@@ -914,6 +920,550 @@ pub(crate) fn k_nearest_seeded_dists_simd<T: F32x8Convert>(
         *od = d;
     }
     filled
+}
+
+/// 8-wide AoSoA chunk of 4D OKLabA centroids (128 bytes = 2 cache lines),
+/// used by 4D MacQueen k-means in `median_cut`.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub(crate) struct AlphaChunk {
+    pub(crate) l: [f32; 8],
+    pub(crate) a: [f32; 8],
+    pub(crate) b: [f32; 8],
+    pub(crate) alpha: [f32; 8],
+}
+
+/// 8-wide AoSoA slab of semi-transparent 4D OKLabA palette entries sorted by ascending alpha.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub(crate) struct AlphaSlabChunk {
+    pub(crate) l: [f32; 8],
+    pub(crate) a: [f32; 8],
+    pub(crate) b: [f32; 8],
+    pub(crate) alpha: [f32; 8],
+    pub(crate) min_alpha: f32,
+    pub(crate) max_alpha: f32,
+    pub(crate) orig_idx: [u8; 8],
+}
+
+/// 8-wide AoSoA slab of opaque (`alpha == 1.0`) palette entries sorted by ascending `l`.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub(crate) struct OpaqueSlabChunk {
+    pub(crate) l: [f32; 8],
+    pub(crate) a: [f32; 8],
+    pub(crate) b: [f32; 8],
+    pub(crate) min_l: f32,
+    pub(crate) max_l: f32,
+    pub(crate) orig_idx: [u8; 8],
+}
+
+/// 4D OKLabA palette split into alpha-sorted semi-transparent slabs and
+/// luminance-sorted opaque slabs for 100%-exact outward-pruning SIMD search.
+///
+/// For any non-negative query alpha:
+/// - Semi-transparent entries (`alpha < 1.0`) are sorted by `(alpha, orig_idx)`:
+///   `OKLabA::distance_sq >= (qal - cal)²`, pruning distant alpha slabs.
+/// - Opaque entries (`alpha == 1.0`) are sorted by `(l, orig_idx)`:
+///   `OKLabA::distance_sq >= (ql - cl)² * ((qal + 1) * 0.5) + (qal - 1)²`,
+///   pruning distant luminance slabs (and skipping all opaque slabs in one
+///   compare whenever `(qal - 1)² > best_dist`).
+///
+/// Unused lanes are padded with `l = f32::INFINITY` (and `alpha = f32::INFINITY`
+/// in semi slabs) so their distance is always `+inf` for any finite query.
+#[derive(Debug, Clone)]
+pub(crate) struct PaletteSimdAlpha {
+    semi_chunks: Vec<AlphaSlabChunk>,
+    semi_alpha_to_chunk: [u8; 256],
+    opaque_chunks: Vec<OpaqueSlabChunk>,
+    opaque_l_to_chunk: [u8; 256],
+    start: usize,
+}
+
+impl PaletteSimdAlpha {
+    fn from_entries(items: Vec<(u8, OKLab, f32)>, start: usize) -> Self {
+        let mut semi_items = Vec::new();
+        let mut opaque_items = Vec::new();
+        for (idx, lab, alpha) in items {
+            if alpha == 1.0 {
+                opaque_items.push((idx, lab));
+            } else {
+                semi_items.push((idx, lab, alpha));
+            }
+        }
+
+        semi_items.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+        opaque_items.sort_by(|a, b| a.1.l.total_cmp(&b.1.l).then_with(|| a.0.cmp(&b.0)));
+
+        let mut semi_chunks = Vec::with_capacity(semi_items.len().div_ceil(8));
+        for slice in semi_items.chunks(8) {
+            let mut chunk = AlphaSlabChunk {
+                l: [f32::INFINITY; 8],
+                a: [0.0; 8],
+                b: [0.0; 8],
+                alpha: [f32::INFINITY; 8],
+                min_alpha: slice[0].2,
+                max_alpha: slice[slice.len() - 1].2,
+                orig_idx: [u8::MAX; 8],
+            };
+            for (lane, &(orig_idx, lab, alpha)) in slice.iter().enumerate() {
+                chunk.l[lane] = lab.l;
+                chunk.a[lane] = lab.a;
+                chunk.b[lane] = lab.b;
+                chunk.alpha[lane] = alpha;
+                chunk.orig_idx[lane] = orig_idx;
+            }
+            semi_chunks.push(chunk);
+        }
+
+        let mut semi_alpha_to_chunk = [0u8; 256];
+        if !semi_chunks.is_empty() {
+            for (bin, slot) in semi_alpha_to_chunk.iter_mut().enumerate() {
+                let target = bin as f32 / 255.0;
+                let mut best_c = 0usize;
+                let mut best_gap = f32::INFINITY;
+                let mut best_mid_diff = f32::INFINITY;
+                for (ci, c) in semi_chunks.iter().enumerate() {
+                    let gap = if target < c.min_alpha {
+                        c.min_alpha - target
+                    } else if target > c.max_alpha {
+                        target - c.max_alpha
+                    } else {
+                        0.0
+                    };
+                    let mid_diff = (0.5 * (c.min_alpha + c.max_alpha) - target).abs();
+                    if gap < best_gap || (gap == best_gap && mid_diff < best_mid_diff) {
+                        best_gap = gap;
+                        best_mid_diff = mid_diff;
+                        best_c = ci;
+                    }
+                }
+                *slot = best_c as u8;
+            }
+        }
+
+        let mut opaque_chunks = Vec::with_capacity(opaque_items.len().div_ceil(8));
+        for slice in opaque_items.chunks(8) {
+            let mut chunk = OpaqueSlabChunk {
+                l: [f32::INFINITY; 8],
+                a: [0.0; 8],
+                b: [0.0; 8],
+                min_l: slice[0].1.l,
+                max_l: slice[slice.len() - 1].1.l,
+                orig_idx: [u8::MAX; 8],
+            };
+            for (lane, &(orig_idx, lab)) in slice.iter().enumerate() {
+                chunk.l[lane] = lab.l;
+                chunk.a[lane] = lab.a;
+                chunk.b[lane] = lab.b;
+                chunk.orig_idx[lane] = orig_idx;
+            }
+            opaque_chunks.push(chunk);
+        }
+
+        let mut opaque_l_to_chunk = [0u8; 256];
+        if !opaque_chunks.is_empty() {
+            for (bin, slot) in opaque_l_to_chunk.iter_mut().enumerate() {
+                let target = bin as f32 / 255.0;
+                let mut best_c = 0usize;
+                let mut best_gap = f32::INFINITY;
+                let mut best_mid_diff = f32::INFINITY;
+                for (ci, c) in opaque_chunks.iter().enumerate() {
+                    let gap = if target < c.min_l {
+                        c.min_l - target
+                    } else if target > c.max_l {
+                        target - c.max_l
+                    } else {
+                        0.0
+                    };
+                    let mid_diff = (0.5 * (c.min_l + c.max_l) - target).abs();
+                    if gap < best_gap || (gap == best_gap && mid_diff < best_mid_diff) {
+                        best_gap = gap;
+                        best_mid_diff = mid_diff;
+                        best_c = ci;
+                    }
+                }
+                *slot = best_c as u8;
+            }
+        }
+
+        Self {
+            semi_chunks,
+            semi_alpha_to_chunk,
+            opaque_chunks,
+            opaque_l_to_chunk,
+            start,
+        }
+    }
+
+    pub(crate) fn from_palette(palette: &crate::palette::Palette) -> Self {
+        let entries_lab = palette.entries_oklab();
+        let entries_rgba = palette.entries_rgba();
+        let start = usize::from(palette.transparent_index().is_some());
+        let visible = entries_lab.len().saturating_sub(start);
+        let mut items = Vec::with_capacity(visible);
+        for i in 0..visible {
+            let idx = start + i;
+            items.push((
+                idx as u8,
+                entries_lab[idx],
+                entries_rgba[idx][3] as f32 / 255.0,
+            ));
+        }
+        Self::from_entries(items, start)
+    }
+
+    pub(crate) fn from_oklaba_slice(entries: &[crate::oklab::OKLabA]) -> Self {
+        let mut items = Vec::with_capacity(entries.len());
+        for (i, e) in entries.iter().enumerate() {
+            items.push((i as u8, e.lab, e.alpha));
+        }
+        Self::from_entries(items, 0)
+    }
+}
+
+/// Update `(best_d, best_idx)` from a chunk's 8 lane distances preserving
+/// exact lowest-original-index tie-breaking.
+#[inline(always)]
+fn update_best_from_dist8<T: F32x8Convert>(
+    token: T,
+    dist: f32x8<T>,
+    orig_idx: &[u8; 8],
+    best_d: &mut f32,
+    best_idx: &mut u8,
+) {
+    let m = dist.reduce_min();
+    if m <= *best_d {
+        let mut mask = dist
+            .simd_eq(f32x8::splat_t(token, m))
+            .bitcast_to_i32()
+            .bitmask();
+        if m < *best_d {
+            *best_d = m;
+            let mut winner = u8::MAX;
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                winner = winner.min(orig_idx[lane]);
+            }
+            *best_idx = winner;
+        } else {
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                *best_idx = (*best_idx).min(orig_idx[lane]);
+            }
+        }
+    }
+}
+
+/// Evaluate one 8-wide semi-transparent 4D OKLabA slab.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn update_best_alpha_chunk<T: F32x8Convert>(
+    token: T,
+    c: &AlphaSlabChunk,
+    ql: f32x8<T>,
+    qa: f32x8<T>,
+    qb: f32x8<T>,
+    qal: f32x8<T>,
+    half: f32x8<T>,
+    best_d: &mut f32,
+    best_idx: &mut u8,
+) {
+    let dl = ql - f32x8::load_t(token, &c.l);
+    let da = qa - f32x8::load_t(token, &c.a);
+    let db = qb - f32x8::load_t(token, &c.b);
+    let cal = f32x8::load_t(token, &c.alpha);
+    let dal = qal - cal;
+    let dist = (dl * dl + da * da + db * db) * ((qal + cal) * half) + dal * dal;
+    update_best_from_dist8(token, dist, &c.orig_idx, best_d, best_idx);
+}
+
+/// Evaluate one 8-wide opaque (`alpha == 1.0`) slab with hoisted `avg` and `alpha_term`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn update_best_opaque_chunk<T: F32x8Convert>(
+    token: T,
+    c: &OpaqueSlabChunk,
+    ql: f32x8<T>,
+    qa: f32x8<T>,
+    qb: f32x8<T>,
+    avg_v: f32x8<T>,
+    alpha_term_v: f32x8<T>,
+    best_d: &mut f32,
+    best_idx: &mut u8,
+) {
+    let dl = ql - f32x8::load_t(token, &c.l);
+    let da = qa - f32x8::load_t(token, &c.a);
+    let db = qb - f32x8::load_t(token, &c.b);
+    let dist = (dl * dl + da * da + db * db) * avg_v + alpha_term_v;
+    update_best_from_dist8(token, dist, &c.orig_idx, best_d, best_idx);
+}
+
+/// Search luminance-sorted opaque slabs outward from `color.l` using exact
+/// lower bound `(l_gap)² * avg + (alpha - 1)² > best_d`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn search_opaque_slabs<T: F32x8Convert>(
+    token: T,
+    pal: &PaletteSimdAlpha,
+    color: OKLab,
+    alpha: f32,
+    ql: f32x8<T>,
+    qa: f32x8<T>,
+    qb: f32x8<T>,
+    best_d: &mut f32,
+    best_idx: &mut u8,
+) {
+    let n = pal.opaque_chunks.len();
+    if n == 0 {
+        return;
+    }
+    let dal = alpha - 1.0;
+    let alpha_term = dal * dal;
+    if alpha_term > *best_d {
+        return;
+    }
+    let avg = (alpha + 1.0) * 0.5;
+    let avg_v = f32x8::splat_t(token, avg);
+    let alpha_term_v = f32x8::splat_t(token, alpha_term);
+
+    let l_bin = ((color.l.clamp(0.0, 1.0) * 255.0) + 0.5) as usize;
+    let c0 = pal.opaque_l_to_chunk[l_bin.min(255)] as usize;
+
+    update_best_opaque_chunk(
+        token,
+        &pal.opaque_chunks[c0],
+        ql,
+        qa,
+        qb,
+        avg_v,
+        alpha_term_v,
+        best_d,
+        best_idx,
+    );
+
+    let mut lo = c0;
+    let mut hi = c0 + 1;
+    let mut lo_active = lo > 0;
+    let mut hi_active = hi < n;
+    while lo_active || hi_active {
+        if lo_active {
+            lo -= 1;
+            let c = &pal.opaque_chunks[lo];
+            let gap = color.l - c.max_l;
+            if gap > 0.0 && (gap * gap) * avg + alpha_term > *best_d {
+                lo_active = false;
+            } else {
+                update_best_opaque_chunk(
+                    token,
+                    c,
+                    ql,
+                    qa,
+                    qb,
+                    avg_v,
+                    alpha_term_v,
+                    best_d,
+                    best_idx,
+                );
+                lo_active = lo > 0;
+            }
+        }
+        if hi_active {
+            let c = &pal.opaque_chunks[hi];
+            let gap = c.min_l - color.l;
+            if gap > 0.0 && (gap * gap) * avg + alpha_term > *best_d {
+                hi_active = false;
+            } else {
+                update_best_opaque_chunk(
+                    token,
+                    c,
+                    ql,
+                    qa,
+                    qb,
+                    avg_v,
+                    alpha_term_v,
+                    best_d,
+                    best_idx,
+                );
+                hi += 1;
+                hi_active = hi < n;
+            }
+        }
+    }
+}
+
+/// Search alpha-sorted semi-transparent slabs outward from `alpha`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn search_semi_slabs<T: F32x8Convert>(
+    token: T,
+    pal: &PaletteSimdAlpha,
+    alpha: f32,
+    ql: f32x8<T>,
+    qa: f32x8<T>,
+    qb: f32x8<T>,
+    qal: f32x8<T>,
+    half: f32x8<T>,
+    best_d: &mut f32,
+    best_idx: &mut u8,
+) {
+    let n = pal.semi_chunks.len();
+    if n == 0 {
+        return;
+    }
+
+    let bin = ((alpha.clamp(0.0, 1.0) * 255.0) + 0.5) as usize;
+    let c0 = pal.semi_alpha_to_chunk[bin.min(255)] as usize;
+
+    // For opaque queries (alpha >= 1.0), c0 is always n - 1 and may already be
+    // pruned immediately if `(alpha - max_alpha)^2 > best_d`.
+    let first = &pal.semi_chunks[c0];
+    let first_gap = if alpha > first.max_alpha {
+        alpha - first.max_alpha
+    } else if alpha < first.min_alpha {
+        first.min_alpha - alpha
+    } else {
+        0.0
+    };
+    if first_gap > 0.0 && first_gap * first_gap > *best_d {
+        return;
+    }
+
+    update_best_alpha_chunk(token, first, ql, qa, qb, qal, half, best_d, best_idx);
+
+    let mut lo = c0;
+    let mut hi = c0 + 1;
+    let mut lo_active = lo > 0;
+    let mut hi_active = hi < n;
+    while lo_active || hi_active {
+        if lo_active {
+            lo -= 1;
+            let c = &pal.semi_chunks[lo];
+            let gap = alpha - c.max_alpha;
+            if gap > 0.0 && gap * gap > *best_d {
+                lo_active = false;
+            } else {
+                update_best_alpha_chunk(token, c, ql, qa, qb, qal, half, best_d, best_idx);
+                lo_active = lo > 0;
+            }
+        }
+        if hi_active {
+            let c = &pal.semi_chunks[hi];
+            let gap = c.min_alpha - alpha;
+            if gap > 0.0 && gap * gap > *best_d {
+                hi_active = false;
+            } else {
+                update_best_alpha_chunk(token, c, ql, qa, qb, qal, half, best_d, best_idx);
+                hi += 1;
+                hi_active = hi < n;
+            }
+        }
+    }
+}
+
+/// Exact SIMD 4D OKLabA nearest-neighbor search (called inside hoisted
+/// `#[archmage::attune]` loops). Matches `Palette::nearest_with_alpha` and
+/// `OKLabA::distance_sq` arithmetic and lowest-index tie-breaking bit-for-bit.
+#[inline(always)]
+pub(crate) fn nearest_alpha_simd<T: F32x8Convert>(
+    token: T,
+    pal: &PaletteSimdAlpha,
+    color: OKLab,
+    alpha: f32,
+) -> u8 {
+    if pal.semi_chunks.is_empty() && pal.opaque_chunks.is_empty() {
+        return pal.start as u8;
+    }
+
+    let ql = f32x8::splat_t(token, color.l);
+    let qa = f32x8::splat_t(token, color.a);
+    let qb = f32x8::splat_t(token, color.b);
+    let qal = f32x8::splat_t(token, alpha);
+    let half = f32x8::splat_t(token, 0.5);
+
+    let mut best_d = f32::INFINITY;
+    let mut best_idx = pal.start as u8;
+
+    if alpha < 0.0 {
+        for c in &pal.semi_chunks {
+            update_best_alpha_chunk(token, c, ql, qa, qb, qal, half, &mut best_d, &mut best_idx);
+        }
+        let dal = alpha - 1.0;
+        let avg_v = f32x8::splat_t(token, (alpha + 1.0) * 0.5);
+        let alpha_term_v = f32x8::splat_t(token, dal * dal);
+        for c in &pal.opaque_chunks {
+            update_best_opaque_chunk(
+                token,
+                c,
+                ql,
+                qa,
+                qb,
+                avg_v,
+                alpha_term_v,
+                &mut best_d,
+                &mut best_idx,
+            );
+        }
+        return best_idx;
+    }
+
+    if alpha >= 1.0 {
+        // Opaque query: search luminance-sorted opaque slabs first to establish
+        // a tight bound, then prune almost all semi-transparent slabs in 1 check.
+        search_opaque_slabs(
+            token,
+            pal,
+            color,
+            alpha,
+            ql,
+            qa,
+            qb,
+            &mut best_d,
+            &mut best_idx,
+        );
+        search_semi_slabs(
+            token,
+            pal,
+            alpha,
+            ql,
+            qa,
+            qb,
+            qal,
+            half,
+            &mut best_d,
+            &mut best_idx,
+        );
+    } else {
+        // Semi-transparent query: search alpha-sorted semi slabs first, then
+        // skip all opaque slabs in 1 compare unless `(alpha - 1)² <= best_d`.
+        search_semi_slabs(
+            token,
+            pal,
+            alpha,
+            ql,
+            qa,
+            qb,
+            qal,
+            half,
+            &mut best_d,
+            &mut best_idx,
+        );
+        search_opaque_slabs(
+            token,
+            pal,
+            color,
+            alpha,
+            ql,
+            qa,
+            qb,
+            &mut best_d,
+            &mut best_idx,
+        );
+    }
+
+    best_idx
 }
 
 // ============================================================================
@@ -1150,6 +1700,91 @@ mod tests {
                 "SIMD nearest returned transparent index for gray {v}"
             );
             assert_eq!(scalar_idx, simd_idx, "mismatch for gray {v}");
+        }
+    }
+
+    #[test]
+    fn alpha_slab_nearest_matches_scalar_exact() {
+        use crate::oklab::OKLabA;
+
+        #[archmage::attune(_*_t)]
+        fn query_tier(token: Token, pal: &PaletteSimdAlpha, lab: OKLab, alpha: f32) -> u8 {
+            nearest_alpha_simd(token, pal, lab, alpha)
+        }
+
+        // Case 1: varied alphas with duplicate colors at different indices & transparent slot
+        for has_trans in [false, true] {
+            let mut entries = Vec::new();
+            for i in 0..75usize {
+                let r = ((i * 53 + 17) % 256) as u8;
+                let g = ((i * 97 + 41) % 256) as u8;
+                let b = ((i * 29 + 83) % 256) as u8;
+                // Mix semi-transparent, duplicate alphas, and opaque
+                let a = if i % 5 == 0 {
+                    255
+                } else {
+                    ((i * 19 + 7) % 255).max(1) as u8
+                };
+                entries.push(oklab::srgb_to_oklab(r, g, b).with_alpha(a as f32 / 255.0));
+            }
+            // Add an exact tie across two different indices
+            entries.push(entries[5]);
+            entries.push(entries[10].lab.with_alpha(0.25));
+            entries.push(entries[10].lab.with_alpha(0.75));
+
+            let palette =
+                Palette::from_centroids_alpha(entries, has_trans, PaletteSortStrategy::Luminance);
+            let simd_pal = PaletteSimdAlpha::from_palette(&palette);
+
+            for q in 0..200usize {
+                let r = ((q * 71 + 3) % 256) as u8;
+                let g = ((q * 37 + 19) % 256) as u8;
+                let b = ((q * 113 + 5) % 256) as u8;
+                let alpha = if q % 7 == 0 {
+                    1.0
+                } else if q % 7 == 1 {
+                    0.5 // exact midpoint between 0.25 and 0.75
+                } else if q % 7 == 2 {
+                    0.0
+                } else {
+                    (q % 256) as f32 / 255.0
+                };
+                let lab = oklab::srgb_to_oklab(r, g, b);
+                let expected = palette.nearest_with_alpha(lab, alpha);
+                let got_scalar = nearest_alpha_simd(archmage::ScalarToken, &simd_pal, lab, alpha);
+                let got_simd = archmage::attuned!(
+                    query_tier(&simd_pal, lab, alpha),
+                    [_v3, _neon, _wasm128, _scalar]
+                );
+                assert_eq!(
+                    got_scalar, expected,
+                    "scalar slab mismatch (has_trans={has_trans}, q={q}, alpha={alpha})"
+                );
+                assert_eq!(
+                    got_simd, expected,
+                    "SIMD slab mismatch (has_trans={has_trans}, q={q}, alpha={alpha})"
+                );
+            }
+        }
+
+        // Case 2: uniform alpha palette (hits 2-way unrolled fast path)
+        let entries: Vec<OKLabA> = (0..35usize)
+            .map(|i| {
+                let v = (i * 7) as u8;
+                oklab::srgb_to_oklab(v, 255 - v, v / 2).with_alpha(1.0)
+            })
+            .collect();
+        let palette = Palette::from_centroids_alpha(entries, false, PaletteSortStrategy::Luminance);
+        let simd_pal = PaletteSimdAlpha::from_palette(&palette);
+        for q in 0..64usize {
+            let lab = oklab::srgb_to_oklab((q * 4) as u8, (255 - q * 4) as u8, (q * 2) as u8);
+            let alpha = (q as f32) / 63.0;
+            let expected = palette.nearest_with_alpha(lab, alpha);
+            let got = archmage::attuned!(
+                query_tier(&simd_pal, lab, alpha),
+                [_v3, _neon, _wasm128, _scalar]
+            );
+            assert_eq!(got, expected, "uniform alpha mismatch at q={q}");
         }
     }
 }
