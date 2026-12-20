@@ -424,7 +424,7 @@ fn erode_strip_row(
     const WEIGHTS: [f32; 4] = [0.40, 0.25, 0.20, 0.15];
     let full_y = rows_in_strip == 4;
 
-    for bx in 0..block_w {
+    for (bx, out_slot) in out_blocks.iter_mut().enumerate().take(block_w) {
         let x_start = bx * 4;
         let x_end = (x_start + 4).min(width);
 
@@ -475,7 +475,7 @@ fn erode_strip_row(
             for &v in r3 {
                 push_min4!(v);
             }
-            out_blocks[bx] = m0 * WEIGHTS[0] + m1 * WEIGHTS[1] + m2 * WEIGHTS[2] + m3 * WEIGHTS[3];
+            *out_slot = m0 * WEIGHTS[0] + m1 * WEIGHTS[1] + m2 * WEIGHTS[2] + m3 * WEIGHTS[3];
         } else {
             let mut count = 0usize;
             for r in 0..rows_in_strip {
@@ -495,7 +495,7 @@ fn erode_strip_row(
                 weighted_sum += mins[i] * WEIGHTS[i];
                 weight_sum += WEIGHTS[i];
             }
-            out_blocks[bx] = weighted_sum / weight_sum;
+            *out_slot = weighted_sum / weight_sum;
         }
     }
 }

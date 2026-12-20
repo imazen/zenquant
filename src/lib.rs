@@ -1061,9 +1061,10 @@ macro_rules! quantize_rgba_body {
                         .at_str("split and refine alpha palette")?;
 
                 if kmeans_iters > 0 {
-                    centroids = median_cut::refine_against_pixels_alpha(
+                    centroids = median_cut::refine_against_pixels_alpha_from_labs(
                         centroids,
                         $pixels,
+                        &labs,
                         &weights,
                         kmeans_iters,
                         $config.kmeans_sample_cap,
@@ -2135,9 +2136,10 @@ pub fn build_palette_rgba_with_stop(
                 )
                 .at()?;
             } else {
-                centroids = median_cut::refine_against_pixels_alpha(
+                centroids = median_cut::refine_against_pixels_alpha_from_labs(
                     centroids,
                     &all_pixels,
+                    &all_labs,
                     &all_weights,
                     kmeans_iters,
                     config.kmeans_sample_cap,

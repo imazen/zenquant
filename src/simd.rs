@@ -1007,6 +1007,167 @@ pub(crate) fn k_nearest_seeded_dists_simd<T: F32x8Convert>(
     filled
 }
 
+/// 8-wide AoSoA chunk of 4D OKLabA palette entries (128 bytes = 2 cache lines).
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub(crate) struct AlphaChunk {
+    pub(crate) l: [f32; 8],
+    pub(crate) a: [f32; 8],
+    pub(crate) b: [f32; 8],
+    pub(crate) alpha: [f32; 8],
+}
+
+/// 4D OKLabA palette in contiguous AoSoA layout for 2-way unrolled SIMD search.
+///
+/// Unused lanes are padded with `l = f32::INFINITY, alpha = 1.0` so
+/// `(ql - l)^2 * avg_alpha` is always `+inf` (never NaN even at `alpha = 0`).
+#[derive(Debug, Clone)]
+pub(crate) struct PaletteSimdAlpha {
+    chunks: Vec<AlphaChunk>,
+    start: usize,
+}
+
+impl PaletteSimdAlpha {
+    pub(crate) fn from_palette(palette: &crate::palette::Palette) -> Self {
+        let entries_lab = palette.entries_oklab();
+        let entries_rgba = palette.entries_rgba();
+        let start = usize::from(palette.transparent_index().is_some());
+        let visible = entries_lab.len().saturating_sub(start);
+        let num_chunks = visible.div_ceil(8);
+        let mut chunks = vec![
+            AlphaChunk {
+                l: [f32::INFINITY; 8],
+                a: [0.0; 8],
+                b: [0.0; 8],
+                alpha: [1.0; 8],
+            };
+            num_chunks
+        ];
+        for i in 0..visible {
+            let c = i >> 3;
+            let lane = i & 7;
+            let lab = entries_lab[start + i];
+            chunks[c].l[lane] = lab.l;
+            chunks[c].a[lane] = lab.a;
+            chunks[c].b[lane] = lab.b;
+            chunks[c].alpha[lane] = entries_rgba[start + i][3] as f32 / 255.0;
+        }
+        Self { chunks, start }
+    }
+
+    pub(crate) fn from_oklaba_slice(entries: &[crate::oklab::OKLabA]) -> Self {
+        let num_chunks = entries.len().div_ceil(8);
+        let mut chunks = vec![
+            AlphaChunk {
+                l: [f32::INFINITY; 8],
+                a: [0.0; 8],
+                b: [0.0; 8],
+                alpha: [1.0; 8],
+            };
+            num_chunks
+        ];
+        for (i, e) in entries.iter().enumerate() {
+            let c = i >> 3;
+            let lane = i & 7;
+            chunks[c].l[lane] = e.lab.l;
+            chunks[c].a[lane] = e.lab.a;
+            chunks[c].b[lane] = e.lab.b;
+            chunks[c].alpha[lane] = e.alpha;
+        }
+        Self { chunks, start: 0 }
+    }
+}
+
+/// 2-way unrolled SIMD 4D OKLabA nearest-neighbor search (called inside hoisted
+/// `#[archmage::attune]` loops). Matches `Palette::nearest_with_alpha` and
+/// `OKLabA::distance_sq` arithmetic and lowest-index tie-breaking exactly.
+#[inline(always)]
+pub(crate) fn nearest_alpha_simd<T: F32x8Convert>(
+    token: T,
+    pal: &PaletteSimdAlpha,
+    color: OKLab,
+    alpha: f32,
+) -> u8 {
+    let ql = f32x8::splat_t(token, color.l);
+    let qa = f32x8::splat_t(token, color.a);
+    let qb = f32x8::splat_t(token, color.b);
+    let qal = f32x8::splat_t(token, alpha);
+    let half = f32x8::splat_t(token, 0.5);
+
+    let init0 = f32x8::from_array_t(token, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    let init1 = f32x8::from_array_t(token, [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0]);
+    let sixteen = f32x8::splat_t(token, 16.0);
+
+    let mut best_d0 = f32x8::splat_t(token, f32::INFINITY);
+    let mut best_i0 = f32x8::splat_t(token, f32::INFINITY);
+    let mut best_d1 = f32x8::splat_t(token, f32::INFINITY);
+    let mut best_i1 = f32x8::splat_t(token, f32::INFINITY);
+    let mut idx0 = init0;
+    let mut idx1 = init1;
+
+    let (pairs, rem) = pal.chunks.as_chunks::<2>();
+    for [c0, c1] in pairs {
+        let dl0 = ql - f32x8::load_t(token, &c0.l);
+        let da0 = qa - f32x8::load_t(token, &c0.a);
+        let db0 = qb - f32x8::load_t(token, &c0.b);
+        let cal0 = f32x8::load_t(token, &c0.alpha);
+        let dal0 = qal - cal0;
+        let avg0 = (qal + cal0) * half;
+        let dist0 = (dl0 * dl0 + da0 * da0 + db0 * db0) * avg0 + dal0 * dal0;
+        let imp0 = dist0.simd_lt(best_d0);
+        best_i0 = f32x8::blend(imp0, idx0, best_i0);
+        best_d0 = f32x8::blend(imp0, dist0, best_d0);
+
+        let dl1 = ql - f32x8::load_t(token, &c1.l);
+        let da1 = qa - f32x8::load_t(token, &c1.a);
+        let db1 = qb - f32x8::load_t(token, &c1.b);
+        let cal1 = f32x8::load_t(token, &c1.alpha);
+        let dal1 = qal - cal1;
+        let avg1 = (qal + cal1) * half;
+        let dist1 = (dl1 * dl1 + da1 * da1 + db1 * db1) * avg1 + dal1 * dal1;
+        let imp1 = dist1.simd_lt(best_d1);
+        best_i1 = f32x8::blend(imp1, idx1, best_i1);
+        best_d1 = f32x8::blend(imp1, dist1, best_d1);
+
+        idx0 += sixteen;
+        idx1 += sixteen;
+    }
+
+    if let Some(c0) = rem.first() {
+        let dl0 = ql - f32x8::load_t(token, &c0.l);
+        let da0 = qa - f32x8::load_t(token, &c0.a);
+        let db0 = qb - f32x8::load_t(token, &c0.b);
+        let cal0 = f32x8::load_t(token, &c0.alpha);
+        let dal0 = qal - cal0;
+        let avg0 = (qal + cal0) * half;
+        let dist0 = (dl0 * dl0 + da0 * da0 + db0 * db0) * avg0 + dal0 * dal0;
+        let imp0 = dist0.simd_lt(best_d0);
+        best_i0 = f32x8::blend(imp0, idx0, best_i0);
+        best_d0 = f32x8::blend(imp0, dist0, best_d0);
+    }
+
+    // Merge odd/even lanes preserving lowest-index tie-breaking:
+    // lane i in best_d1 wins if strictly less OR (equal AND idx1 < idx0).
+    let d1_lt = best_d1.simd_lt(best_d0);
+    let d1_eq_lower = best_d1.simd_eq(best_d0) & best_i1.simd_lt(best_i0);
+    let take1 = d1_lt | d1_eq_lower;
+    let best_d = f32x8::blend(take1, best_d1, best_d0);
+    let best_i = f32x8::blend(take1, best_i1, best_i0);
+
+    let min_d = best_d.reduce_min();
+    let ds = best_d.to_array();
+    let is = best_i.to_array();
+    let mut best_idx = pal.start;
+    let mut best_packed = f32::INFINITY;
+    for (&d, &i) in ds.iter().zip(is.iter()) {
+        if d == min_d && i < best_packed {
+            best_packed = i;
+            best_idx = i as usize + pal.start;
+        }
+    }
+    best_idx as u8
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
