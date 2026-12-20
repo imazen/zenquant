@@ -862,6 +862,161 @@ pub fn dither_image(
     Ok(indices)
 }
 
+/// Register-carried serpentine Adaptive Floyd-Steinberg loop for the common
+/// `Quality::Balanced` and `Quality::Best` RGB calls (cached palette, no
+/// temporal lock, no inline MPE, no run bias, non-linear, non-Sierra).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn dither_adaptive_fast_rows<T: magetypes::simd::backends::F32x8Convert>(
+    token: T,
+    pixels: &[rgb::RGB<u8>],
+    labs: &[OKLab],
+    weights: &[f32],
+    palette: &Palette,
+    width: usize,
+    height: usize,
+    dither_strength: f32,
+    use_fallback: bool,
+    use_damping: bool,
+    max_err_sq: f32,
+    indices: &mut [u8],
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
+    let entries = palette.entries_oklab();
+    let half_min_sep = palette.half_min_sep_sq();
+    let mut cur_err = vec![[0.0f32; 3]; width];
+    let mut next_err = vec![[0.0f32; 3]; width];
+    let mut dither_map_row = vec![1.0f32; width];
+    let mut poll = RowPoll::new(width, stop);
+
+    for y in 0..height {
+        poll.check(y, stop)?;
+        compute_dither_map_row(token, labs, width, height, y, &mut dither_map_row);
+
+        let row_start = y * width;
+        let row_px = &pixels[row_start..row_start + width];
+        let row_labs = &labs[row_start..row_start + width];
+        let row_w = &weights[row_start..row_start + width];
+        let row_idx = &mut indices[row_start..row_start + width];
+        let has_next = y + 1 < height;
+
+        let mut carry_l = 0.0f32;
+        let mut carry_a = 0.0f32;
+        let mut carry_b = 0.0f32;
+        let mut nr_prev_l = 0.0f32;
+        let mut nr_prev_a = 0.0f32;
+        let mut nr_prev_b = 0.0f32;
+        let mut nr_curr_l = 0.0f32;
+        let mut nr_curr_a = 0.0f32;
+        let mut nr_curr_b = 0.0f32;
+
+        macro_rules! process_pixel {
+            ($x:expr) => {{
+                let x = $x;
+                let orig_lab = row_labs[x];
+                let ce = cur_err[x];
+                let w_in = row_w[x];
+                let cur_l = (orig_lab.l + (ce[0] + carry_l) * w_in).clamp(-0.05, 1.05);
+                let cur_a = (orig_lab.a + (ce[1] + carry_a) * w_in).clamp(-0.55, 0.55);
+                let cur_b = (orig_lab.b + (ce[2] + carry_b) * w_in).clamp(-0.55, 0.55);
+                let current = OKLab::new(cur_l, cur_a, cur_b);
+
+                let p = row_px[x];
+                let seed = palette.nearest_cached(p.r, p.g, p.b);
+                let (dithered_best, _) =
+                    crate::simd::nearest_seeded_oklab_fallback_simd(token, palette, current, seed);
+
+                let chosen = if use_fallback {
+                    let d_dithered = orig_lab.distance_sq(entries[dithered_best as usize]);
+                    if d_dithered < half_min_sep[dithered_best as usize] {
+                        dithered_best
+                    } else {
+                        let (undithered_best, d_undithered) =
+                            crate::simd::nearest_seeded_simd(token, palette, orig_lab, seed);
+                        if dithered_best == undithered_best || d_dithered <= d_undithered * 4.0 {
+                            dithered_best
+                        } else {
+                            undithered_best
+                        }
+                    }
+                } else {
+                    dithered_best
+                };
+
+                row_idx[x] = chosen;
+                let chosen_lab = entries[chosen as usize];
+                let scale = dither_strength * dither_map_row[x];
+                let mut err_l = (cur_l - chosen_lab.l) * scale;
+                let mut err_a = (cur_a - chosen_lab.a) * scale;
+                let mut err_b = (cur_b - chosen_lab.b) * scale;
+
+                if use_damping {
+                    let err_mag = err_l * err_l + err_a * err_a + err_b * err_b;
+                    if err_mag > max_err_sq {
+                        err_l *= 0.75;
+                        err_a *= 0.75;
+                        err_b *= 0.75;
+                    }
+                }
+
+                carry_l = err_l * (7.0 / 16.0);
+                carry_a = err_a * (7.0 / 16.0);
+                carry_b = err_b * (7.0 / 16.0);
+                (err_l, err_a, err_b)
+            }};
+        }
+
+        if y % 2 == 0 {
+            for x in 0..width {
+                let (err_l, err_a, err_b) = process_pixel!(x);
+                if has_next {
+                    if x > 0 {
+                        next_err[x - 1] = [
+                            nr_prev_l + err_l * (3.0 / 16.0),
+                            nr_prev_a + err_a * (3.0 / 16.0),
+                            nr_prev_b + err_b * (3.0 / 16.0),
+                        ];
+                    }
+                    nr_prev_l = nr_curr_l + err_l * (5.0 / 16.0);
+                    nr_prev_a = nr_curr_a + err_a * (5.0 / 16.0);
+                    nr_prev_b = nr_curr_b + err_b * (5.0 / 16.0);
+                    nr_curr_l = err_l * (1.0 / 16.0);
+                    nr_curr_a = err_a * (1.0 / 16.0);
+                    nr_curr_b = err_b * (1.0 / 16.0);
+                }
+            }
+            if has_next {
+                next_err[width - 1] = [nr_prev_l, nr_prev_a, nr_prev_b];
+            }
+        } else {
+            for x in (0..width).rev() {
+                let (err_l, err_a, err_b) = process_pixel!(x);
+                if has_next {
+                    if x + 1 < width {
+                        next_err[x + 1] = [
+                            nr_prev_l + err_l * (3.0 / 16.0),
+                            nr_prev_a + err_a * (3.0 / 16.0),
+                            nr_prev_b + err_b * (3.0 / 16.0),
+                        ];
+                    }
+                    nr_prev_l = nr_curr_l + err_l * (5.0 / 16.0);
+                    nr_prev_a = nr_curr_a + err_a * (5.0 / 16.0);
+                    nr_prev_b = nr_curr_b + err_b * (5.0 / 16.0);
+                    nr_curr_l = err_l * (1.0 / 16.0);
+                    nr_curr_a = err_a * (1.0 / 16.0);
+                    nr_curr_b = err_b * (1.0 / 16.0);
+                }
+            }
+            if has_next {
+                next_err[0] = [nr_prev_l, nr_prev_a, nr_prev_b];
+            }
+        }
+        core::mem::swap(&mut cur_err, &mut next_err);
+    }
+
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments, unused_mut)]
 #[archmage::attune(_*_t)]
 fn dither_image_rows_tier(
@@ -893,6 +1048,32 @@ fn dither_image_rows_tier(
         return Ok(());
     }
     let has_cache = palette.has_nn_cache();
+
+    if has_cache
+        && !linear
+        && !use_sierra
+        && adaptive
+        && prev_indices.is_none()
+        && mpe_acc.is_none()
+        && run_bias == 0.0
+    {
+        return dither_adaptive_fast_rows(
+            token,
+            pixels,
+            labs,
+            weights,
+            palette,
+            width,
+            height,
+            dither_strength,
+            use_fallback,
+            use_damping,
+            max_err_sq,
+            indices,
+            stop,
+        );
+    }
+
     let entries = palette.entries_oklab();
     let half_min_sep = palette.half_min_sep_sq();
 
@@ -1771,6 +1952,146 @@ fn dither_image_ordered(
     Ok(indices)
 }
 
+/// Register-carried serpentine Floyd-Steinberg loop over precomputed OKLab rows.
+///
+/// Carries the horizontal 7/16 error and the 2-slot below-row error pipeline in
+/// registers, reducing memory traffic from 5 loads + 5 stores per pixel to
+/// 2 loads + 1 store per pixel and eliminating `load_oklab_row` copies.
+/// When `ADAPTIVE` is true, applies `weights[idx]` once on incoming error via
+/// distributivity `(e_left + e_above) * w[idx]`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn dither_ordered_fast_rows<T: magetypes::simd::backends::F32x8Convert, const ADAPTIVE: bool>(
+    token: T,
+    pixels: &[rgb::RGB<u8>],
+    labs: &[OKLab],
+    weights: &[f32],
+    palette: &Palette,
+    width: usize,
+    height: usize,
+    dither_strength: f32,
+    indices: &mut [u8],
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
+    let entries = palette.entries_oklab();
+    let mut cur_err = vec![[0.0f32; 3]; width];
+    let mut next_err = vec![[0.0f32; 3]; width];
+    let mut poll = RowPoll::new(width, stop);
+
+    for y in 0..height {
+        poll.check(y, stop)?;
+        let row_start = y * width;
+        let row_px = &pixels[row_start..row_start + width];
+        let row_labs = &labs[row_start..row_start + width];
+        let row_w = &weights[row_start..row_start + width];
+        let row_idx = &mut indices[row_start..row_start + width];
+        let has_next = y + 1 < height;
+
+        let mut carry_l = 0.0f32;
+        let mut carry_a = 0.0f32;
+        let mut carry_b = 0.0f32;
+        let mut nr_prev_l = 0.0f32;
+        let mut nr_prev_a = 0.0f32;
+        let mut nr_prev_b = 0.0f32;
+        let mut nr_curr_l = 0.0f32;
+        let mut nr_curr_a = 0.0f32;
+        let mut nr_curr_b = 0.0f32;
+
+        if y % 2 == 0 {
+            for x in 0..width {
+                let lab = row_labs[x];
+                let ce = cur_err[x];
+                let w_in = if ADAPTIVE { row_w[x] } else { 1.0 };
+                let cur_l = (lab.l + (ce[0] + carry_l) * w_in).clamp(-0.05, 1.05);
+                let cur_a = (lab.a + (ce[1] + carry_a) * w_in).clamp(-0.55, 0.55);
+                let cur_b = (lab.b + (ce[2] + carry_b) * w_in).clamp(-0.55, 0.55);
+                let current = OKLab::new(cur_l, cur_a, cur_b);
+
+                let p = row_px[x];
+                let seed = palette.nearest_cached(p.r, p.g, p.b);
+                let (chosen, _) =
+                    crate::simd::nearest_seeded_oklab_fallback_simd(token, palette, current, seed);
+                row_idx[x] = chosen;
+
+                let chosen_lab = entries[chosen as usize];
+                let err_l = (cur_l - chosen_lab.l) * dither_strength;
+                let err_a = (cur_a - chosen_lab.a) * dither_strength;
+                let err_b = (cur_b - chosen_lab.b) * dither_strength;
+
+                carry_l = err_l * (7.0 / 16.0);
+                carry_a = err_a * (7.0 / 16.0);
+                carry_b = err_b * (7.0 / 16.0);
+
+                if has_next {
+                    if x > 0 {
+                        next_err[x - 1] = [
+                            nr_prev_l + err_l * (3.0 / 16.0),
+                            nr_prev_a + err_a * (3.0 / 16.0),
+                            nr_prev_b + err_b * (3.0 / 16.0),
+                        ];
+                    }
+                    nr_prev_l = nr_curr_l + err_l * (5.0 / 16.0);
+                    nr_prev_a = nr_curr_a + err_a * (5.0 / 16.0);
+                    nr_prev_b = nr_curr_b + err_b * (5.0 / 16.0);
+                    nr_curr_l = err_l * (1.0 / 16.0);
+                    nr_curr_a = err_a * (1.0 / 16.0);
+                    nr_curr_b = err_b * (1.0 / 16.0);
+                }
+            }
+            if has_next {
+                next_err[width - 1] = [nr_prev_l, nr_prev_a, nr_prev_b];
+            }
+        } else {
+            for x in (0..width).rev() {
+                let lab = row_labs[x];
+                let ce = cur_err[x];
+                let w_in = if ADAPTIVE { row_w[x] } else { 1.0 };
+                let cur_l = (lab.l + (ce[0] + carry_l) * w_in).clamp(-0.05, 1.05);
+                let cur_a = (lab.a + (ce[1] + carry_a) * w_in).clamp(-0.55, 0.55);
+                let cur_b = (lab.b + (ce[2] + carry_b) * w_in).clamp(-0.55, 0.55);
+                let current = OKLab::new(cur_l, cur_a, cur_b);
+
+                let p = row_px[x];
+                let seed = palette.nearest_cached(p.r, p.g, p.b);
+                let (chosen, _) =
+                    crate::simd::nearest_seeded_oklab_fallback_simd(token, palette, current, seed);
+                row_idx[x] = chosen;
+
+                let chosen_lab = entries[chosen as usize];
+                let err_l = (cur_l - chosen_lab.l) * dither_strength;
+                let err_a = (cur_a - chosen_lab.a) * dither_strength;
+                let err_b = (cur_b - chosen_lab.b) * dither_strength;
+
+                carry_l = err_l * (7.0 / 16.0);
+                carry_a = err_a * (7.0 / 16.0);
+                carry_b = err_b * (7.0 / 16.0);
+
+                if has_next {
+                    if x + 1 < width {
+                        next_err[x + 1] = [
+                            nr_prev_l + err_l * (3.0 / 16.0),
+                            nr_prev_a + err_a * (3.0 / 16.0),
+                            nr_prev_b + err_b * (3.0 / 16.0),
+                        ];
+                    }
+                    nr_prev_l = nr_curr_l + err_l * (5.0 / 16.0);
+                    nr_prev_a = nr_curr_a + err_a * (5.0 / 16.0);
+                    nr_prev_b = nr_curr_b + err_b * (5.0 / 16.0);
+                    nr_curr_l = err_l * (1.0 / 16.0);
+                    nr_curr_a = err_a * (1.0 / 16.0);
+                    nr_curr_b = err_b * (1.0 / 16.0);
+                }
+            }
+            if has_next {
+                next_err[0] = [nr_prev_l, nr_prev_a, nr_prev_b];
+            }
+        }
+        core::mem::swap(&mut cur_err, &mut next_err);
+    }
+
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments, unused_mut)]
 #[archmage::attune(_*_t)]
 fn dither_image_ordered_rows_tier(
@@ -1797,6 +2118,44 @@ fn dither_image_ordered_rows_tier(
         return Ok(());
     }
     let has_cache = palette.has_nn_cache();
+
+    // Fast path for the common `Quality::Fast` and `OptimizeFor::Quality` calls:
+    // precomputed OKLab + cached palette + no temporal lock + no inline MPE + no run bias.
+    if let Some(labs) = precomputed_labs
+        && has_cache
+        && prev_indices.is_none()
+        && mpe_acc.is_none()
+        && run_bias == 0.0
+    {
+        if adaptive {
+            return dither_ordered_fast_rows::<_, true>(
+                token,
+                pixels,
+                labs,
+                weights,
+                palette,
+                width,
+                height,
+                dither_strength,
+                indices,
+                stop,
+            );
+        } else {
+            return dither_ordered_fast_rows::<_, false>(
+                token,
+                pixels,
+                labs,
+                weights,
+                palette,
+                width,
+                height,
+                dither_strength,
+                indices,
+                stop,
+            );
+        }
+    }
+
     let entries = palette.entries_oklab();
 
     let mut cur_row = vec![[0.0f32; 3]; width];
@@ -1824,104 +2183,6 @@ fn dither_image_ordered_rows_tier(
         }
 
         let forward = y % 2 == 0;
-        let has_next_row = y + 1 < height;
-
-        // Specialized zero-overhead inner loop for unattenuated Floyd-Steinberg
-        // (`OptimizeFor::Quality` default): hoists cache, temporal-lock, MPE,
-        // run-bias, adaptive-weight, and row-direction checks out of the loop.
-        if has_cache && prev_indices.is_none() && mpe_acc.is_none() && !adaptive && run_bias == 0.0
-        {
-            let row_px = &pixels[row_start..row_start + width];
-            let row_idx = &mut indices[row_start..row_start + width];
-            if forward {
-                for x in 0..width {
-                    let current = OKLab::new(cur_row[x][0], cur_row[x][1], cur_row[x][2]);
-                    let p = row_px[x];
-                    let seed = palette.nearest_cached(p.r, p.g, p.b);
-                    let (chosen, _) = crate::simd::nearest_seeded_oklab_fallback_simd(
-                        token, palette, current, seed,
-                    );
-                    row_idx[x] = chosen;
-                    let chosen_lab = entries[chosen as usize];
-                    let err_l = (current.l - chosen_lab.l) * dither_strength;
-                    let err_a = (current.a - chosen_lab.a) * dither_strength;
-                    let err_b = (current.b - chosen_lab.b) * dither_strength;
-                    if x + 1 < width {
-                        diffuse_err_3ch(&mut cur_row, x + 1, 7.0 / 16.0, err_l, err_a, err_b, 1.0);
-                    }
-                    if has_next_row {
-                        if x > 0 {
-                            diffuse_err_3ch(
-                                &mut next_row,
-                                x - 1,
-                                3.0 / 16.0,
-                                err_l,
-                                err_a,
-                                err_b,
-                                1.0,
-                            );
-                        }
-                        diffuse_err_3ch(&mut next_row, x, 5.0 / 16.0, err_l, err_a, err_b, 1.0);
-                        if x + 1 < width {
-                            diffuse_err_3ch(
-                                &mut next_row,
-                                x + 1,
-                                1.0 / 16.0,
-                                err_l,
-                                err_a,
-                                err_b,
-                                1.0,
-                            );
-                        }
-                    }
-                }
-            } else {
-                for x in (0..width).rev() {
-                    let current = OKLab::new(cur_row[x][0], cur_row[x][1], cur_row[x][2]);
-                    let p = row_px[x];
-                    let seed = palette.nearest_cached(p.r, p.g, p.b);
-                    let (chosen, _) = crate::simd::nearest_seeded_oklab_fallback_simd(
-                        token, palette, current, seed,
-                    );
-                    row_idx[x] = chosen;
-                    let chosen_lab = entries[chosen as usize];
-                    let err_l = (current.l - chosen_lab.l) * dither_strength;
-                    let err_a = (current.a - chosen_lab.a) * dither_strength;
-                    let err_b = (current.b - chosen_lab.b) * dither_strength;
-                    if x > 0 {
-                        diffuse_err_3ch(&mut cur_row, x - 1, 7.0 / 16.0, err_l, err_a, err_b, 1.0);
-                    }
-                    if has_next_row {
-                        if x + 1 < width {
-                            diffuse_err_3ch(
-                                &mut next_row,
-                                x + 1,
-                                3.0 / 16.0,
-                                err_l,
-                                err_a,
-                                err_b,
-                                1.0,
-                            );
-                        }
-                        diffuse_err_3ch(&mut next_row, x, 5.0 / 16.0, err_l, err_a, err_b, 1.0);
-                        if x > 0 {
-                            diffuse_err_3ch(
-                                &mut next_row,
-                                x - 1,
-                                1.0 / 16.0,
-                                err_l,
-                                err_a,
-                                err_b,
-                                1.0,
-                            );
-                        }
-                    }
-                }
-            }
-            core::mem::swap(&mut cur_row, &mut next_row);
-            continue;
-        }
-
         let mut prev_index: Option<u8> = None;
 
         for x_step in 0..width {
