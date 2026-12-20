@@ -739,7 +739,7 @@ macro_rules! quantize_body {
             }
             check_stop($stop).at_str("after RGB palette refinement")?;
             let mut pal =
-                palette::Palette::from_centroids_snapped(centroids, false, tuning.sort_strategy);
+                palette::Palette::from_centroids_sorted(centroids, false, tuning.sort_strategy);
             pal.build_nn_cache();
             pal
         } else {
@@ -1038,7 +1038,7 @@ macro_rules! quantize_rgba_body {
                     .at_str("refine alpha palette")?;
                 }
                 check_stop($stop).at_str("after alpha palette refinement")?;
-                palette::Palette::from_centroids_alpha_snapped(
+                palette::Palette::from_centroids_alpha(
                     centroids,
                     has_transparent,
                     tuning.sort_strategy,
@@ -1177,7 +1177,7 @@ macro_rules! quantize_rgba_body {
                     .at_str("refine RGBA palette")?;
                 }
                 check_stop($stop).at_str("after RGBA palette refinement")?;
-                let mut pal = palette::Palette::from_centroids_snapped(
+                let mut pal = palette::Palette::from_centroids_sorted(
                     centroids,
                     has_transparent,
                     tuning.sort_strategy,
@@ -1949,7 +1949,7 @@ pub fn build_palette_with_stop(
             )
             .at()?;
         }
-        palette::Palette::from_centroids_snapped(centroids, false, tuning.sort_strategy)
+        palette::Palette::from_centroids_sorted(centroids, false, tuning.sort_strategy)
     } else {
         // Farthest-point seeding on merged histogram
         let mut centroids =
@@ -2145,15 +2145,11 @@ pub fn build_palette_rgba_with_stop(
             }
         }
 
-        let mut p = if quality_first {
-            palette::Palette::from_centroids_alpha_snapped(
-                centroids,
-                has_transparent,
-                tuning.sort_strategy,
-            )
-        } else {
-            palette::Palette::from_centroids_alpha(centroids, has_transparent, tuning.sort_strategy)
-        };
+        let mut p = palette::Palette::from_centroids_alpha(
+            centroids,
+            has_transparent,
+            tuning.sort_strategy,
+        );
         p.build_nn_cache();
         p
     } else {
@@ -2187,7 +2183,7 @@ pub fn build_palette_rgba_with_stop(
                 )
                 .at()?;
             }
-            palette::Palette::from_centroids_snapped(
+            palette::Palette::from_centroids_sorted(
                 centroids,
                 has_transparent,
                 tuning.sort_strategy,
