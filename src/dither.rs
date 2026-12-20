@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use crate::blue_noise;
 use crate::metric::MpeAccumulator;
-use crate::oklab::{OKLab, oklab_to_srgb, srgb_to_oklab};
+use crate::oklab::{OKLab, srgb_to_oklab};
 use crate::palette::Palette;
 use crate::remap::RunPriority;
 
@@ -63,65 +63,55 @@ pub enum DitherMode {
     Ordered,
 }
 
-/// Apply serpentine error diffusion kernel for 3-channel (L,a,b) error.
-///
-/// With 4 weights: Floyd-Steinberg (right, below-back, below, below-forward)
-/// With 3 weights: Sierra Lite (right, below-back, below; no diagonal forward)
-///
-/// The optional opacity guard wraps each neighbor check in `$pixels[$ti].a > 0`.
-macro_rules! diffuse_kernel_3ch {
-    // Without opacity guard (RGB)
-    ($forward:expr, $x:expr, $y:expr, $width:expr, $height:expr, $idx:expr,
-     $lab_buf:expr, $diffuse_err:expr, $weights:expr, $adaptive:expr,
+/// 2-row L1-resident 3-channel error diffusion kernel (horizontal in `cur_row`,
+/// below-row in `next_row`).
+macro_rules! diffuse_kernel_3ch_2row {
+    ($forward:expr, $x:expr, $y:expr, $width:expr, $height:expr, $next_row_start:expr,
+     $cur_row:expr, $next_row:expr, $diffuse_err:expr, $weights:expr, $adaptive:expr,
      $err_l:expr, $err_a:expr, $err_b:expr,
      $w_right:expr, $w_below_back:expr, $w_below:expr $(, $w_below_fwd:expr)?) => {{
         #[allow(unused_variables)]
-        let (forward, x, y, width, height, idx) = ($forward, $x, $y, $width, $height, $idx);
+        let (forward, x, y, width, height, next_row_start) =
+            ($forward, $x, $y, $width, $height, $next_row_start);
         if forward {
             if x + 1 < width {
-                let w = if $adaptive { $weights[idx + 1] } else { 1.0 };
-                ($diffuse_err)(&mut $lab_buf, idx + 1, $w_right, $err_l, $err_a, $err_b, w);
+                let w = if $adaptive { $weights[y * width + x + 1] } else { 1.0 };
+                ($diffuse_err)(&mut *$cur_row, x + 1, $w_right, $err_l, $err_a, $err_b, w);
             }
             if y + 1 < height {
                 if x > 0 {
-                    let ti = (y + 1) * width + (x - 1);
-                    let w = if $adaptive { $weights[ti] } else { 1.0 };
-                    ($diffuse_err)(&mut $lab_buf, ti, $w_below_back, $err_l, $err_a, $err_b, w);
+                    let w = if $adaptive { $weights[next_row_start + x - 1] } else { 1.0 };
+                    ($diffuse_err)(&mut *$next_row, x - 1, $w_below_back, $err_l, $err_a, $err_b, w);
                 }
                 {
-                    let ti = (y + 1) * width + x;
-                    let w = if $adaptive { $weights[ti] } else { 1.0 };
-                    ($diffuse_err)(&mut $lab_buf, ti, $w_below, $err_l, $err_a, $err_b, w);
+                    let w = if $adaptive { $weights[next_row_start + x] } else { 1.0 };
+                    ($diffuse_err)(&mut *$next_row, x, $w_below, $err_l, $err_a, $err_b, w);
                 }
                 $(
                     if x + 1 < width {
-                        let ti = (y + 1) * width + (x + 1);
-                        let w = if $adaptive { $weights[ti] } else { 1.0 };
-                        ($diffuse_err)(&mut $lab_buf, ti, $w_below_fwd, $err_l, $err_a, $err_b, w);
+                        let w = if $adaptive { $weights[next_row_start + x + 1] } else { 1.0 };
+                        ($diffuse_err)(&mut *$next_row, x + 1, $w_below_fwd, $err_l, $err_a, $err_b, w);
                     }
                 )?
             }
         } else {
             if x > 0 {
-                let w = if $adaptive { $weights[idx - 1] } else { 1.0 };
-                ($diffuse_err)(&mut $lab_buf, idx - 1, $w_right, $err_l, $err_a, $err_b, w);
+                let w = if $adaptive { $weights[y * width + x - 1] } else { 1.0 };
+                ($diffuse_err)(&mut *$cur_row, x - 1, $w_right, $err_l, $err_a, $err_b, w);
             }
             if y + 1 < height {
                 if x + 1 < width {
-                    let ti = (y + 1) * width + (x + 1);
-                    let w = if $adaptive { $weights[ti] } else { 1.0 };
-                    ($diffuse_err)(&mut $lab_buf, ti, $w_below_back, $err_l, $err_a, $err_b, w);
+                    let w = if $adaptive { $weights[next_row_start + x + 1] } else { 1.0 };
+                    ($diffuse_err)(&mut *$next_row, x + 1, $w_below_back, $err_l, $err_a, $err_b, w);
                 }
                 {
-                    let ti = (y + 1) * width + x;
-                    let w = if $adaptive { $weights[ti] } else { 1.0 };
-                    ($diffuse_err)(&mut $lab_buf, ti, $w_below, $err_l, $err_a, $err_b, w);
+                    let w = if $adaptive { $weights[next_row_start + x] } else { 1.0 };
+                    ($diffuse_err)(&mut *$next_row, x, $w_below, $err_l, $err_a, $err_b, w);
                 }
                 $(
                     if x > 0 {
-                        let ti = (y + 1) * width + (x - 1);
-                        let w = if $adaptive { $weights[ti] } else { 1.0 };
-                        ($diffuse_err)(&mut $lab_buf, ti, $w_below_fwd, $err_l, $err_a, $err_b, w);
+                        let w = if $adaptive { $weights[next_row_start + x - 1] } else { 1.0 };
+                        ($diffuse_err)(&mut *$next_row, x - 1, $w_below_fwd, $err_l, $err_a, $err_b, w);
                     }
                 )?
             }
@@ -129,71 +119,71 @@ macro_rules! diffuse_kernel_3ch {
     }};
 }
 
-/// Same as `diffuse_kernel_3ch!` but with an opacity guard — only diffuses
-/// to neighbors where `$pixels[ti].a > 0`.
-macro_rules! diffuse_kernel_3ch_opaque {
-    ($forward:expr, $x:expr, $y:expr, $width:expr, $height:expr, $idx:expr,
-     $lab_buf:expr, $diffuse_err:expr, $weights:expr, $adaptive:expr,
+/// 2-row L1-resident 3-channel error diffusion kernel with opacity guard.
+macro_rules! diffuse_kernel_3ch_opaque_2row {
+    ($forward:expr, $x:expr, $y:expr, $width:expr, $height:expr, $next_row_start:expr,
+     $cur_row:expr, $next_row:expr, $diffuse_err:expr, $weights:expr, $adaptive:expr,
      $pixels:expr, $err_l:expr, $err_a:expr, $err_b:expr,
      $w_right:expr, $w_below_back:expr, $w_below:expr $(, $w_below_fwd:expr)?) => {{
         #[allow(unused_variables)]
-        let (forward, x, y, width, height, idx) = ($forward, $x, $y, $width, $height, $idx);
+        let (forward, x, y, width, height, next_row_start) =
+            ($forward, $x, $y, $width, $height, $next_row_start);
         if forward {
-            if x + 1 < width && $pixels[idx + 1].a > 0 {
-                let w = if $adaptive { $weights[idx + 1] } else { 1.0 };
-                ($diffuse_err)(&mut $lab_buf, idx + 1, $w_right, $err_l, $err_a, $err_b, w);
+            if x + 1 < width && $pixels[y * width + x + 1].a > 0 {
+                let w = if $adaptive { $weights[y * width + x + 1] } else { 1.0 };
+                ($diffuse_err)(&mut *$cur_row, x + 1, $w_right, $err_l, $err_a, $err_b, w);
             }
             if y + 1 < height {
                 if x > 0 {
-                    let ti = (y + 1) * width + (x - 1);
+                    let ti = next_row_start + x - 1;
                     if $pixels[ti].a > 0 {
                         let w = if $adaptive { $weights[ti] } else { 1.0 };
-                        ($diffuse_err)(&mut $lab_buf, ti, $w_below_back, $err_l, $err_a, $err_b, w);
+                        ($diffuse_err)(&mut *$next_row, x - 1, $w_below_back, $err_l, $err_a, $err_b, w);
                     }
                 }
                 {
-                    let ti = (y + 1) * width + x;
+                    let ti = next_row_start + x;
                     if $pixels[ti].a > 0 {
                         let w = if $adaptive { $weights[ti] } else { 1.0 };
-                        ($diffuse_err)(&mut $lab_buf, ti, $w_below, $err_l, $err_a, $err_b, w);
+                        ($diffuse_err)(&mut *$next_row, x, $w_below, $err_l, $err_a, $err_b, w);
                     }
                 }
                 $(
                     if x + 1 < width {
-                        let ti = (y + 1) * width + (x + 1);
+                        let ti = next_row_start + x + 1;
                         if $pixels[ti].a > 0 {
                             let w = if $adaptive { $weights[ti] } else { 1.0 };
-                            ($diffuse_err)(&mut $lab_buf, ti, $w_below_fwd, $err_l, $err_a, $err_b, w);
+                            ($diffuse_err)(&mut *$next_row, x + 1, $w_below_fwd, $err_l, $err_a, $err_b, w);
                         }
                     }
                 )?
             }
         } else {
-            if x > 0 && $pixels[idx - 1].a > 0 {
-                let w = if $adaptive { $weights[idx - 1] } else { 1.0 };
-                ($diffuse_err)(&mut $lab_buf, idx - 1, $w_right, $err_l, $err_a, $err_b, w);
+            if x > 0 && $pixels[y * width + x - 1].a > 0 {
+                let w = if $adaptive { $weights[y * width + x - 1] } else { 1.0 };
+                ($diffuse_err)(&mut *$cur_row, x - 1, $w_right, $err_l, $err_a, $err_b, w);
             }
             if y + 1 < height {
                 if x + 1 < width {
-                    let ti = (y + 1) * width + (x + 1);
+                    let ti = next_row_start + x + 1;
                     if $pixels[ti].a > 0 {
                         let w = if $adaptive { $weights[ti] } else { 1.0 };
-                        ($diffuse_err)(&mut $lab_buf, ti, $w_below_back, $err_l, $err_a, $err_b, w);
+                        ($diffuse_err)(&mut *$next_row, x + 1, $w_below_back, $err_l, $err_a, $err_b, w);
                     }
                 }
                 {
-                    let ti = (y + 1) * width + x;
+                    let ti = next_row_start + x;
                     if $pixels[ti].a > 0 {
                         let w = if $adaptive { $weights[ti] } else { 1.0 };
-                        ($diffuse_err)(&mut $lab_buf, ti, $w_below, $err_l, $err_a, $err_b, w);
+                        ($diffuse_err)(&mut *$next_row, x, $w_below, $err_l, $err_a, $err_b, w);
                     }
                 }
                 $(
                     if x > 0 {
-                        let ti = (y + 1) * width + (x - 1);
+                        let ti = next_row_start + x - 1;
                         if $pixels[ti].a > 0 {
                             let w = if $adaptive { $weights[ti] } else { 1.0 };
-                            ($diffuse_err)(&mut $lab_buf, ti, $w_below_fwd, $err_l, $err_a, $err_b, w);
+                            ($diffuse_err)(&mut *$next_row, x - 1, $w_below_fwd, $err_l, $err_a, $err_b, w);
                         }
                     }
                 )?
@@ -213,21 +203,21 @@ macro_rules! diffuse_kernel_4ch_opaque {
         if forward {
             if x + 1 < width && $pixels[idx + 1].a > 0 {
                 let w = if $adaptive { $weights[idx + 1] } else { 1.0 };
-                ($diffuse_err)(&mut $lab_buf, idx + 1, $w_right, $err_l, $err_a, $err_b, $err_al, w);
+                ($diffuse_err)(&mut *$lab_buf, idx + 1, $w_right, $err_l, $err_a, $err_b, $err_al, w);
             }
             if y + 1 < height {
                 if x > 0 {
                     let ti = (y + 1) * width + (x - 1);
                     if $pixels[ti].a > 0 {
                         let w = if $adaptive { $weights[ti] } else { 1.0 };
-                        ($diffuse_err)(&mut $lab_buf, ti, $w_below_back, $err_l, $err_a, $err_b, $err_al, w);
+                        ($diffuse_err)(&mut *$lab_buf, ti, $w_below_back, $err_l, $err_a, $err_b, $err_al, w);
                     }
                 }
                 {
                     let ti = (y + 1) * width + x;
                     if $pixels[ti].a > 0 {
                         let w = if $adaptive { $weights[ti] } else { 1.0 };
-                        ($diffuse_err)(&mut $lab_buf, ti, $w_below, $err_l, $err_a, $err_b, $err_al, w);
+                        ($diffuse_err)(&mut *$lab_buf, ti, $w_below, $err_l, $err_a, $err_b, $err_al, w);
                     }
                 }
                 $(
@@ -235,7 +225,7 @@ macro_rules! diffuse_kernel_4ch_opaque {
                         let ti = (y + 1) * width + (x + 1);
                         if $pixels[ti].a > 0 {
                             let w = if $adaptive { $weights[ti] } else { 1.0 };
-                            ($diffuse_err)(&mut $lab_buf, ti, $w_below_fwd, $err_l, $err_a, $err_b, $err_al, w);
+                            ($diffuse_err)(&mut *$lab_buf, ti, $w_below_fwd, $err_l, $err_a, $err_b, $err_al, w);
                         }
                     }
                 )?
@@ -243,21 +233,21 @@ macro_rules! diffuse_kernel_4ch_opaque {
         } else {
             if x > 0 && $pixels[idx - 1].a > 0 {
                 let w = if $adaptive { $weights[idx - 1] } else { 1.0 };
-                ($diffuse_err)(&mut $lab_buf, idx - 1, $w_right, $err_l, $err_a, $err_b, $err_al, w);
+                ($diffuse_err)(&mut *$lab_buf, idx - 1, $w_right, $err_l, $err_a, $err_b, $err_al, w);
             }
             if y + 1 < height {
                 if x + 1 < width {
                     let ti = (y + 1) * width + (x + 1);
                     if $pixels[ti].a > 0 {
                         let w = if $adaptive { $weights[ti] } else { 1.0 };
-                        ($diffuse_err)(&mut $lab_buf, ti, $w_below_back, $err_l, $err_a, $err_b, $err_al, w);
+                        ($diffuse_err)(&mut *$lab_buf, ti, $w_below_back, $err_l, $err_a, $err_b, $err_al, w);
                     }
                 }
                 {
                     let ti = (y + 1) * width + x;
                     if $pixels[ti].a > 0 {
                         let w = if $adaptive { $weights[ti] } else { 1.0 };
-                        ($diffuse_err)(&mut $lab_buf, ti, $w_below, $err_l, $err_a, $err_b, $err_al, w);
+                        ($diffuse_err)(&mut *$lab_buf, ti, $w_below, $err_l, $err_a, $err_b, $err_al, w);
                     }
                 }
                 $(
@@ -265,7 +255,7 @@ macro_rules! diffuse_kernel_4ch_opaque {
                         let ti = (y + 1) * width + (x - 1);
                         if $pixels[ti].a > 0 {
                             let w = if $adaptive { $weights[ti] } else { 1.0 };
-                            ($diffuse_err)(&mut $lab_buf, ti, $w_below_fwd, $err_l, $err_a, $err_b, $err_al, w);
+                            ($diffuse_err)(&mut *$lab_buf, ti, $w_below_fwd, $err_l, $err_a, $err_b, $err_al, w);
                         }
                     }
                 )?
@@ -274,25 +264,11 @@ macro_rules! diffuse_kernel_4ch_opaque {
     }};
 }
 
-/// 3-channel error diffusion with proportional overflow control and gamut clamping.
-///
-/// Preserves error direction (critical for hue consistency) by scaling all
-/// channels uniformly when any would overflow the gamut bounds.
+/// Cold slow path for [`diffuse_err_3ch`] when a channel would exceed gamut
+/// bounds: scales all three error components uniformly to preserve hue.
+#[cold]
 #[inline(never)]
-fn diffuse_err_3ch(
-    buf: &mut [[f32; 3]],
-    target_idx: usize,
-    fraction: f32,
-    el: f32,
-    ea: f32,
-    eb: f32,
-    w_mod: f32,
-) {
-    let f = fraction * w_mod;
-    let v = &mut buf[target_idx];
-    let dl = el * f;
-    let da = ea * f;
-    let db = eb * f;
+fn diffuse_err_3ch_clamp(v: &mut [f32; 3], dl: f32, da: f32, db: f32) {
     let new_l = v[0] + dl;
     let new_a = v[1] + da;
     let new_b = v[2] + db;
@@ -327,17 +303,18 @@ fn diffuse_err_3ch(
     v[2] += db * ratio;
 }
 
-/// 4-channel error diffusion with proportional overflow control and gamut clamping.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn diffuse_err_4ch(
-    buf: &mut [[f32; 4]],
+/// 3-channel error diffusion with proportional overflow control and gamut clamping.
+///
+/// The in-gamut fast path (~99.9% of pixels) inlines cleanly with zero calls;
+/// out-of-gamut scaling stays in a cold outlined helper to keep code size small.
+#[inline(always)]
+fn diffuse_err_3ch(
+    buf: &mut [[f32; 3]],
     target_idx: usize,
     fraction: f32,
     el: f32,
     ea: f32,
     eb: f32,
-    eal: f32,
     w_mod: f32,
 ) {
     let f = fraction * w_mod;
@@ -345,7 +322,24 @@ fn diffuse_err_4ch(
     let dl = el * f;
     let da = ea * f;
     let db = eb * f;
-    let dal = eal * f;
+    let new_l = v[0] + dl;
+    let new_a = v[1] + da;
+    let new_b = v[2] + db;
+    if (-0.05..=1.05).contains(&new_l)
+        && (-0.55..=0.55).contains(&new_a)
+        && (-0.55..=0.55).contains(&new_b)
+    {
+        v[0] = new_l;
+        v[1] = new_a;
+        v[2] = new_b;
+    } else {
+        diffuse_err_3ch_clamp(v, dl, da, db);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn diffuse_err_4ch_clamp(v: &mut [f32; 4], dl: f32, da: f32, db: f32, dal: f32) {
     let new_l = v[0] + dl;
     let new_a = v[1] + da;
     let new_b = v[2] + db;
@@ -390,6 +384,43 @@ fn diffuse_err_4ch(
     v[3] += dal * ratio;
 }
 
+/// 4-channel error diffusion with proportional overflow control and gamut clamping.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn diffuse_err_4ch(
+    buf: &mut [[f32; 4]],
+    target_idx: usize,
+    fraction: f32,
+    el: f32,
+    ea: f32,
+    eb: f32,
+    eal: f32,
+    w_mod: f32,
+) {
+    let f = fraction * w_mod;
+    let v = &mut buf[target_idx];
+    let dl = el * f;
+    let da = ea * f;
+    let db = eb * f;
+    let dal = eal * f;
+    let new_l = v[0] + dl;
+    let new_a = v[1] + da;
+    let new_b = v[2] + db;
+    let new_al = v[3] + dal;
+    if (-0.05..=1.05).contains(&new_l)
+        && (-0.55..=0.55).contains(&new_a)
+        && (-0.55..=0.55).contains(&new_b)
+        && (-0.05..=1.05).contains(&new_al)
+    {
+        v[0] = new_l;
+        v[1] = new_a;
+        v[2] = new_b;
+        v[3] = new_al;
+    } else {
+        diffuse_err_4ch_clamp(v, dl, da, db, dal);
+    }
+}
+
 /// Compute a per-pixel dither ratio based on local edge contrast.
 ///
 /// Pixels near edges (high contrast to neighbors) get reduced dither strength
@@ -402,47 +433,195 @@ fn compute_dither_map(lab_buf: &[[f32; 3]], width: usize, height: usize) -> Vec<
     // Thresholds in squared OKLab distance.
     // Below edge_low: fully smooth, ratio = 1.0
     // Above edge_high: hard edge, ratio = min_ratio
-    let edge_low: f32 = 0.003;
-    let edge_high: f32 = 0.05;
-    let min_ratio: f32 = 0.4;
-    let range = edge_high - edge_low;
+    const EDGE_LOW: f32 = 0.003;
+    const EDGE_HIGH: f32 = 0.05;
+    const MIN_RATIO: f32 = 0.4;
+    const INV_RANGE: f32 = 1.0 / (EDGE_HIGH - EDGE_LOW);
+    const ATTEN: f32 = 1.0 - MIN_RATIO;
 
-    for y in 0..height {
-        for x in 0..width {
-            let idx = y * width + x;
-            let [l, a, b] = lab_buf[idx];
-            let mut max_dist_sq: f32 = 0.0;
+    #[inline(always)]
+    fn dist_sq3(a: [f32; 3], b: [f32; 3]) -> f32 {
+        let dl = a[0] - b[0];
+        let da = a[1] - b[1];
+        let db = a[2] - b[2];
+        dl * dl + da * da + db * db
+    }
 
-            // Check 4 cardinal neighbors
-            if x > 0 {
-                let [nl, na, nb] = lab_buf[idx - 1];
-                let d = (l - nl) * (l - nl) + (a - na) * (a - na) + (b - nb) * (b - nb);
-                max_dist_sq = max_dist_sq.max(d);
-            }
-            if x + 1 < width {
-                let [nl, na, nb] = lab_buf[idx + 1];
-                let d = (l - nl) * (l - nl) + (a - na) * (a - na) + (b - nb) * (b - nb);
-                max_dist_sq = max_dist_sq.max(d);
-            }
-            if y > 0 {
-                let [nl, na, nb] = lab_buf[idx - width];
-                let d = (l - nl) * (l - nl) + (a - na) * (a - na) + (b - nb) * (b - nb);
-                max_dist_sq = max_dist_sq.max(d);
-            }
-            if y + 1 < height {
-                let [nl, na, nb] = lab_buf[idx + width];
-                let d = (l - nl) * (l - nl) + (a - na) * (a - na) + (b - nb) * (b - nb);
-                max_dist_sq = max_dist_sq.max(d);
+    #[inline(always)]
+    fn edge_weight(max_dist_sq: f32) -> f32 {
+        if max_dist_sq > EDGE_LOW {
+            let t = ((max_dist_sq - EDGE_LOW) * INV_RANGE).min(1.0);
+            1.0 - t * ATTEN
+        } else {
+            1.0
+        }
+    }
+
+    // Interior rows (1..height-1) and columns (1..width-1): branch-free 4-neighbor pass.
+    if height >= 3 && width >= 3 {
+        for y in 1..height - 1 {
+            let row = y * width;
+            let prev_row = &lab_buf[row - width..row];
+            let cur_row = &lab_buf[row..row + width];
+            let next_row = &lab_buf[row + width..row + 2 * width];
+            let out_row = &mut map[row..row + width];
+
+            // Left edge (x = 0)
+            let c0 = cur_row[0];
+            let d0 = dist_sq3(c0, cur_row[1])
+                .max(dist_sq3(c0, prev_row[0]))
+                .max(dist_sq3(c0, next_row[0]));
+            out_row[0] = edge_weight(d0);
+
+            // Interior (1..width-1) — zero boundary checks
+            for x in 1..width - 1 {
+                let c = cur_row[x];
+                let d = dist_sq3(c, cur_row[x - 1])
+                    .max(dist_sq3(c, cur_row[x + 1]))
+                    .max(dist_sq3(c, prev_row[x]))
+                    .max(dist_sq3(c, next_row[x]));
+                out_row[x] = edge_weight(d);
             }
 
-            if max_dist_sq > edge_low {
-                let t = ((max_dist_sq - edge_low) / range).min(1.0);
-                map[idx] = 1.0 - t * (1.0 - min_ratio);
+            // Right edge (x = width - 1)
+            let last = width - 1;
+            let cl = cur_row[last];
+            let dl = dist_sq3(cl, cur_row[last - 1])
+                .max(dist_sq3(cl, prev_row[last]))
+                .max(dist_sq3(cl, next_row[last]));
+            out_row[last] = edge_weight(dl);
+        }
+        // Top and bottom border rows
+        for &y in &[0usize, height - 1] {
+            for x in 0..width {
+                let idx = y * width + x;
+                let c = lab_buf[idx];
+                let mut max_dist_sq = 0.0f32;
+                if x > 0 {
+                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx - 1]));
+                }
+                if x + 1 < width {
+                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx + 1]));
+                }
+                if y > 0 {
+                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx - width]));
+                }
+                if y + 1 < height {
+                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx + width]));
+                }
+                map[idx] = edge_weight(max_dist_sq);
+            }
+        }
+    } else {
+        for y in 0..height {
+            for x in 0..width {
+                let idx = y * width + x;
+                let c = lab_buf[idx];
+                let mut max_dist_sq = 0.0f32;
+                if x > 0 {
+                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx - 1]));
+                }
+                if x + 1 < width {
+                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx + 1]));
+                }
+                if y > 0 {
+                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx - width]));
+                }
+                if y + 1 < height {
+                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx + width]));
+                }
+                map[idx] = edge_weight(max_dist_sq);
             }
         }
     }
 
     map
+}
+
+/// Compute one row of the edge-aware dither map directly from `&[OKLab]` into
+/// an L1-resident scratch buffer (avoids allocating a full-image `Vec<f32>`).
+#[inline(always)]
+fn compute_dither_map_row(
+    labs: &[OKLab],
+    width: usize,
+    height: usize,
+    y: usize,
+    out_row: &mut [f32],
+) {
+    const EDGE_LOW: f32 = 0.003;
+    const EDGE_HIGH: f32 = 0.05;
+    const MIN_RATIO: f32 = 0.4;
+    const INV_RANGE: f32 = 1.0 / (EDGE_HIGH - EDGE_LOW);
+    const ATTEN: f32 = 1.0 - MIN_RATIO;
+
+    #[inline(always)]
+    fn edge_weight(max_dist_sq: f32) -> f32 {
+        if max_dist_sq > EDGE_LOW {
+            let t = ((max_dist_sq - EDGE_LOW) * INV_RANGE).min(1.0);
+            1.0 - t * ATTEN
+        } else {
+            1.0
+        }
+    }
+
+    let row = y * width;
+    if y > 0 && y + 1 < height && width >= 3 {
+        let prev_row = &labs[row - width..row];
+        let cur_row = &labs[row..row + width];
+        let next_row = &labs[row + width..row + 2 * width];
+
+        let c0 = cur_row[0];
+        let d0 = c0
+            .distance_sq(cur_row[1])
+            .max(c0.distance_sq(prev_row[0]))
+            .max(c0.distance_sq(next_row[0]));
+        out_row[0] = edge_weight(d0);
+
+        for x in 1..width - 1 {
+            let c = cur_row[x];
+            let d = c
+                .distance_sq(cur_row[x - 1])
+                .max(c.distance_sq(cur_row[x + 1]))
+                .max(c.distance_sq(prev_row[x]))
+                .max(c.distance_sq(next_row[x]));
+            out_row[x] = edge_weight(d);
+        }
+
+        let last = width - 1;
+        let cl = cur_row[last];
+        let dl = cl
+            .distance_sq(cur_row[last - 1])
+            .max(cl.distance_sq(prev_row[last]))
+            .max(cl.distance_sq(next_row[last]));
+        out_row[last] = edge_weight(dl);
+    } else {
+        for (x, slot) in out_row.iter_mut().enumerate().take(width) {
+            let idx = row + x;
+            let c = labs[idx];
+            let mut max_dist_sq = 0.0f32;
+            if x > 0 {
+                max_dist_sq = max_dist_sq.max(c.distance_sq(labs[idx - 1]));
+            }
+            if x + 1 < width {
+                max_dist_sq = max_dist_sq.max(c.distance_sq(labs[idx + 1]));
+            }
+            if y > 0 {
+                max_dist_sq = max_dist_sq.max(c.distance_sq(labs[idx - width]));
+            }
+            if y + 1 < height {
+                max_dist_sq = max_dist_sq.max(c.distance_sq(labs[idx + width]));
+            }
+            *slot = edge_weight(max_dist_sq);
+        }
+    }
+}
+
+#[inline(always)]
+fn load_oklab_row(labs: &[OKLab], row_start: usize, dst: &mut [[f32; 3]]) {
+    let width = dst.len();
+    for (d, src) in dst.iter_mut().zip(&labs[row_start..row_start + width]) {
+        *d = [src.l, src.a, src.b];
+    }
 }
 
 /// 4-channel variant of dither map for RGBA alpha-aware dithering.
@@ -537,19 +716,16 @@ pub struct DitherParams<'a> {
 pub fn dither_image(
     pixels: &[rgb::RGB<u8>],
     params: &DitherParams<'_>,
-    mut mpe_acc: Option<&mut MpeAccumulator>,
+    mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
     let DitherParams {
-        width,
-        height,
-        weights,
         palette,
         mode,
         run_priority,
         dither_strength,
-        prev_indices,
         precomputed_labs,
+        ..
     } = *params;
     if mode == DitherMode::None {
         let indices = simple_remap(pixels, palette, stop).at()?;
@@ -573,15 +749,16 @@ pub fn dither_image(
     let run_bias = run_priority.bias();
     let linear = mode == DitherMode::Linear;
 
-    // Working buffer in OKLab (we add error diffusion to this)
-    let mut lab_buf = vec![[0.0f32; 3]; pixels.len()];
-    if let Some(labs) = precomputed_labs {
-        for (dst, src) in lab_buf.iter_mut().zip(labs.iter()) {
-            *dst = [src.l, src.a, src.b];
-        }
+    // Borrow precomputed OKLab directly or convert once via SIMD.
+    // Error diffusion uses a 2-row L1-resident ring buffer instead of copying
+    // the entire image into a mutable full-frame buffer.
+    let owned_labs;
+    let labs: &[OKLab] = if let Some(labs) = precomputed_labs {
+        labs
     } else {
-        crate::simd::batch_srgb_to_oklab(pixels, &mut lab_buf);
-    }
+        owned_labs = crate::simd::batch_srgb_to_oklab_vec(pixels);
+        &owned_labs
+    };
 
     let mut indices = vec![0u8; pixels.len()];
 
@@ -593,14 +770,6 @@ pub fn dither_image(
     let use_fallback = !linear && dither_strength > 0.4;
     let use_damping = !linear && dither_strength > 0.3;
 
-    // Edge-aware dither map: reduces error generation near edges.
-    // Linear mode skips this (uniform 1.0) for predictable row-coherent patterns.
-    let dither_map = if linear {
-        vec![1.0f32; pixels.len()]
-    } else {
-        compute_dither_map(&lab_buf, width, height)
-    };
-
     // Error magnitude threshold — errors beyond this get damped.
     let max_err_sq = 0.005 * dither_strength;
 
@@ -610,21 +779,99 @@ pub fn dither_image(
     );
     let use_sierra = mode == DitherMode::SierraLite;
 
+    archmage::attuned!(
+        dither_image_rows_tier(
+            pixels,
+            labs,
+            &mut indices,
+            params,
+            run_bias,
+            linear,
+            use_fallback,
+            use_damping,
+            max_err_sq,
+            adaptive,
+            use_sierra,
+            mpe_acc,
+            stop
+        ),
+        [_v3, _neon, _wasm128, _scalar]
+    )?;
+
+    Ok(indices)
+}
+
+#[allow(clippy::too_many_arguments, unused_mut)]
+#[archmage::attune(_*_t)]
+fn dither_image_rows_tier(
+    token: Token,
+    pixels: &[rgb::RGB<u8>],
+    labs: &[OKLab],
+    indices: &mut [u8],
+    params: &DitherParams<'_>,
+    run_bias: f32,
+    linear: bool,
+    use_fallback: bool,
+    use_damping: bool,
+    max_err_sq: f32,
+    adaptive: bool,
+    use_sierra: bool,
+    mut mpe_acc: Option<&mut MpeAccumulator>,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
+    let DitherParams {
+        width,
+        height,
+        weights,
+        palette,
+        dither_strength,
+        prev_indices,
+        ..
+    } = *params;
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    let has_cache = palette.has_nn_cache();
+    let entries = palette.entries_oklab();
+    let half_min_sep = palette.half_min_sep_sq();
+
+    let mut cur_row = vec![[0.0f32; 3]; width];
+    let mut next_row = vec![[0.0f32; 3]; width];
+    let mut dither_map_row = if linear {
+        Vec::new()
+    } else {
+        vec![1.0f32; width]
+    };
+    load_oklab_row(labs, 0, &mut cur_row);
+
     let mut poll = RowPoll::new(width, stop);
     for y in 0..height {
         poll.check(y, stop)?;
+        let row_start = y * width;
+        let next_row_start = row_start + width;
+        if y + 1 < height {
+            load_oklab_row(labs, next_row_start, &mut next_row);
+        }
+        if !linear {
+            compute_dither_map_row(labs, width, height, y, &mut dither_map_row);
+        }
+
         // Serpentine: even rows L→R, odd rows R→L. Linear: always L→R.
         let forward = linear || y % 2 == 0;
         let mut prev_index: Option<u8> = None;
 
         for x_step in 0..width {
             let x = if forward { x_step } else { width - 1 - x_step };
-            let idx = y * width + x;
-            let current = OKLab::new(lab_buf[idx][0], lab_buf[idx][1], lab_buf[idx][2]);
+            let idx = row_start + x;
+            let current = OKLab::new(cur_row[x][0], cur_row[x][1], cur_row[x][2]);
 
             let p = pixels[idx];
-            let orig_lab = srgb_to_oklab(p.r, p.g, p.b);
-            let seed = palette.nearest_cached(p.r, p.g, p.b);
+            let orig_lab = labs[idx];
+            let seed = if has_cache || prev_indices.is_some() {
+                palette.nearest_cached(p.r, p.g, p.b)
+            } else {
+                0
+            };
 
             // Temporal clamping: if undithered nearest matches prev frame, lock it
             let locked = prev_indices.is_some_and(|pi| seed == pi[idx]);
@@ -632,32 +879,39 @@ pub fn dither_image(
             let chosen = if locked {
                 prev_indices.unwrap()[idx]
             } else {
-                let (adj_r, adj_g, adj_b) = oklab_to_srgb(current);
-                let seed2 = palette.nearest_cached(adj_r, adj_g, adj_b);
-                let dithered_best = palette.nearest_seeded_2(current, seed, seed2);
+                let (dithered_best, dithered_dist) = if has_cache {
+                    let seed2 = palette.nearest_cached_oklab(current);
+                    crate::simd::nearest_seeded_2_simd(token, palette, current, seed, seed2)
+                } else {
+                    let b = palette.nearest(current);
+                    (b, current.distance_sq(entries[b as usize]))
+                };
 
-                let best = if use_fallback {
-                    let undithered_best = palette.nearest_seeded(orig_lab, seed);
-                    if dithered_best == undithered_best {
-                        dithered_best
+                let (best, best_dist) = if use_fallback {
+                    let d_dithered = orig_lab.distance_sq(entries[dithered_best as usize]);
+                    if d_dithered < half_min_sep[dithered_best as usize] {
+                        (dithered_best, dithered_dist)
                     } else {
-                        let d_dithered =
-                            orig_lab.distance_sq(palette.entries_oklab()[dithered_best as usize]);
-                        let d_undithered =
-                            orig_lab.distance_sq(palette.entries_oklab()[undithered_best as usize]);
-                        if d_dithered <= d_undithered * 4.0 {
-                            dithered_best
+                        let (undithered_best, d_undithered) = if has_cache {
+                            crate::simd::nearest_seeded_simd(token, palette, orig_lab, seed)
                         } else {
-                            undithered_best
+                            let b = palette.nearest(orig_lab);
+                            (b, orig_lab.distance_sq(entries[b as usize]))
+                        };
+                        if dithered_best == undithered_best || d_dithered <= d_undithered * 4.0 {
+                            (dithered_best, dithered_dist)
+                        } else {
+                            (
+                                undithered_best,
+                                current.distance_sq(entries[undithered_best as usize]),
+                            )
                         }
                     }
                 } else {
-                    dithered_best
+                    (dithered_best, dithered_dist)
                 };
-                let best_lab = palette.entries_oklab()[best as usize];
 
                 if run_bias > 0.0 {
-                    let best_dist = current.distance_sq(best_lab);
                     let w = weights[idx];
                     let threshold = run_bias * best_dist * 2.0 * (1.1 - w);
 
@@ -666,7 +920,7 @@ pub fn dither_image(
                     let mut alt_dist = best_dist;
 
                     if let Some(prev) = prev_index {
-                        let d = current.distance_sq(palette.entries_oklab()[prev as usize]);
+                        let d = current.distance_sq(entries[prev as usize]);
                         if d < best_dist + threshold && d < alt_dist {
                             alt_idx = prev;
                             alt_dist = d;
@@ -677,7 +931,7 @@ pub fn dither_image(
                     // PNG Up filter — zero residual when index matches above.
                     if linear && y > 0 {
                         let above = indices[(y - 1) * width + x];
-                        let d = current.distance_sq(palette.entries_oklab()[above as usize]);
+                        let d = current.distance_sq(entries[above as usize]);
                         if d < best_dist + threshold && d < alt_dist {
                             alt_idx = above;
                         }
@@ -692,14 +946,18 @@ pub fn dither_image(
             indices[idx] = chosen;
             prev_index = Some(chosen);
 
-            let chosen_lab = palette.entries_oklab()[chosen as usize];
+            let chosen_lab = entries[chosen as usize];
 
-            if let Some(ref mut acc) = mpe_acc {
-                acc.accumulate(idx, orig_lab, chosen_lab, weights[idx]);
+            if let Some(acc) = mpe_acc.as_deref_mut() {
+                acc.accumulate_xy(x, y, orig_lab, chosen_lab, weights[idx]);
             }
 
             // Error diffusion: flows through both locked and unlocked pixels
-            let scale = dither_strength * dither_map[idx];
+            let scale = if linear {
+                dither_strength
+            } else {
+                dither_strength * dither_map_row[x]
+            };
             let mut err_l = (current.l - chosen_lab.l) * scale;
             let mut err_a = (current.a - chosen_lab.a) * scale;
             let mut err_b = (current.b - chosen_lab.b) * scale;
@@ -716,14 +974,15 @@ pub fn dither_image(
             let diffuse_err = diffuse_err_3ch;
 
             if use_sierra {
-                diffuse_kernel_3ch!(
+                diffuse_kernel_3ch_2row!(
                     forward,
                     x,
                     y,
                     width,
                     height,
-                    idx,
-                    lab_buf,
+                    next_row_start,
+                    cur_row,
+                    next_row,
                     diffuse_err,
                     weights,
                     adaptive,
@@ -735,14 +994,15 @@ pub fn dither_image(
                     1.0 / 4.0
                 );
             } else {
-                diffuse_kernel_3ch!(
+                diffuse_kernel_3ch_2row!(
                     forward,
                     x,
                     y,
                     width,
                     height,
-                    idx,
-                    lab_buf,
+                    next_row_start,
+                    cur_row,
+                    next_row,
                     diffuse_err,
                     weights,
                     adaptive,
@@ -756,9 +1016,10 @@ pub fn dither_image(
                 );
             }
         }
+        core::mem::swap(&mut cur_row, &mut next_row);
     }
 
-    Ok(indices)
+    Ok(())
 }
 
 /// Apply serpentine Floyd-Steinberg dithering for RGBA images.
@@ -766,19 +1027,16 @@ pub fn dither_image(
 pub fn dither_image_rgba(
     pixels: &[rgb::RGBA<u8>],
     params: &DitherParams<'_>,
-    mut mpe_acc: Option<&mut MpeAccumulator>,
+    mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
     let DitherParams {
-        width,
-        height,
-        weights,
         palette,
         mode,
         run_priority,
         dither_strength,
-        prev_indices,
         precomputed_labs,
+        ..
     } = *params;
     let transparent_index = palette.transparent_index();
     let transparent_idx = transparent_index.unwrap_or(0);
@@ -813,35 +1071,103 @@ pub fn dither_image_rgba(
     let use_damping = !linear && dither_strength > 0.3;
     let use_sierra = mode == DitherMode::SierraLite;
 
-    let mut lab_buf = vec![[0.0f32; 3]; pixels.len()];
-    if let Some(labs) = precomputed_labs {
-        for (dst, src) in lab_buf.iter_mut().zip(labs.iter()) {
-            *dst = [src.l, src.a, src.b];
-        }
+    let owned_labs;
+    let labs: &[OKLab] = if let Some(labs) = precomputed_labs {
+        labs
     } else {
-        let rgb_pixels: Vec<rgb::RGB<u8>> = pixels
-            .iter()
-            .map(|p| rgb::RGB::new(p.r, p.g, p.b))
-            .collect();
-        crate::simd::batch_srgb_to_oklab(&rgb_pixels, &mut lab_buf);
-    }
+        owned_labs = crate::simd::batch_srgb_rgba_to_oklab_vec(pixels);
+        &owned_labs
+    };
 
     let mut indices = vec![0u8; pixels.len()];
-    let dither_map = if linear {
-        vec![1.0f32; pixels.len()]
+
+    archmage::attuned!(
+        dither_image_rgba_rows_tier(
+            pixels,
+            labs,
+            &mut indices,
+            params,
+            transparent_index,
+            transparent_idx,
+            run_bias,
+            linear,
+            use_fallback,
+            use_damping,
+            max_err_sq,
+            adaptive,
+            use_sierra,
+            mpe_acc,
+            stop
+        ),
+        [_v3, _neon, _wasm128, _scalar]
+    )?;
+
+    Ok(indices)
+}
+
+#[allow(clippy::too_many_arguments, unused_mut)]
+#[archmage::attune(_*_t)]
+fn dither_image_rgba_rows_tier(
+    token: Token,
+    pixels: &[rgb::RGBA<u8>],
+    labs: &[OKLab],
+    indices: &mut [u8],
+    params: &DitherParams<'_>,
+    transparent_index: Option<u8>,
+    transparent_idx: u8,
+    run_bias: f32,
+    linear: bool,
+    use_fallback: bool,
+    use_damping: bool,
+    max_err_sq: f32,
+    adaptive: bool,
+    use_sierra: bool,
+    mut mpe_acc: Option<&mut MpeAccumulator>,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
+    let DitherParams {
+        width,
+        height,
+        weights,
+        palette,
+        dither_strength,
+        prev_indices,
+        ..
+    } = *params;
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    let has_cache = palette.has_nn_cache();
+    let entries = palette.entries_oklab();
+    let half_min_sep = palette.half_min_sep_sq();
+
+    let mut cur_row = vec![[0.0f32; 3]; width];
+    let mut next_row = vec![[0.0f32; 3]; width];
+    let mut dither_map_row = if linear {
+        Vec::new()
     } else {
-        compute_dither_map(&lab_buf, width, height)
+        vec![1.0f32; width]
     };
+    load_oklab_row(labs, 0, &mut cur_row);
 
     let mut poll = RowPoll::new(width, stop);
     for y in 0..height {
         poll.check(y, stop)?;
+        let row_start = y * width;
+        let next_row_start = row_start + width;
+        if y + 1 < height {
+            load_oklab_row(labs, next_row_start, &mut next_row);
+        }
+        if !linear {
+            compute_dither_map_row(labs, width, height, y, &mut dither_map_row);
+        }
+
         let forward = linear || y % 2 == 0;
         let mut prev_index: Option<u8> = None;
 
         for x_step in 0..width {
             let x = if forward { x_step } else { width - 1 - x_step };
-            let idx = y * width + x;
+            let idx = row_start + x;
 
             if pixels[idx].a == 0 {
                 indices[idx] = transparent_idx;
@@ -849,10 +1175,14 @@ pub fn dither_image_rgba(
                 continue;
             }
 
-            let current = OKLab::new(lab_buf[idx][0], lab_buf[idx][1], lab_buf[idx][2]);
+            let current = OKLab::new(cur_row[x][0], cur_row[x][1], cur_row[x][2]);
             let p = pixels[idx];
-            let orig_lab = srgb_to_oklab(p.r, p.g, p.b);
-            let seed = palette.nearest_cached(p.r, p.g, p.b);
+            let orig_lab = labs[idx];
+            let seed = if has_cache || prev_indices.is_some() {
+                palette.nearest_cached(p.r, p.g, p.b)
+            } else {
+                0
+            };
 
             // Temporal clamping: if undithered nearest matches prev frame, lock it
             let locked = prev_indices.is_some_and(|pi| seed == pi[idx]);
@@ -860,32 +1190,39 @@ pub fn dither_image_rgba(
             let chosen = if locked {
                 prev_indices.unwrap()[idx]
             } else {
-                let (adj_r, adj_g, adj_b) = oklab_to_srgb(current);
-                let seed2 = palette.nearest_cached(adj_r, adj_g, adj_b);
-                let dithered_best = palette.nearest_seeded_2(current, seed, seed2);
+                let (dithered_best, dithered_dist) = if has_cache {
+                    let seed2 = palette.nearest_cached_oklab(current);
+                    crate::simd::nearest_seeded_2_simd(token, palette, current, seed, seed2)
+                } else {
+                    let b = palette.nearest(current);
+                    (b, current.distance_sq(entries[b as usize]))
+                };
 
-                let best = if use_fallback {
-                    let undithered_best = palette.nearest_seeded(orig_lab, seed);
-                    if dithered_best == undithered_best {
-                        dithered_best
+                let (best, best_dist) = if use_fallback {
+                    let d_dithered = orig_lab.distance_sq(entries[dithered_best as usize]);
+                    if d_dithered < half_min_sep[dithered_best as usize] {
+                        (dithered_best, dithered_dist)
                     } else {
-                        let d_dithered =
-                            orig_lab.distance_sq(palette.entries_oklab()[dithered_best as usize]);
-                        let d_undithered =
-                            orig_lab.distance_sq(palette.entries_oklab()[undithered_best as usize]);
-                        if d_dithered <= d_undithered * 4.0 {
-                            dithered_best
+                        let (undithered_best, d_undithered) = if has_cache {
+                            crate::simd::nearest_seeded_simd(token, palette, orig_lab, seed)
                         } else {
-                            undithered_best
+                            let b = palette.nearest(orig_lab);
+                            (b, orig_lab.distance_sq(entries[b as usize]))
+                        };
+                        if dithered_best == undithered_best || d_dithered <= d_undithered * 4.0 {
+                            (dithered_best, dithered_dist)
+                        } else {
+                            (
+                                undithered_best,
+                                current.distance_sq(entries[undithered_best as usize]),
+                            )
                         }
                     }
                 } else {
-                    dithered_best
+                    (dithered_best, dithered_dist)
                 };
-                let best_lab = palette.entries_oklab()[best as usize];
 
                 if run_bias > 0.0 {
-                    let best_dist = current.distance_sq(best_lab);
                     let w = weights[idx];
                     let threshold = run_bias * best_dist * 2.0 * (1.1 - w);
 
@@ -895,7 +1232,7 @@ pub fn dither_image_rgba(
                     if let Some(prev) = prev_index
                         && Some(prev) != transparent_index
                     {
-                        let d = current.distance_sq(palette.entries_oklab()[prev as usize]);
+                        let d = current.distance_sq(entries[prev as usize]);
                         if d < best_dist + threshold && d < alt_dist {
                             alt_idx = prev;
                             alt_dist = d;
@@ -905,7 +1242,7 @@ pub fn dither_image_rgba(
                     if linear && y > 0 {
                         let above = indices[(y - 1) * width + x];
                         if Some(above) != transparent_index {
-                            let d = current.distance_sq(palette.entries_oklab()[above as usize]);
+                            let d = current.distance_sq(entries[above as usize]);
                             if d < best_dist + threshold && d < alt_dist {
                                 alt_idx = above;
                             }
@@ -921,14 +1258,18 @@ pub fn dither_image_rgba(
             indices[idx] = chosen;
             prev_index = Some(chosen);
 
-            let chosen_lab = palette.entries_oklab()[chosen as usize];
+            let chosen_lab = entries[chosen as usize];
 
-            if let Some(ref mut acc) = mpe_acc {
-                acc.accumulate(idx, orig_lab, chosen_lab, weights[idx]);
+            if let Some(acc) = mpe_acc.as_deref_mut() {
+                acc.accumulate_xy(x, y, orig_lab, chosen_lab, weights[idx]);
             }
 
             // Error diffusion: flows through both locked and unlocked pixels
-            let scale = dither_strength * dither_map[idx];
+            let scale = if linear {
+                dither_strength
+            } else {
+                dither_strength * dither_map_row[x]
+            };
             let mut err_l = (current.l - chosen_lab.l) * scale;
             let mut err_a = (current.a - chosen_lab.a) * scale;
             let mut err_b = (current.b - chosen_lab.b) * scale;
@@ -945,14 +1286,15 @@ pub fn dither_image_rgba(
             let diffuse_err = diffuse_err_3ch;
 
             if use_sierra {
-                diffuse_kernel_3ch_opaque!(
+                diffuse_kernel_3ch_opaque_2row!(
                     forward,
                     x,
                     y,
                     width,
                     height,
-                    idx,
-                    lab_buf,
+                    next_row_start,
+                    cur_row,
+                    next_row,
                     diffuse_err,
                     weights,
                     adaptive,
@@ -965,14 +1307,15 @@ pub fn dither_image_rgba(
                     1.0 / 4.0
                 );
             } else {
-                diffuse_kernel_3ch_opaque!(
+                diffuse_kernel_3ch_opaque_2row!(
                     forward,
                     x,
                     y,
                     width,
                     height,
-                    idx,
-                    lab_buf,
+                    next_row_start,
+                    cur_row,
+                    next_row,
                     diffuse_err,
                     weights,
                     adaptive,
@@ -987,9 +1330,10 @@ pub fn dither_image_rgba(
                 );
             }
         }
+        core::mem::swap(&mut cur_row, &mut next_row);
     }
 
-    Ok(indices)
+    Ok(())
 }
 
 /// Alpha-aware serpentine dithering: error diffusion includes alpha channel.
@@ -1052,11 +1396,7 @@ pub fn dither_image_rgba_alpha(
             .collect()
     } else {
         let mut rgb_buf = vec![[0.0f32; 3]; pixels.len()];
-        let rgb_pixels: Vec<rgb::RGB<u8>> = pixels
-            .iter()
-            .map(|p| rgb::RGB::new(p.r, p.g, p.b))
-            .collect();
-        crate::simd::batch_srgb_to_oklab(&rgb_pixels, &mut rgb_buf);
+        crate::simd::batch_srgb_rgba_to_oklab(pixels, &mut rgb_buf);
         rgb_buf
             .into_iter()
             .zip(pixels.iter())
@@ -1091,11 +1431,19 @@ pub fn dither_image_rgba_alpha(
 
             let current = OKLab::new(lab_buf[idx][0], lab_buf[idx][1], lab_buf[idx][2]);
             let p = pixels[idx];
-            let orig_lab = srgb_to_oklab(p.r, p.g, p.b);
+            let orig_lab = if use_fallback || prev_indices.is_some() || mpe_acc.is_some() {
+                precomputed_labs.map_or_else(|| srgb_to_oklab(p.r, p.g, p.b), |labs| labs[idx])
+            } else {
+                OKLab::new(0.0, 0.0, 0.0)
+            };
             let orig_alpha = p.a as f32 / 255.0;
 
             // Temporal clamping: use alpha-aware undithered nearest for lock check
-            let undithered_nearest = palette.nearest_with_alpha(orig_lab, orig_alpha);
+            let undithered_nearest = if use_fallback || prev_indices.is_some() {
+                palette.nearest_with_alpha(orig_lab, orig_alpha)
+            } else {
+                0
+            };
             let locked = prev_indices.is_some_and(|pi| undithered_nearest == pi[idx]);
 
             let chosen = if locked {
@@ -1162,8 +1510,8 @@ pub fn dither_image_rgba_alpha(
             let chosen_lab = palette.entries_oklab()[chosen as usize];
             let chosen_alpha = palette.entries_rgba()[chosen as usize][3] as f32 / 255.0;
 
-            if let Some(ref mut acc) = mpe_acc {
-                acc.accumulate(idx, orig_lab, chosen_lab, weights[idx]);
+            if let Some(acc) = mpe_acc.as_deref_mut() {
+                acc.accumulate_xy(x, y, orig_lab, chosen_lab, weights[idx]);
             }
 
             // Error diffusion: flows through both locked and unlocked pixels
@@ -1248,47 +1596,85 @@ pub fn dither_image_rgba_alpha(
 fn dither_image_ordered(
     pixels: &[rgb::RGB<u8>],
     params: &DitherParams<'_>,
-    mut mpe_acc: Option<&mut MpeAccumulator>,
+    mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
+    let run_bias = params.run_priority.bias();
+    let mut indices = vec![0u8; pixels.len()];
+
+    archmage::attuned!(
+        dither_image_ordered_rows_tier(pixels, &mut indices, params, run_bias, mpe_acc, stop),
+        [_v3, _neon, _wasm128, _scalar]
+    )?;
+
+    Ok(indices)
+}
+
+#[allow(clippy::too_many_arguments, unused_mut)]
+#[archmage::attune(_*_t)]
+fn dither_image_ordered_rows_tier(
+    token: Token,
+    pixels: &[rgb::RGB<u8>],
+    indices: &mut [u8],
+    params: &DitherParams<'_>,
+    run_bias: f32,
+    mut mpe_acc: Option<&mut MpeAccumulator>,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
     let DitherParams {
         width,
         height,
         weights,
         palette,
-        run_priority,
         dither_strength,
         prev_indices,
         precomputed_labs,
         ..
     } = *params;
-    let run_bias = run_priority.bias();
-
-    // Use precomputed OKLab or fast batch conversion (~3x faster than exact cbrt)
-    let mut lab_buf = vec![[0.0f32; 3]; pixels.len()];
-    if let Some(labs) = precomputed_labs {
-        for (dst, src) in lab_buf.iter_mut().zip(labs.iter()) {
-            *dst = [src.l, src.a, src.b];
-        }
-    } else {
-        crate::simd::batch_srgb_to_oklab_fast(pixels, &mut lab_buf);
+    if width == 0 || height == 0 {
+        return Ok(());
     }
+    let has_cache = palette.has_nn_cache();
+    let entries = palette.entries_oklab();
 
-    let mut indices = vec![0u8; pixels.len()];
+    let mut cur_row = vec![[0.0f32; 3]; width];
+    let mut next_row = vec![[0.0f32; 3]; width];
+    if let Some(labs) = precomputed_labs {
+        load_oklab_row(labs, 0, &mut cur_row);
+    } else {
+        crate::simd::batch_srgb_to_oklab_fast(&pixels[..width], &mut cur_row);
+    }
 
     let mut poll = RowPoll::new(width, stop);
     for y in 0..height {
         poll.check(y, stop)?;
+        let row_start = y * width;
+        let next_row_start = row_start + width;
+        if y + 1 < height {
+            if let Some(labs) = precomputed_labs {
+                load_oklab_row(labs, next_row_start, &mut next_row);
+            } else {
+                crate::simd::batch_srgb_to_oklab_fast(
+                    &pixels[next_row_start..next_row_start + width],
+                    &mut next_row,
+                );
+            }
+        }
+
         let forward = y % 2 == 0;
         let mut prev_index: Option<u8> = None;
 
         for x_step in 0..width {
             let x = if forward { x_step } else { width - 1 - x_step };
-            let idx = y * width + x;
-            let current = OKLab::new(lab_buf[idx][0], lab_buf[idx][1], lab_buf[idx][2]);
+            let idx = row_start + x;
+            let current = OKLab::new(cur_row[x][0], cur_row[x][1], cur_row[x][2]);
 
             let p = pixels[idx];
-            let seed = palette.nearest_cached(p.r, p.g, p.b);
+            let seed = if has_cache || prev_indices.is_some() {
+                palette.nearest_cached(p.r, p.g, p.b)
+            } else {
+                0
+            };
 
             // Temporal clamping
             let locked = prev_indices.is_some_and(|pi| seed == pi[idx]);
@@ -1296,13 +1682,15 @@ fn dither_image_ordered(
             let chosen = if locked {
                 prev_indices.unwrap()[idx]
             } else {
-                let (adj_r, adj_g, adj_b) = oklab_to_srgb(current);
-                let seed2 = palette.nearest_cached(adj_r, adj_g, adj_b);
-                let best = palette.nearest_seeded_2(current, seed, seed2);
-                let best_lab = palette.entries_oklab()[best as usize];
+                let (best, best_dist) = if has_cache {
+                    let seed2 = palette.nearest_cached_oklab(current);
+                    crate::simd::nearest_seeded_2_simd(token, palette, current, seed, seed2)
+                } else {
+                    let b = palette.nearest(current);
+                    (b, current.distance_sq(entries[b as usize]))
+                };
 
                 if run_bias > 0.0 {
-                    let best_dist = current.distance_sq(best_lab);
                     let w = weights[idx];
                     let threshold = run_bias * best_dist * 2.0 * (1.1 - w);
 
@@ -1310,7 +1698,7 @@ fn dither_image_ordered(
                     let mut alt_dist = best_dist;
 
                     if let Some(prev) = prev_index {
-                        let d = current.distance_sq(palette.entries_oklab()[prev as usize]);
+                        let d = current.distance_sq(entries[prev as usize]);
                         if d < best_dist + threshold && d < alt_dist {
                             alt_idx = prev;
                             alt_dist = d;
@@ -1327,11 +1715,12 @@ fn dither_image_ordered(
             indices[idx] = chosen;
             prev_index = Some(chosen);
 
-            let chosen_lab = palette.entries_oklab()[chosen as usize];
+            let chosen_lab = entries[chosen as usize];
 
-            if let Some(ref mut acc) = mpe_acc {
-                let orig_lab = srgb_to_oklab(p.r, p.g, p.b);
-                acc.accumulate(idx, orig_lab, chosen_lab, weights[idx]);
+            if let Some(acc) = mpe_acc.as_deref_mut() {
+                let orig_lab =
+                    precomputed_labs.map_or_else(|| srgb_to_oklab(p.r, p.g, p.b), |labs| labs[idx]);
+                acc.accumulate_xy(x, y, orig_lab, chosen_lab, weights[idx]);
             }
 
             // Error diffusion — no damping, no dither map modulation
@@ -1339,16 +1728,15 @@ fn dither_image_ordered(
             let err_a = (current.a - chosen_lab.a) * dither_strength;
             let err_b = (current.b - chosen_lab.b) * dither_strength;
 
-            // FS kernel: diffuse error to neighbors via the existing 3ch function
-            // (includes proportional overflow control / gamut clamping)
-            diffuse_kernel_3ch!(
+            diffuse_kernel_3ch_2row!(
                 forward,
                 x,
                 y,
                 width,
                 height,
-                idx,
-                lab_buf,
+                next_row_start,
+                cur_row,
+                next_row,
                 diffuse_err_3ch,
                 weights,
                 true,
@@ -1361,57 +1749,100 @@ fn dither_image_ordered(
                 1.0 / 16.0
             );
         }
+        core::mem::swap(&mut cur_row, &mut next_row);
     }
 
-    Ok(indices)
+    Ok(())
 }
 
 /// Fast OKLab Floyd-Steinberg dithering for RGBA images (binary transparency).
 fn dither_image_rgba_ordered(
     pixels: &[rgb::RGBA<u8>],
     params: &DitherParams<'_>,
-    mut mpe_acc: Option<&mut MpeAccumulator>,
+    mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
+    let transparent_index = params.palette.transparent_index();
+    let transparent_idx = transparent_index.unwrap_or(0);
+    let run_bias = params.run_priority.bias();
+    let mut indices = vec![0u8; pixels.len()];
+
+    archmage::attuned!(
+        dither_image_rgba_ordered_rows_tier(
+            pixels,
+            &mut indices,
+            params,
+            transparent_index,
+            transparent_idx,
+            run_bias,
+            mpe_acc,
+            stop
+        ),
+        [_v3, _neon, _wasm128, _scalar]
+    )?;
+
+    Ok(indices)
+}
+
+#[allow(clippy::too_many_arguments, unused_mut)]
+#[archmage::attune(_*_t)]
+fn dither_image_rgba_ordered_rows_tier(
+    token: Token,
+    pixels: &[rgb::RGBA<u8>],
+    indices: &mut [u8],
+    params: &DitherParams<'_>,
+    transparent_index: Option<u8>,
+    transparent_idx: u8,
+    run_bias: f32,
+    mut mpe_acc: Option<&mut MpeAccumulator>,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
     let DitherParams {
         width,
         height,
         weights,
         palette,
-        run_priority,
         dither_strength,
         prev_indices,
         precomputed_labs,
         ..
     } = *params;
-    let transparent_index = palette.transparent_index();
-    let transparent_idx = transparent_index.unwrap_or(0);
-    let run_bias = run_priority.bias();
-
-    let mut lab_buf = vec![[0.0f32; 3]; pixels.len()];
-    if let Some(labs) = precomputed_labs {
-        for (dst, src) in lab_buf.iter_mut().zip(labs.iter()) {
-            *dst = [src.l, src.a, src.b];
-        }
-    } else {
-        let rgb_pixels: Vec<rgb::RGB<u8>> = pixels
-            .iter()
-            .map(|p| rgb::RGB::new(p.r, p.g, p.b))
-            .collect();
-        crate::simd::batch_srgb_to_oklab_fast(&rgb_pixels, &mut lab_buf);
+    if width == 0 || height == 0 {
+        return Ok(());
     }
+    let has_cache = palette.has_nn_cache();
+    let entries = palette.entries_oklab();
 
-    let mut indices = vec![0u8; pixels.len()];
+    let mut cur_row = vec![[0.0f32; 3]; width];
+    let mut next_row = vec![[0.0f32; 3]; width];
+    if let Some(labs) = precomputed_labs {
+        load_oklab_row(labs, 0, &mut cur_row);
+    } else {
+        crate::simd::batch_srgb_rgba_to_oklab(&pixels[..width], &mut cur_row);
+    }
 
     let mut poll = RowPoll::new(width, stop);
     for y in 0..height {
         poll.check(y, stop)?;
+        let row_start = y * width;
+        let next_row_start = row_start + width;
+        if y + 1 < height {
+            if let Some(labs) = precomputed_labs {
+                load_oklab_row(labs, next_row_start, &mut next_row);
+            } else {
+                crate::simd::batch_srgb_rgba_to_oklab(
+                    &pixels[next_row_start..next_row_start + width],
+                    &mut next_row,
+                );
+            }
+        }
+
         let forward = y % 2 == 0;
         let mut prev_index: Option<u8> = None;
 
         for x_step in 0..width {
             let x = if forward { x_step } else { width - 1 - x_step };
-            let idx = y * width + x;
+            let idx = row_start + x;
 
             if pixels[idx].a == 0 {
                 indices[idx] = transparent_idx;
@@ -1419,22 +1850,28 @@ fn dither_image_rgba_ordered(
                 continue;
             }
 
-            let current = OKLab::new(lab_buf[idx][0], lab_buf[idx][1], lab_buf[idx][2]);
+            let current = OKLab::new(cur_row[x][0], cur_row[x][1], cur_row[x][2]);
             let p = pixels[idx];
-            let seed = palette.nearest_cached(p.r, p.g, p.b);
+            let seed = if has_cache || prev_indices.is_some() {
+                palette.nearest_cached(p.r, p.g, p.b)
+            } else {
+                0
+            };
 
             let locked = prev_indices.is_some_and(|pi| seed == pi[idx]);
 
             let chosen = if locked {
                 prev_indices.unwrap()[idx]
             } else {
-                let (adj_r, adj_g, adj_b) = oklab_to_srgb(current);
-                let seed2 = palette.nearest_cached(adj_r, adj_g, adj_b);
-                let best = palette.nearest_seeded_2(current, seed, seed2);
-                let best_lab = palette.entries_oklab()[best as usize];
+                let (best, best_dist) = if has_cache {
+                    let seed2 = palette.nearest_cached_oklab(current);
+                    crate::simd::nearest_seeded_2_simd(token, palette, current, seed, seed2)
+                } else {
+                    let b = palette.nearest(current);
+                    (b, current.distance_sq(entries[b as usize]))
+                };
 
                 if run_bias > 0.0 {
-                    let best_dist = current.distance_sq(best_lab);
                     let w = weights[idx];
                     let threshold = run_bias * best_dist * 2.0 * (1.1 - w);
 
@@ -1444,7 +1881,7 @@ fn dither_image_rgba_ordered(
                     if let Some(prev) = prev_index
                         && Some(prev) != transparent_index
                     {
-                        let d = current.distance_sq(palette.entries_oklab()[prev as usize]);
+                        let d = current.distance_sq(entries[prev as usize]);
                         if d < best_dist + threshold && d < alt_dist {
                             alt_idx = prev;
                             alt_dist = d;
@@ -1461,25 +1898,27 @@ fn dither_image_rgba_ordered(
             indices[idx] = chosen;
             prev_index = Some(chosen);
 
-            let chosen_lab = palette.entries_oklab()[chosen as usize];
+            let chosen_lab = entries[chosen as usize];
 
-            if let Some(ref mut acc) = mpe_acc {
-                let orig_lab = srgb_to_oklab(p.r, p.g, p.b);
-                acc.accumulate(idx, orig_lab, chosen_lab, weights[idx]);
+            if let Some(acc) = mpe_acc.as_deref_mut() {
+                let orig_lab =
+                    precomputed_labs.map_or_else(|| srgb_to_oklab(p.r, p.g, p.b), |labs| labs[idx]);
+                acc.accumulate_xy(x, y, orig_lab, chosen_lab, weights[idx]);
             }
 
             let err_l = (current.l - chosen_lab.l) * dither_strength;
             let err_a = (current.a - chosen_lab.a) * dither_strength;
             let err_b = (current.b - chosen_lab.b) * dither_strength;
 
-            diffuse_kernel_3ch_opaque!(
+            diffuse_kernel_3ch_opaque_2row!(
                 forward,
                 x,
                 y,
                 width,
                 height,
-                idx,
-                lab_buf,
+                next_row_start,
+                cur_row,
+                next_row,
                 diffuse_err_3ch,
                 weights,
                 true,
@@ -1493,9 +1932,10 @@ fn dither_image_rgba_ordered(
                 1.0 / 16.0
             );
         }
+        core::mem::swap(&mut cur_row, &mut next_row);
     }
 
-    Ok(indices)
+    Ok(())
 }
 
 /// Fast OKLab Floyd-Steinberg dithering for RGBA with full alpha quantization.
@@ -1562,9 +2002,11 @@ fn dither_image_rgba_alpha_ordered(
             let current = OKLab::new(lab_buf[idx][0], lab_buf[idx][1], lab_buf[idx][2]);
             let p = pixels[idx];
 
-            let undithered_nearest =
-                palette.nearest_with_alpha(srgb_to_oklab(p.r, p.g, p.b), p.a as f32 / 255.0);
-            let locked = prev_indices.is_some_and(|pi| undithered_nearest == pi[idx]);
+            let locked = prev_indices.is_some_and(|pi| {
+                let orig_lab =
+                    precomputed_labs.map_or_else(|| srgb_to_oklab(p.r, p.g, p.b), |labs| labs[idx]);
+                palette.nearest_with_alpha(orig_lab, p.a as f32 / 255.0) == pi[idx]
+            });
 
             let chosen = if locked {
                 prev_indices.unwrap()[idx]
@@ -1603,9 +2045,10 @@ fn dither_image_rgba_alpha_ordered(
             let chosen_lab = palette.entries_oklab()[chosen as usize];
             let chosen_alpha = palette.entries_rgba()[chosen as usize][3] as f32 / 255.0;
 
-            if let Some(ref mut acc) = mpe_acc {
-                let orig_lab = srgb_to_oklab(p.r, p.g, p.b);
-                acc.accumulate(idx, orig_lab, chosen_lab, weights[idx]);
+            if let Some(acc) = mpe_acc.as_deref_mut() {
+                let orig_lab =
+                    precomputed_labs.map_or_else(|| srgb_to_oklab(p.r, p.g, p.b), |labs| labs[idx]);
+                acc.accumulate_xy(x, y, orig_lab, chosen_lab, weights[idx]);
             }
 
             let err_l = (current.l - chosen_lab.l) * dither_strength;
@@ -1692,7 +2135,8 @@ fn dither_image_blue_noise(
         for x in 0..width {
             let idx = y * width + x;
             let p = pixels[idx];
-            let orig_lab = srgb_to_oklab(p.r, p.g, p.b);
+            let orig_lab =
+                precomputed_labs.map_or_else(|| srgb_to_oklab(p.r, p.g, p.b), |labs| labs[idx]);
 
             // Blue noise threshold modulated by edge-aware map
             let t = blue_noise::threshold(x, y) * dither_map[idx];
@@ -1706,8 +2150,7 @@ fn dither_image_blue_noise(
 
             // Two-seed palette search
             let seed = palette.nearest_cached(p.r, p.g, p.b);
-            let (adj_r, adj_g, adj_b) = oklab_to_srgb(noisy);
-            let seed2 = palette.nearest_cached(adj_r, adj_g, adj_b);
+            let seed2 = palette.nearest_cached_oklab(noisy);
             let best = palette.nearest_seeded_2(noisy, seed, seed2);
 
             // Run-priority bias
@@ -1733,9 +2176,9 @@ fn dither_image_blue_noise(
             indices[idx] = chosen;
             prev_index = Some(chosen);
 
-            if let Some(ref mut acc) = mpe_acc {
+            if let Some(acc) = mpe_acc.as_deref_mut() {
                 let chosen_lab = palette.entries_oklab()[chosen as usize];
-                acc.accumulate(idx, orig_lab, chosen_lab, weights[idx]);
+                acc.accumulate_xy(x, y, orig_lab, chosen_lab, weights[idx]);
             }
         }
     }
@@ -1799,7 +2242,8 @@ fn dither_image_rgba_blue_noise(
             }
 
             let p = pixels[idx];
-            let orig_lab = srgb_to_oklab(p.r, p.g, p.b);
+            let orig_lab =
+                precomputed_labs.map_or_else(|| srgb_to_oklab(p.r, p.g, p.b), |labs| labs[idx]);
             let t = blue_noise::threshold(x, y) * dither_map[idx];
 
             let noisy = OKLab::new(
@@ -1809,8 +2253,7 @@ fn dither_image_rgba_blue_noise(
             );
 
             let seed = palette.nearest_cached(p.r, p.g, p.b);
-            let (adj_r, adj_g, adj_b) = oklab_to_srgb(noisy);
-            let seed2 = palette.nearest_cached(adj_r, adj_g, adj_b);
+            let seed2 = palette.nearest_cached_oklab(noisy);
             let best = palette.nearest_seeded_2(noisy, seed, seed2);
 
             let chosen = if run_bias > 0.0 {
@@ -1839,9 +2282,9 @@ fn dither_image_rgba_blue_noise(
             indices[idx] = chosen;
             prev_index = Some(chosen);
 
-            if let Some(ref mut acc) = mpe_acc {
+            if let Some(acc) = mpe_acc.as_deref_mut() {
                 let chosen_lab = palette.entries_oklab()[chosen as usize];
-                acc.accumulate(idx, orig_lab, chosen_lab, weights[idx]);
+                acc.accumulate_xy(x, y, orig_lab, chosen_lab, weights[idx]);
             }
         }
     }
@@ -1912,7 +2355,8 @@ fn dither_image_rgba_alpha_blue_noise(
             }
 
             let p = pixels[idx];
-            let orig_lab = srgb_to_oklab(p.r, p.g, p.b);
+            let orig_lab =
+                precomputed_labs.map_or_else(|| srgb_to_oklab(p.r, p.g, p.b), |labs| labs[idx]);
             let orig_alpha = p.a as f32 / 255.0;
             let t = blue_noise::threshold(x, y) * dither_map[idx];
 
@@ -1951,9 +2395,9 @@ fn dither_image_rgba_alpha_blue_noise(
             indices[idx] = chosen;
             prev_index = Some(chosen);
 
-            if let Some(ref mut acc) = mpe_acc {
+            if let Some(acc) = mpe_acc.as_deref_mut() {
                 let chosen_lab = palette.entries_oklab()[chosen as usize];
-                acc.accumulate(idx, orig_lab, chosen_lab, weights[idx]);
+                acc.accumulate_xy(x, y, orig_lab, chosen_lab, weights[idx]);
             }
         }
     }
@@ -2031,7 +2475,9 @@ fn measure_remap<P>(
         let start = batch * POLL_PIXELS;
         for (i, (pixel, &idx)) in (start..).zip(pixels[start..].iter().zip(indices)) {
             if let Some([r, g, b]) = rgb(pixel) {
-                let original = srgb_to_oklab(r, g, b);
+                let original = params
+                    .precomputed_labs
+                    .map_or_else(|| srgb_to_oklab(r, g, b), |labs| labs[i]);
                 acc.accumulate(i, original, colors[idx as usize], params.weights[i]);
             }
         }

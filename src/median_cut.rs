@@ -222,26 +222,59 @@ fn kmeans_refine(
     const CONVERGENCE_THRESHOLD: f32 = 1e-6; // max centroid movement² to stop
 
     let k = centroids.len();
+    let use_simd = k <= 256;
+    let entry_labs: Vec<OKLab> = if use_simd {
+        entries.iter().map(|(lab, _)| *lab).collect()
+    } else {
+        Vec::new()
+    };
+    let mut assign_buf = if use_simd {
+        vec![0u8; entries.len().min(CANCEL_STRIDE)]
+    } else {
+        Vec::new()
+    };
+    let mut sums_l = vec![0.0f32; k];
+    let mut sums_a = vec![0.0f32; k];
+    let mut sums_b = vec![0.0f32; k];
+    let mut weights = vec![0.0f32; k];
 
     for _ in 0..MAX_ITERS {
         // Cooperative cancellation at the iteration boundary, and inside the
         // per-entry pass at CANCEL_STRIDE cadence — one iteration over a large
         // histogram is tens of ms of nearest-centroid lookups.
         crate::error::check_stop(stop)?;
-        let mut sums_l = vec![0.0f32; k];
-        let mut sums_a = vec![0.0f32; k];
-        let mut sums_b = vec![0.0f32; k];
-        let mut weights = vec![0.0f32; k];
+        sums_l.fill(0.0);
+        sums_a.fill(0.0);
+        sums_b.fill(0.0);
+        weights.fill(0.0);
 
-        // Assign each entry to nearest centroid
-        for chunk in entries.chunks(CANCEL_STRIDE) {
-            crate::error::check_stop(stop)?;
-            for &(lab, w) in chunk {
-                let nearest = find_nearest(&centroids, lab);
-                sums_l[nearest] += lab.l * w;
-                sums_a[nearest] += lab.a * w;
-                sums_b[nearest] += lab.b * w;
-                weights[nearest] += w;
+        if use_simd {
+            let simd_layout = crate::simd::PaletteSimd::from_oklab_slice(&centroids, 0);
+            for (chunk_idx, chunk) in entries.chunks(CANCEL_STRIDE).enumerate() {
+                crate::error::check_stop(stop)?;
+                let start = chunk_idx * CANCEL_STRIDE;
+                let end = start + chunk.len();
+                let assigned = &mut assign_buf[..chunk.len()];
+                simd_layout.nearest_batch(&entry_labs[start..end], assigned);
+                for (&(lab, w), &nearest) in chunk.iter().zip(assigned.iter()) {
+                    let ni = nearest as usize;
+                    sums_l[ni] += lab.l * w;
+                    sums_a[ni] += lab.a * w;
+                    sums_b[ni] += lab.b * w;
+                    weights[ni] += w;
+                }
+            }
+        } else {
+            // Assign each entry to nearest centroid
+            for chunk in entries.chunks(CANCEL_STRIDE) {
+                crate::error::check_stop(stop)?;
+                for &(lab, w) in chunk {
+                    let nearest = find_nearest(&centroids, lab);
+                    sums_l[nearest] += lab.l * w;
+                    sums_a[nearest] += lab.a * w;
+                    sums_b[nearest] += lab.b * w;
+                    weights[nearest] += w;
+                }
             }
         }
 
@@ -534,7 +567,9 @@ pub fn farthest_point_seed(
         return Ok(histogram.iter().map(|(lab, _)| *lab).collect());
     }
 
-    // min_dist[i] = minimum distance² from entry i to any chosen centroid
+    // Precompute sqrt(weight) once instead of K-1 times per entry, and fuse
+    // distance update with next-best selection into one pass per centroid.
+    let sqrt_w: Vec<f32> = histogram.iter().map(|(_, w)| w.sqrt()).collect();
     let mut min_dist = vec![f32::MAX; n];
     let mut centroids = Vec::with_capacity(k);
 
@@ -547,33 +582,45 @@ pub fn farthest_point_seed(
         .unwrap_or(0);
     centroids.push(histogram[first].0);
 
-    // Update min distances from first centroid
+    // Update min distances from first centroid and find second centroid in one pass
+    let mut best_idx = 0usize;
+    let mut best_score = -1.0f32;
+    let c0 = centroids[0];
     for i in 0..n {
-        min_dist[i] = histogram[i].0.distance_sq(centroids[0]);
+        let d = histogram[i].0.distance_sq(c0);
+        min_dist[i] = d;
+        let score = sqrt_w[i] * d;
+        if score > best_score {
+            best_score = score;
+            best_idx = i;
+        }
     }
 
-    for _ in 1..k {
+    for iter in 1..k {
         // Check for cancellation at each seed boundary.
         crate::error::check_stop(stop)?;
-        // Pick entry with max weighted min-distance: sqrt(weight) * min_dist
-        let mut best_idx = 0;
-        let mut best_score = -1.0f32;
-        for i in 0..n {
-            let score = histogram[i].1.sqrt() * min_dist[i];
-            if score > best_score {
-                best_score = score;
-                best_idx = i;
-            }
-        }
-
         let new_centroid = histogram[best_idx].0;
         centroids.push(new_centroid);
 
-        // Update min distances
+        if iter + 1 == k {
+            break;
+        }
+
+        // Update min distances and pick next farthest entry in one pass
+        best_idx = 0;
+        best_score = -1.0f32;
         for i in 0..n {
             let d = histogram[i].0.distance_sq(new_centroid);
-            if d < min_dist[i] {
+            let md = if d < min_dist[i] {
                 min_dist[i] = d;
+                d
+            } else {
+                min_dist[i]
+            };
+            let score = sqrt_w[i] * md;
+            if score > best_score {
+                best_score = score;
+                best_idx = i;
             }
         }
     }
@@ -941,6 +988,249 @@ pub fn refine_against_pixels(
     .at()
 }
 
+/// Fill pre-gathered SoA `NbrBlock`s and separate L1-friendly Voronoi radii
+/// for all centroids from their neighbor lists.
+fn fill_centroid_nbr_blocks(
+    centroids: &[OKLab],
+    neighbors: &[[u8; 16]],
+    half_min_sep_sq: &mut Vec<f32>,
+    blocks: &mut Vec<crate::palette::NbrBlock>,
+) {
+    let k = centroids.len();
+    let count = k.saturating_sub(1).min(16);
+    half_min_sep_sq.clear();
+    half_min_sep_sq.reserve(k);
+    blocks.clear();
+    blocks.reserve(k);
+    for i in 0..k {
+        half_min_sep_sq.push(if count > 0 {
+            centroids[i].distance_sq(centroids[neighbors[i][0] as usize]) * 0.25
+        } else {
+            f32::INFINITY
+        });
+        let mut blk = crate::palette::NbrBlock {
+            l: [[f32::INFINITY; 8]; 2],
+            a: [[f32::INFINITY; 8]; 2],
+            b: [[f32::INFINITY; 8]; 2],
+            idx: [0u8; 16],
+            count: count as u8,
+        };
+        for j in 0..count {
+            let ni = neighbors[i][j];
+            blk.idx[j] = ni;
+            let e = centroids[ni as usize];
+            blk.l[j >> 3][j & 7] = e.l;
+            blk.a[j >> 3][j & 7] = e.a;
+            blk.b[j >> 3][j & 7] = e.b;
+        }
+        blocks.push(blk);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[archmage::attune(_*_t)]
+fn refine_rgb_assign_tier(
+    token: Token,
+    centroids: &[OKLab],
+    half_min_sep_sq: &[f32],
+    blocks: &[crate::palette::NbrBlock],
+    grid_labs: &[OKLab],
+    nn_cache: &mut [u8],
+    rebuild_cache: bool,
+    pixels: &[rgb::RGB<u8>],
+    labs: &[OKLab],
+    weights: &[f32],
+    assignments: &mut [u8],
+    iter: usize,
+    offset: usize,
+    stride: usize,
+    sums_l: &mut [f64],
+    sums_a: &mut [f64],
+    sums_b: &mut [f64],
+    total_w: &mut [f64],
+    stop: &dyn enough::Stop,
+) -> crate::Result<(usize, usize)> {
+    if rebuild_cache {
+        for (i, lab) in grid_labs.iter().enumerate() {
+            let seed = nn_cache[i];
+            nn_cache[i] = crate::simd::nearest_seeded_raw_simd(
+                token,
+                centroids,
+                half_min_sep_sq,
+                blocks,
+                *lab,
+                seed,
+            )
+            .0;
+        }
+    }
+
+    let n = pixels.len();
+    let mut changed_count: usize = 0;
+    let mut sampled_count: usize = 0;
+    let mut i = offset;
+    while i < n {
+        crate::error::check_stop(stop)?;
+        let band_end = i
+            .saturating_add(stride.saturating_mul(CANCEL_STRIDE))
+            .min(n);
+        while i < band_end {
+            let pixel = &pixels[i];
+            let weight = weights[i];
+            let lab = labs[i];
+            sampled_count += 1;
+
+            let nearest = if iter > 0 {
+                let prev = assignments[i] as usize;
+                let d = lab.distance_sq(centroids[prev]);
+                if d < half_min_sep_sq[prev] {
+                    prev
+                } else {
+                    let seed = centroid_cache_lookup(nn_cache, pixel.r, pixel.g, pixel.b) as u8;
+                    crate::simd::nearest_seeded_raw_simd(
+                        token,
+                        centroids,
+                        half_min_sep_sq,
+                        blocks,
+                        lab,
+                        seed,
+                    )
+                    .0 as usize
+                }
+            } else {
+                let seed = centroid_cache_lookup(nn_cache, pixel.r, pixel.g, pixel.b) as u8;
+                crate::simd::nearest_seeded_raw_simd(
+                    token,
+                    centroids,
+                    half_min_sep_sq,
+                    blocks,
+                    lab,
+                    seed,
+                )
+                .0 as usize
+            };
+
+            if iter > 0 && assignments[i] != nearest as u8 {
+                changed_count += 1;
+            }
+            assignments[i] = nearest as u8;
+            let w = weight as f64;
+            sums_l[nearest] += lab.l as f64 * w;
+            sums_a[nearest] += lab.a as f64 * w;
+            sums_b[nearest] += lab.b as f64 * w;
+            total_w[nearest] += w;
+
+            i += stride;
+        }
+    }
+
+    Ok((changed_count, sampled_count))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[archmage::attune(_*_t)]
+fn refine_rgba_assign_tier(
+    token: Token,
+    centroids: &[OKLab],
+    half_min_sep_sq: &[f32],
+    blocks: &[crate::palette::NbrBlock],
+    grid_labs: &[OKLab],
+    nn_cache: &mut [u8],
+    rebuild_cache: bool,
+    pixels: &[rgb::RGBA<u8>],
+    labs: &[OKLab],
+    weights: &[f32],
+    assignments: &mut [u8],
+    iter: usize,
+    offset: usize,
+    stride: usize,
+    sums_l: &mut [f64],
+    sums_a: &mut [f64],
+    sums_b: &mut [f64],
+    total_w: &mut [f64],
+    stop: &dyn enough::Stop,
+) -> crate::Result<(usize, usize)> {
+    if rebuild_cache {
+        for (i, lab) in grid_labs.iter().enumerate() {
+            let seed = nn_cache[i];
+            nn_cache[i] = crate::simd::nearest_seeded_raw_simd(
+                token,
+                centroids,
+                half_min_sep_sq,
+                blocks,
+                *lab,
+                seed,
+            )
+            .0;
+        }
+    }
+
+    let n = pixels.len();
+    let mut changed_count: usize = 0;
+    let mut sampled_count: usize = 0;
+    let mut i = offset;
+    while i < n {
+        crate::error::check_stop(stop)?;
+        let band_end = i
+            .saturating_add(stride.saturating_mul(CANCEL_STRIDE))
+            .min(n);
+        while i < band_end {
+            let pixel = &pixels[i];
+            if pixel.a == 0 {
+                i += stride;
+                continue;
+            }
+            let weight = weights[i];
+            let lab = labs[i];
+            sampled_count += 1;
+
+            let nearest = if iter > 0 {
+                let prev = assignments[i] as usize;
+                let d = lab.distance_sq(centroids[prev]);
+                if d < half_min_sep_sq[prev] {
+                    prev
+                } else {
+                    let seed = centroid_cache_lookup(nn_cache, pixel.r, pixel.g, pixel.b) as u8;
+                    crate::simd::nearest_seeded_raw_simd(
+                        token,
+                        centroids,
+                        half_min_sep_sq,
+                        blocks,
+                        lab,
+                        seed,
+                    )
+                    .0 as usize
+                }
+            } else {
+                let seed = centroid_cache_lookup(nn_cache, pixel.r, pixel.g, pixel.b) as u8;
+                crate::simd::nearest_seeded_raw_simd(
+                    token,
+                    centroids,
+                    half_min_sep_sq,
+                    blocks,
+                    lab,
+                    seed,
+                )
+                .0 as usize
+            };
+
+            if iter > 0 && assignments[i] != nearest as u8 {
+                changed_count += 1;
+            }
+            assignments[i] = nearest as u8;
+            let w = weight as f64;
+            sums_l[nearest] += lab.l as f64 * w;
+            sums_a[nearest] += lab.a as f64 * w;
+            sums_b[nearest] += lab.b as f64 * w;
+            total_w[nearest] += w;
+
+            i += stride;
+        }
+    }
+
+    Ok((changed_count, sampled_count))
+}
+
 /// Pixel-level k-means refinement using pre-computed OKLab values.
 ///
 /// Same as [`refine_against_pixels`] but skips the sRGB→OKLab batch conversion.
@@ -969,14 +1259,13 @@ pub fn refine_against_pixels_from_labs(
     // Persistent acceleration structures, reused across iterations
     let mut nn_cache = build_centroid_nn_cache(&centroids, &grid_labs);
     let mut neighbors = build_centroid_neighbors(&centroids);
+    let mut half_min_sep_sq = Vec::with_capacity(k);
+    let mut blocks = Vec::with_capacity(k);
+    fill_centroid_nbr_blocks(&centroids, &neighbors, &mut half_min_sep_sq, &mut blocks);
     let mut old_centroids = centroids.clone();
 
     // Per-pixel assignments for triangle-inequality skip on iterations 1+
     let mut assignments = vec![0u8; n];
-
-    // Per-centroid skip threshold: dist_sq(centroid, nearest_other) / 4.
-    // If a pixel is closer than this to its assigned centroid, it can't change.
-    let mut skip_threshold = compute_skip_thresholds(&centroids, &neighbors);
 
     // Subsampling: if we have more pixels than max_samples, stride through them.
     // The stride offset rotates each iteration to cover different pixels.
@@ -985,74 +1274,53 @@ pub fn refine_against_pixels_from_labs(
     // Prime for rotating offset each iteration
     const OFFSET_PRIME: usize = 7;
 
+    let mut sums_l = vec![0.0f64; k];
+    let mut sums_a = vec![0.0f64; k];
+    let mut sums_b = vec![0.0f64; k];
+    let mut total_w = vec![0.0f64; k];
+
     for iter in 0..iterations {
         // Poll before each iteration and in batches during pixel assignment.
         crate::error::check_stop(stop)?;
         if iter > 0 {
-            // Incremental rebuild: neighbors first (need current centroids),
-            // then cache (needs updated neighbors for seeded search).
             rebuild_neighbors_incremental(&centroids, &old_centroids, &mut neighbors);
-            rebuild_nn_cache_seeded(&centroids, &grid_labs, &mut nn_cache, &neighbors);
-            skip_threshold = compute_skip_thresholds(&centroids, &neighbors);
+            fill_centroid_nbr_blocks(&centroids, &neighbors, &mut half_min_sep_sq, &mut blocks);
         }
 
-        let mut sums_l = vec![0.0f64; k];
-        let mut sums_a = vec![0.0f64; k];
-        let mut sums_b = vec![0.0f64; k];
-        let mut total_w = vec![0.0f64; k];
-        let mut changed_count: usize = 0;
-        let mut sampled_count: usize = 0;
+        sums_l.fill(0.0);
+        sums_a.fill(0.0);
+        sums_b.fill(0.0);
+        total_w.fill(0.0);
 
-        // Compute iteration offset for subsampling rotation
         let offset = if needs_subsample {
             (iter * OFFSET_PRIME) % stride
         } else {
             0
         };
 
-        let mut i = offset;
-        while i < n {
-            // Only commit centroids after a complete assignment pass.
-            crate::error::check_stop(stop)?;
-            let band_end = i
-                .saturating_add(stride.saturating_mul(CANCEL_STRIDE))
-                .min(n);
-            while i < band_end {
-                let pixel = &pixels[i];
-                let weight = weights[i];
-                let lab = labs[i];
-                sampled_count += 1;
-
-                // Triangle-inequality early exit: if the pixel is closer to its
-                // current centroid than half the distance to the nearest other
-                // centroid, no reassignment is possible.
-                let nearest = if iter > 0 {
-                    let prev = assignments[i] as usize;
-                    let d = lab.distance_sq(centroids[prev]);
-                    if d < skip_threshold[prev] {
-                        prev
-                    } else {
-                        let seed = centroid_cache_lookup(&nn_cache, pixel.r, pixel.g, pixel.b);
-                        find_nearest_seeded(&centroids, lab, seed, &neighbors)
-                    }
-                } else {
-                    let seed = centroid_cache_lookup(&nn_cache, pixel.r, pixel.g, pixel.b);
-                    find_nearest_seeded(&centroids, lab, seed, &neighbors)
-                };
-
-                if iter > 0 && assignments[i] != nearest as u8 {
-                    changed_count += 1;
-                }
-                assignments[i] = nearest as u8;
-                let w = weight as f64;
-                sums_l[nearest] += lab.l as f64 * w;
-                sums_a[nearest] += lab.a as f64 * w;
-                sums_b[nearest] += lab.b as f64 * w;
-                total_w[nearest] += w;
-
-                i += stride;
-            }
-        }
+        let (changed_count, sampled_count) = archmage::attuned!(
+            refine_rgb_assign_tier(
+                &centroids,
+                &half_min_sep_sq,
+                &blocks,
+                &grid_labs,
+                &mut nn_cache,
+                iter > 0,
+                pixels,
+                labs,
+                weights,
+                &mut assignments,
+                iter,
+                offset,
+                stride,
+                &mut sums_l,
+                &mut sums_a,
+                &mut sums_b,
+                &mut total_w,
+                stop
+            ),
+            [_v3, _neon, _wasm128, _scalar]
+        )?;
 
         // Save centroids before update (for incremental neighbor rebuild next iter)
         old_centroids.copy_from_slice(&centroids);
@@ -1148,29 +1416,33 @@ pub fn refine_against_pixels_rgba_from_labs(
     // Persistent acceleration structures, reused across iterations
     let mut nn_cache = build_centroid_nn_cache(&centroids, &grid_labs);
     let mut neighbors = build_centroid_neighbors(&centroids);
+    let mut half_min_sep_sq = Vec::with_capacity(k);
+    let mut blocks = Vec::with_capacity(k);
+    fill_centroid_nbr_blocks(&centroids, &neighbors, &mut half_min_sep_sq, &mut blocks);
     let mut old_centroids = centroids.clone();
     let mut assignments = vec![0u8; n];
-    let mut skip_threshold = compute_skip_thresholds(&centroids, &neighbors);
 
     let needs_subsample = n > max_samples && max_samples > 0;
     let stride = if needs_subsample { n / max_samples } else { 1 };
     const OFFSET_PRIME: usize = 7;
+
+    let mut sums_l = vec![0.0f64; k];
+    let mut sums_a = vec![0.0f64; k];
+    let mut sums_b = vec![0.0f64; k];
+    let mut total_w = vec![0.0f64; k];
 
     for iter in 0..iterations {
         // Poll before each iteration and in batches during pixel assignment.
         crate::error::check_stop(stop)?;
         if iter > 0 {
             rebuild_neighbors_incremental(&centroids, &old_centroids, &mut neighbors);
-            rebuild_nn_cache_seeded(&centroids, &grid_labs, &mut nn_cache, &neighbors);
-            skip_threshold = compute_skip_thresholds(&centroids, &neighbors);
+            fill_centroid_nbr_blocks(&centroids, &neighbors, &mut half_min_sep_sq, &mut blocks);
         }
 
-        let mut sums_l = vec![0.0f64; k];
-        let mut sums_a = vec![0.0f64; k];
-        let mut sums_b = vec![0.0f64; k];
-        let mut total_w = vec![0.0f64; k];
-        let mut changed_count: usize = 0;
-        let mut sampled_count: usize = 0;
+        sums_l.fill(0.0);
+        sums_a.fill(0.0);
+        sums_b.fill(0.0);
+        total_w.fill(0.0);
 
         let offset = if needs_subsample {
             (iter * OFFSET_PRIME) % stride
@@ -1178,50 +1450,29 @@ pub fn refine_against_pixels_rgba_from_labs(
             0
         };
 
-        let mut i = offset;
-        while i < n {
-            // Only commit centroids after a complete assignment pass.
-            crate::error::check_stop(stop)?;
-            let band_end = i
-                .saturating_add(stride.saturating_mul(CANCEL_STRIDE))
-                .min(n);
-            while i < band_end {
-                let pixel = &pixels[i];
-                if pixel.a == 0 {
-                    i += stride;
-                    continue;
-                }
-                let weight = weights[i];
-                let lab = labs[i];
-                sampled_count += 1;
-
-                let nearest = if iter > 0 {
-                    let prev = assignments[i] as usize;
-                    let d = lab.distance_sq(centroids[prev]);
-                    if d < skip_threshold[prev] {
-                        prev
-                    } else {
-                        let seed = centroid_cache_lookup(&nn_cache, pixel.r, pixel.g, pixel.b);
-                        find_nearest_seeded(&centroids, lab, seed, &neighbors)
-                    }
-                } else {
-                    let seed = centroid_cache_lookup(&nn_cache, pixel.r, pixel.g, pixel.b);
-                    find_nearest_seeded(&centroids, lab, seed, &neighbors)
-                };
-
-                if iter > 0 && assignments[i] != nearest as u8 {
-                    changed_count += 1;
-                }
-                assignments[i] = nearest as u8;
-                let w = weight as f64;
-                sums_l[nearest] += lab.l as f64 * w;
-                sums_a[nearest] += lab.a as f64 * w;
-                sums_b[nearest] += lab.b as f64 * w;
-                total_w[nearest] += w;
-
-                i += stride;
-            }
-        }
+        let (changed_count, sampled_count) = archmage::attuned!(
+            refine_rgba_assign_tier(
+                &centroids,
+                &half_min_sep_sq,
+                &blocks,
+                &grid_labs,
+                &mut nn_cache,
+                iter > 0,
+                pixels,
+                labs,
+                weights,
+                &mut assignments,
+                iter,
+                offset,
+                stride,
+                &mut sums_l,
+                &mut sums_a,
+                &mut sums_b,
+                &mut total_w,
+                stop
+            ),
+            [_v3, _neon, _wasm128, _scalar]
+        )?;
 
         // Save centroids before update (for incremental neighbor rebuild next iter)
         old_centroids.copy_from_slice(&centroids);
@@ -1301,20 +1552,6 @@ fn build_centroid_nn_cache(centroids: &[OKLab], grid_labs: &[OKLab]) -> Vec<u8> 
     cache
 }
 
-/// Rebuild the NN cache using the previous cache as seed + neighbor refinement.
-/// 4096 × 17 distance checks instead of 4096 × 256 brute-force.
-fn rebuild_nn_cache_seeded(
-    centroids: &[OKLab],
-    grid_labs: &[OKLab],
-    cache: &mut [u8],
-    neighbors: &[[u8; 16]],
-) {
-    for (i, lab) in grid_labs.iter().enumerate() {
-        let seed = cache[i] as usize;
-        cache[i] = find_nearest_seeded(centroids, *lab, seed, neighbors) as u8;
-    }
-}
-
 /// Compute 16 nearest neighbors for each centroid (brute-force, first iteration).
 fn build_centroid_neighbors(centroids: &[OKLab]) -> Vec<[u8; 16]> {
     let n = centroids.len();
@@ -1327,19 +1564,31 @@ fn build_centroid_neighbors(centroids: &[OKLab]) -> Vec<[u8; 16]> {
     neighbors
 }
 
-/// Rebuild neighbor list for a single centroid.
+/// Rebuild neighbor list for a single centroid using a stack buffer and
+/// partial selection (`O(n)` instead of `O(n log n)` heap sort).
 fn rebuild_neighbors_for(i: usize, centroids: &[OKLab], out: &mut [u8; 16]) {
-    let n = centroids.len();
     const K: usize = 16;
 
-    let mut dists: Vec<(u8, f32)> = (0..n)
-        .filter(|&j| j != i)
-        .map(|j| (j as u8, centroids[i].distance_sq(centroids[j])))
-        .collect();
-    dists.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(core::cmp::Ordering::Equal));
-    let count = dists.len().min(K);
+    let mut dists = [(0u8, 0.0f32); 256];
+    let mut len = 0usize;
+    let ci = centroids[i];
+    for (j, &cj) in centroids.iter().enumerate() {
+        if j != i {
+            dists[len] = (j as u8, ci.distance_sq(cj));
+            len += 1;
+        }
+    }
+    let slice = &mut dists[..len];
+    let count = len.min(K);
+    if len > count {
+        slice.select_nth_unstable_by(count, |a, b| {
+            a.1.partial_cmp(&b.1).unwrap_or(core::cmp::Ordering::Equal)
+        });
+    }
+    slice[..count]
+        .sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(core::cmp::Ordering::Equal));
     for k in 0..count {
-        out[k] = dists[k].0;
+        out[k] = slice[k].0;
     }
 }
 
@@ -1369,46 +1618,6 @@ fn rebuild_neighbors_incremental(
             rebuild_neighbors_for(i, centroids, &mut neighbors[i]);
         }
     }
-}
-
-/// Compute per-centroid skip thresholds for triangle-inequality early exit.
-///
-/// For centroid i, if a pixel's distance² to centroid i is less than
-/// `dist²(i, nearest_other) / 4`, then no other centroid can be closer
-/// (by triangle inequality). The /4 is because we compare squared distances:
-/// `d(p,i) < d(i,j)/2` becomes `d²(p,i) < d²(i,j)/4`.
-fn compute_skip_thresholds(centroids: &[OKLab], neighbors: &[[u8; 16]]) -> Vec<f32> {
-    centroids
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let nearest_other = neighbors[i][0] as usize;
-            c.distance_sq(centroids[nearest_other]) * 0.25
-        })
-        .collect()
-}
-
-/// Find nearest centroid using seed + neighbor refinement (17 checks vs 256).
-#[inline]
-fn find_nearest_seeded(
-    centroids: &[OKLab],
-    color: OKLab,
-    seed: usize,
-    neighbors: &[[u8; 16]],
-) -> usize {
-    let mut best_idx = seed;
-    let mut best_dist = color.distance_sq(centroids[seed]);
-
-    for &nbr in &neighbors[seed] {
-        let ni = nbr as usize;
-        let d = color.distance_sq(centroids[ni]);
-        if d < best_dist {
-            best_dist = d;
-            best_idx = ni;
-        }
-    }
-
-    best_idx
 }
 
 /// Look up nearest centroid seed from 4-bit sRGB cache.

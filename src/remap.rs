@@ -111,14 +111,14 @@ impl ViterbiBufs {
     }
 }
 
-/// Per-scanline Viterbi DP using pre-computed OKLab values.
-///
-/// Same as [`viterbi_scanline`] but reads from `labs[x]` instead of
-/// converting `pixels[x]` to OKLab. The `pixels` are still needed for
-/// the sRGB NN cache lookup.
+/// Per-scanline Viterbi DP using pre-computed OKLab values and hoisted SIMD
+/// seeded neighbor search + exact dominated-candidate pruning.
 #[allow(clippy::too_many_arguments)]
-fn viterbi_scanline_with_labs(
-    pixels: &[rgb::RGB<u8>],
+#[inline(always)]
+fn viterbi_scanline_with_labs_simd<T: magetypes::simd::backends::F32x8Convert, P>(
+    token: T,
+    pixels: &[P],
+    rgb_of: impl Fn(&P) -> (u8, u8, u8),
     labs: &[OKLab],
     weights: &[f32],
     palette: &Palette,
@@ -138,28 +138,70 @@ fn viterbi_scanline_with_labs(
     let cand_counts = &mut bufs.cand_counts[..n];
     let quality_costs = &mut bufs.quality_costs[..n];
 
-    let mut knn_buf = [0u8; 4];
+    let mut knn_idx = [0u8; 4];
+    let mut knn_dist = [0.0f32; 4];
     let has_cache = palette.has_nn_cache();
 
     for x in 0..n {
+        let current_idx = indices[x];
+        let w = weights[x];
+        // Exact pruning bound: switching away from `current_idx` (emission cost 0)
+        // can save at most the transition cost entering x plus the transition cost
+        // leaving x. Any alternative candidate with `w * dist_sq > budget` is
+        // strictly dominated and cannot appear on an optimal path.
+        let trans_in = if x > 0 { lambda * (1.0 - w) } else { 0.0 };
+        let trans_out = if x + 1 < n {
+            lambda * (1.0 - weights[x + 1])
+        } else {
+            0.0
+        };
+        let budget = trans_in + trans_out;
+
+        if budget <= 0.0 {
+            candidates[x][0] = current_idx;
+            cand_counts[x] = 1;
+            quality_costs[x][0] = 0.0;
+            continue;
+        }
+
+        let max_dist_sq = if w > 0.0 { budget / w } else { f32::INFINITY };
         let lab = labs[x];
         let found = if has_cache {
-            let seed = palette.nearest_cached(pixels[x].r, pixels[x].g, pixels[x].b);
-            palette.k_nearest_seeded(lab, seed, &mut knn_buf[..k])
+            let (r, g, b) = rgb_of(&pixels[x]);
+            let seed = palette.nearest_cached(r, g, b);
+            crate::simd::k_nearest_seeded_dists_simd(
+                token,
+                palette,
+                lab,
+                seed,
+                max_dist_sq,
+                &mut knn_idx[..k],
+                &mut knn_dist[..k],
+            )
         } else {
-            palette.k_nearest_into(lab, &mut knn_buf[..k])
+            let f = palette.k_nearest_into(lab, &mut knn_idx[..k]);
+            for j in 0..f {
+                knn_dist[j] = palette.distance_sq(lab, knn_idx[j]);
+            }
+            f
         };
 
         let mut count = 0usize;
-        let current_idx = indices[x];
         let mut dith_pos = None;
 
-        for &k in &knn_buf[..found] {
-            candidates[x][count] = k;
-            if k == current_idx {
+        for j in 0..found {
+            let cand = knn_idx[j];
+            let dist = knn_dist[j];
+            if cand == current_idx {
+                candidates[x][count] = cand;
+                quality_costs[x][count] = 0.0;
                 dith_pos = Some(count);
+                count += 1;
+            } else if dist <= max_dist_sq {
+                candidates[x][count] = cand;
+                quality_costs[x][count] = w * dist;
+                count += 1;
             }
-            count += 1;
         }
 
         if dith_pos.is_none() {
@@ -167,20 +209,11 @@ fn viterbi_scanline_with_labs(
                 count -= 1;
             }
             candidates[x][count] = current_idx;
-            dith_pos = Some(count);
+            quality_costs[x][count] = 0.0;
             count += 1;
         }
 
-        let dith_pos = dith_pos.unwrap();
         cand_counts[x] = count as u8;
-
-        for j in 0..count {
-            quality_costs[x][j] = if j == dith_pos {
-                0.0
-            } else {
-                weights[x] * palette.distance_sq(lab, candidates[x][j])
-            };
-        }
     }
 
     let k0 = cand_counts[0] as usize;
@@ -191,28 +224,54 @@ fn viterbi_scanline_with_labs(
     for x in 1..n {
         let k_cur = cand_counts[x] as usize;
         let k_prev = cand_counts[x - 1] as usize;
-        let mut new_dp = [f32::MAX; 5];
-        let mut bp = [0u8; 5];
-
         let w = weights[x];
         let trans_cost = lambda * (1.0 - w);
 
+        if k_cur == 1 && k_prev == 1 {
+            let transition = if candidates[x - 1][0] == candidates[x][0] {
+                0.0
+            } else {
+                trans_cost
+            };
+            dp[0] += quality_costs[x][0] + transition;
+            backptrs[x][0] = 0;
+            continue;
+        }
+
+        // O(K) Potts transition: min_i (dp[i] + (prev[i] != cand_j) * trans_cost)
+        // equals min(min_dp_prev + trans_cost, dp[match_i]) where match_i is the
+        // unique predecessor with prev[match_i] == cand_j (if any).
+        let mut min_dp_prev = dp[0];
+        let mut min_prev_i = 0u8;
+        for (i, &val) in dp.iter().enumerate().take(k_prev).skip(1) {
+            if val < min_dp_prev {
+                min_dp_prev = val;
+                min_prev_i = i as u8;
+            }
+        }
+        let switch_base = min_dp_prev + trans_cost;
+
+        let prev_cands = &candidates[x - 1];
+        let cur_cands = &candidates[x];
+        let cur_q = &quality_costs[x];
+
+        let mut new_dp = [f32::MAX; 5];
+        let mut bp = [0u8; 5];
+
         for j in 0..k_cur {
-            let q_cost = quality_costs[x][j];
-            let cand_j = candidates[x][j];
+            let cand_j = cur_cands[j];
+            let mut best_prev = switch_base;
+            let mut best_i = min_prev_i;
 
             for i in 0..k_prev {
-                let transition = if candidates[x - 1][i] == cand_j {
-                    0.0
-                } else {
-                    trans_cost
-                };
-                let total = dp[i] + q_cost + transition;
-                if total < new_dp[j] {
-                    new_dp[j] = total;
-                    bp[j] = i as u8;
+                if prev_cands[i] == cand_j && dp[i] < best_prev {
+                    best_prev = dp[i];
+                    best_i = i as u8;
+                    break;
                 }
             }
+            new_dp[j] = best_prev + cur_q[j];
+            bp[j] = best_i;
         }
 
         dp = new_dp;
@@ -237,11 +296,10 @@ fn viterbi_scanline_with_labs(
     }
 }
 
-/// Per-scanline Viterbi DP using pre-computed OKLab values.
-///
-/// Same as `viterbi_refine` but skips sRGB→OKLab conversion.
 #[allow(clippy::too_many_arguments)]
-pub fn viterbi_refine_with_labs(
+#[archmage::attune(_*_t)]
+fn viterbi_refine_rgb_tier(
+    token: Token,
     pixels: &[rgb::RGB<u8>],
     labs: &[OKLab],
     width: usize,
@@ -252,10 +310,6 @@ pub fn viterbi_refine_with_labs(
     lambda: f32,
     stop: &dyn enough::Stop,
 ) -> crate::Result<()> {
-    if width <= 1 || lambda <= 0.0 {
-        return Ok(());
-    }
-
     const K: usize = 4;
     let mut bufs = ViterbiBufs::new(width);
 
@@ -268,8 +322,10 @@ pub fn viterbi_refine_with_labs(
         let row_weights = &weights[row_start..row_start + width];
         let row_indices = &mut indices[row_start..row_start + width];
 
-        viterbi_scanline_with_labs(
+        viterbi_scanline_with_labs_simd(
+            token,
             row,
+            |p| (p.r, p.g, p.b),
             row_labs,
             row_weights,
             palette,
@@ -282,9 +338,10 @@ pub fn viterbi_refine_with_labs(
     Ok(())
 }
 
-/// Per-scanline Viterbi DP for RGBA images using pre-computed OKLab values.
 #[allow(clippy::too_many_arguments)]
-pub fn viterbi_refine_rgba_with_labs(
+#[archmage::attune(_*_t)]
+fn viterbi_refine_rgba_tier(
+    token: Token,
     pixels: &[rgb::RGBA<u8>],
     labs: &[OKLab],
     width: usize,
@@ -295,10 +352,6 @@ pub fn viterbi_refine_rgba_with_labs(
     lambda: f32,
     stop: &dyn enough::Stop,
 ) -> crate::Result<()> {
-    if width <= 1 || lambda <= 0.0 {
-        return Ok(());
-    }
-
     const K: usize = 4;
     let transparent_idx = palette.transparent_index().unwrap_or(0);
     let mut bufs = ViterbiBufs::new(width);
@@ -317,23 +370,16 @@ pub fn viterbi_refine_rgba_with_labs(
                 if let Some(start) = seg_start {
                     let seg_len = x - start;
                     if seg_len > 1 {
-                        let seg_pixels: Vec<rgb::RGB<u8>> = (start..x)
-                            .map(|sx| {
-                                let p = &pixels[row_start + sx];
-                                rgb::RGB {
-                                    r: p.r,
-                                    g: p.g,
-                                    b: p.b,
-                                }
-                            })
-                            .collect();
+                        let seg_pixels = &pixels[row_start + start..row_start + x];
                         let seg_labs = &labs[row_start + start..row_start + x];
                         let seg_weights = &weights[row_start + start..row_start + x];
                         let seg_indices = &mut indices[row_start + start..row_start + x];
 
                         bufs.ensure_capacity(seg_len);
-                        viterbi_scanline_with_labs(
-                            &seg_pixels,
+                        viterbi_scanline_with_labs_simd(
+                            token,
+                            seg_pixels,
+                            |p| (p.r, p.g, p.b),
                             seg_labs,
                             seg_weights,
                             palette,
@@ -355,6 +401,56 @@ pub fn viterbi_refine_rgba_with_labs(
         }
     }
     Ok(())
+}
+
+/// Per-scanline Viterbi DP using pre-computed OKLab values.
+///
+/// Same as `viterbi_refine` but skips sRGB→OKLab conversion.
+#[allow(clippy::too_many_arguments)]
+pub fn viterbi_refine_with_labs(
+    pixels: &[rgb::RGB<u8>],
+    labs: &[OKLab],
+    width: usize,
+    height: usize,
+    weights: &[f32],
+    palette: &Palette,
+    indices: &mut [u8],
+    lambda: f32,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
+    if width <= 1 || lambda <= 0.0 {
+        return Ok(());
+    }
+    archmage::attuned!(
+        viterbi_refine_rgb_tier(
+            pixels, labs, width, height, weights, palette, indices, lambda, stop
+        ),
+        [_v3, _neon, _wasm128, _scalar]
+    )
+}
+
+/// Per-scanline Viterbi DP for RGBA images using pre-computed OKLab values.
+#[allow(clippy::too_many_arguments)]
+pub fn viterbi_refine_rgba_with_labs(
+    pixels: &[rgb::RGBA<u8>],
+    labs: &[OKLab],
+    width: usize,
+    height: usize,
+    weights: &[f32],
+    palette: &Palette,
+    indices: &mut [u8],
+    lambda: f32,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
+    if width <= 1 || lambda <= 0.0 {
+        return Ok(());
+    }
+    archmage::attuned!(
+        viterbi_refine_rgba_tier(
+            pixels, labs, width, height, weights, palette, indices, lambda, stop
+        ),
+        [_v3, _neon, _wasm128, _scalar]
+    )
 }
 
 /// Lightweight run-extension post-pass using pre-computed OKLab values.

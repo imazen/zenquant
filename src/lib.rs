@@ -905,15 +905,11 @@ macro_rules! quantize_rgba_body {
 
         dispatch_call!($mode, $observer, masking, use_masking, kmeans_iters);
 
-        // Compute OKLab once from RGB channels — shared across dither, viterbi, joint, k-means
-        let rgb_pixels: Vec<rgb::RGB<u8>> = $pixels
-            .iter()
-            .map(|p| rgb::RGB::new(p.r, p.g, p.b))
-            .collect();
-        let labs = simd::batch_srgb_to_oklab_vec(&rgb_pixels);
+        // Compute OKLab once from RGB channels — shared across masking, histogram, dither, viterbi, joint, k-means
+        let labs = simd::batch_srgb_rgba_to_oklab_vec($pixels);
 
         let weights = if use_masking {
-            masking::compute_masking_weights_rgba_with_stop($pixels, $width, $height, $stop).at().at_str("compute RGBA masking weights")?
+            masking::compute_masking_weights_from_labs_with_stop(&labs, $width, $height, $stop).at().at_str("compute RGBA masking weights")?
         } else {
             vec![1.0f32; $pixels.len()]
         };
@@ -921,7 +917,7 @@ macro_rules! quantize_rgba_body {
         let (pal, mut indices) = if tuning.alpha_mode == AlphaMode::Full {
             // Full alpha quantization: 4D OKLabA pipeline
             let (hist, has_transparent) =
-                histogram::build_histogram_alpha($pixels, &weights, $stop).at().at_str("build alpha histogram")?;
+                histogram::build_histogram_alpha_from_labs($pixels, &labs, &weights, $stop).at().at_str("build alpha histogram")?;
             let opaque_colors = if has_transparent {
                 max_colors.saturating_sub(1)
             } else {
@@ -1008,7 +1004,7 @@ macro_rules! quantize_rgba_body {
         } else {
             // Binary transparency: opaque pipeline with transparent index
             let (hist, has_transparent) =
-                histogram::build_histogram_rgba_with_stop($pixels, &weights, $stop).at().at_str("build RGBA histogram")?;
+                histogram::build_histogram_rgba_from_labs_with_stop($pixels, &labs, &weights, $stop).at().at_str("build RGBA histogram")?;
             let opaque_colors = if has_transparent {
                 max_colors.saturating_sub(1)
             } else {

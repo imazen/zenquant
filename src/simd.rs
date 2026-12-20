@@ -68,6 +68,44 @@ fn fused_madd<T: F32x8Convert, const RELAXED_FUSES: bool>(
 // Batch sRGB → OKLab conversion
 // ============================================================================
 
+/// Pixel input trait for unified RGB/RGBA batch sRGB→OKLab conversion.
+trait SrgbPixel {
+    fn rgb(&self) -> (u8, u8, u8);
+}
+
+impl SrgbPixel for rgb::RGB<u8> {
+    #[inline(always)]
+    fn rgb(&self) -> (u8, u8, u8) {
+        (self.r, self.g, self.b)
+    }
+}
+
+impl SrgbPixel for rgb::RGBA<u8> {
+    #[inline(always)]
+    fn rgb(&self) -> (u8, u8, u8) {
+        (self.r, self.g, self.b)
+    }
+}
+
+/// Output slot trait for unified `[f32; 3]` / `OKLab` batch writes.
+trait LabSlot {
+    fn from_lab(l: f32, a: f32, b: f32) -> Self;
+}
+
+impl LabSlot for [f32; 3] {
+    #[inline(always)]
+    fn from_lab(l: f32, a: f32, b: f32) -> Self {
+        [l, a, b]
+    }
+}
+
+impl LabSlot for OKLab {
+    #[inline(always)]
+    fn from_lab(l: f32, a: f32, b: f32) -> Self {
+        OKLab::new(l, a, b)
+    }
+}
+
 /// Convert a slice of sRGB pixels to OKLab, writing `[L, a, b]` triples.
 ///
 /// Uses batches of eight lanes, including the padded tail, with one rounding
@@ -85,72 +123,100 @@ pub(crate) fn batch_srgb_to_oklab_fast(pixels: &[rgb::RGB<u8>], out: &mut [[f32;
     batch_srgb_to_oklab(pixels, out);
 }
 
-/// Convert a slice of sRGB pixels to a Vec<OKLab>.
+/// Convert a slice of sRGB pixels directly to a `Vec<OKLab>` without an
+/// intermediate `Vec<[f32; 3]>` copy.
 pub(crate) fn batch_srgb_to_oklab_vec(pixels: &[rgb::RGB<u8>]) -> Vec<OKLab> {
-    let mut buf = vec![[0.0f32; 3]; pixels.len()];
-    batch_srgb_to_oklab(pixels, &mut buf);
-    buf.into_iter()
-        .map(|[l, a, b]| OKLab::new(l, a, b))
-        .collect()
+    let mut out = vec![OKLab::new(0.0, 0.0, 0.0); pixels.len()];
+    incant!(
+        batch_srgb_to_oklab_dispatch(pixels, &mut out),
+        [v3, neon, wasm128, scalar]
+    );
+    out
+}
+
+/// Convert a slice of sRGB RGBA pixels directly to a `Vec<OKLab>` (ignoring
+/// alpha) without allocating an intermediate `Vec<RGB<u8>>` or `Vec<[f32; 3]>`.
+pub(crate) fn batch_srgb_rgba_to_oklab_vec(pixels: &[rgb::RGBA<u8>]) -> Vec<OKLab> {
+    let mut out = vec![OKLab::new(0.0, 0.0, 0.0); pixels.len()];
+    incant!(
+        batch_srgb_to_oklab_dispatch(pixels, &mut out),
+        [v3, neon, wasm128, scalar]
+    );
+    out
+}
+
+/// Convert a slice of sRGB RGBA pixels to `[L, a, b]` triples without an
+/// intermediate `Vec<RGB<u8>>`.
+pub(crate) fn batch_srgb_rgba_to_oklab(pixels: &[rgb::RGBA<u8>], out: &mut [[f32; 3]]) {
+    assert_eq!(pixels.len(), out.len());
+    incant!(
+        batch_srgb_to_oklab_dispatch(pixels, out),
+        [v3, neon, wasm128, scalar]
+    );
 }
 
 // --- Platform-specific entry points ---
 
 #[cfg(target_arch = "x86_64")]
 #[archmage::arcane]
-fn batch_srgb_to_oklab_dispatch_v3(
+fn batch_srgb_to_oklab_dispatch_v3<P: SrgbPixel, O: LabSlot>(
     token: archmage::X64V3Token,
-    pixels: &[rgb::RGB<u8>],
-    out: &mut [[f32; 3]],
+    pixels: &[P],
+    out: &mut [O],
 ) {
-    batch_srgb_to_oklab_generic::<_, false>(token, pixels, out);
+    batch_srgb_to_oklab_generic::<_, P, O, false>(token, pixels, out);
 }
 
 #[cfg(target_arch = "aarch64")]
 #[archmage::arcane]
-fn batch_srgb_to_oklab_dispatch_neon(
+fn batch_srgb_to_oklab_dispatch_neon<P: SrgbPixel, O: LabSlot>(
     token: archmage::NeonToken,
-    pixels: &[rgb::RGB<u8>],
-    out: &mut [[f32; 3]],
+    pixels: &[P],
+    out: &mut [O],
 ) {
-    batch_srgb_to_oklab_generic::<_, false>(token, pixels, out);
+    batch_srgb_to_oklab_generic::<_, P, O, false>(token, pixels, out);
 }
 
 #[cfg(target_arch = "wasm32")]
 #[archmage::arcane]
-fn batch_srgb_to_oklab_dispatch_wasm128(
+fn batch_srgb_to_oklab_dispatch_wasm128<P: SrgbPixel, O: LabSlot>(
     token: archmage::Wasm128Token,
-    pixels: &[rgb::RGB<u8>],
-    out: &mut [[f32; 3]],
+    pixels: &[P],
+    out: &mut [O],
 ) {
     #[cfg(target_feature = "relaxed-simd")]
     {
         if relaxed_madd_fuses(token) {
-            batch_srgb_to_oklab_generic::<_, true>(token, pixels, out);
+            batch_srgb_to_oklab_generic::<_, P, O, true>(token, pixels, out);
         } else {
             // The scalar backend uses software FMA without another probe.
             batch_srgb_to_oklab_dispatch_scalar(archmage::ScalarToken, pixels, out);
         }
     }
     #[cfg(not(target_feature = "relaxed-simd"))]
-    batch_srgb_to_oklab_generic::<_, false>(token, pixels, out);
+    batch_srgb_to_oklab_generic::<_, P, O, false>(token, pixels, out);
 }
 
-fn batch_srgb_to_oklab_dispatch_scalar(
+fn batch_srgb_to_oklab_dispatch_scalar<P: SrgbPixel, O: LabSlot>(
     token: archmage::ScalarToken,
-    pixels: &[rgb::RGB<u8>],
-    out: &mut [[f32; 3]],
+    pixels: &[P],
+    out: &mut [O],
 ) {
-    batch_srgb_to_oklab_generic::<_, false>(token, pixels, out);
+    batch_srgb_to_oklab_generic::<_, P, O, false>(token, pixels, out);
 }
 
 // --- Generic SIMD implementation ---
 
 #[inline(always)]
-fn batch_srgb_to_oklab_generic<T: F32x8Convert, const RELAXED_FUSES: bool>(
+fn batch_srgb_to_oklab_generic<
+    T: F32x8Convert,
+    P: SrgbPixel,
+    O: LabSlot,
+    const RELAXED_FUSES: bool,
+>(
     token: T,
-    pixels: &[rgb::RGB<u8>],
-    out: &mut [[f32; 3]],
+    pixels: &[P],
+    out: &mut [O],
 ) {
     let chunks = pixels.len() / 8;
     let remainder = pixels.len() % 8;
@@ -163,17 +229,17 @@ fn batch_srgb_to_oklab_generic<T: F32x8Convert, const RELAXED_FUSES: bool>(
         let mut lin_g = [0.0f32; 8];
         let mut lin_b = [0.0f32; 8];
         for i in 0..8 {
-            let px = &pixels[base + i];
-            lin_r[i] = linear_srgb::default::srgb_u8_to_linear(px.r);
-            lin_g[i] = linear_srgb::default::srgb_u8_to_linear(px.g);
-            lin_b[i] = linear_srgb::default::srgb_u8_to_linear(px.b);
+            let (r, g, b) = pixels[base + i].rgb();
+            lin_r[i] = linear_srgb::default::srgb_u8_to_linear(r);
+            lin_g[i] = linear_srgb::default::srgb_u8_to_linear(g);
+            lin_b[i] = linear_srgb::default::srgb_u8_to_linear(b);
         }
 
         let (l_out, a_out, b_out) =
             srgb_to_oklab_8x::<_, RELAXED_FUSES>(token, lin_r, lin_g, lin_b);
 
         for i in 0..8 {
-            out[base + i] = [l_out[i], a_out[i], b_out[i]];
+            out[base + i] = O::from_lab(l_out[i], a_out[i], b_out[i]);
         }
     }
 
@@ -184,15 +250,15 @@ fn batch_srgb_to_oklab_generic<T: F32x8Convert, const RELAXED_FUSES: bool>(
         let mut lin_g = [0.0f32; 8];
         let mut lin_b = [0.0f32; 8];
         for i in 0..remainder {
-            let px = &pixels[base + i];
-            lin_r[i] = linear_srgb::default::srgb_u8_to_linear(px.r);
-            lin_g[i] = linear_srgb::default::srgb_u8_to_linear(px.g);
-            lin_b[i] = linear_srgb::default::srgb_u8_to_linear(px.b);
+            let (r, g, b) = pixels[base + i].rgb();
+            lin_r[i] = linear_srgb::default::srgb_u8_to_linear(r);
+            lin_g[i] = linear_srgb::default::srgb_u8_to_linear(g);
+            lin_b[i] = linear_srgb::default::srgb_u8_to_linear(b);
         }
         let (l_out, a_out, b_out) =
             srgb_to_oklab_8x::<_, RELAXED_FUSES>(token, lin_r, lin_g, lin_b);
         for i in 0..remainder {
-            out[base + i] = [l_out[i], a_out[i], b_out[i]];
+            out[base + i] = O::from_lab(l_out[i], a_out[i], b_out[i]);
         }
     }
 }
@@ -596,6 +662,258 @@ fn palette_nearest_generic<T: F32x8Convert, const RELAXED_FUSES: bool>(
     }
 
     best_idx as u8
+}
+
+// ============================================================================
+// SIMD seeded neighbor searches (called inside hoisted #[archmage::attune] loops)
+// ============================================================================
+
+/// Evaluate all 16 pre-gathered neighbor squared distances using 2×`f32x8`.
+/// Matches `OKLab::distance_sq` arithmetic (`dl*dl + da*da + db*db`) exactly.
+#[inline(always)]
+fn nbr_dists_16<T: F32x8Convert>(
+    token: T,
+    blk: &crate::palette::NbrBlock,
+    color: OKLab,
+) -> (f32x8<T>, f32x8<T>) {
+    let ql = f32x8::splat_t(token, color.l);
+    let qa = f32x8::splat_t(token, color.a);
+    let qb = f32x8::splat_t(token, color.b);
+
+    let dl0 = ql - f32x8::load_t(token, &blk.l[0]);
+    let da0 = qa - f32x8::load_t(token, &blk.a[0]);
+    let db0 = qb - f32x8::load_t(token, &blk.b[0]);
+    let d0 = dl0 * dl0 + da0 * da0 + db0 * db0;
+
+    let dl1 = ql - f32x8::load_t(token, &blk.l[1]);
+    let da1 = qa - f32x8::load_t(token, &blk.a[1]);
+    let db1 = qb - f32x8::load_t(token, &blk.b[1]);
+    let d1 = dl1 * dl1 + da1 * da1 + db1 * db1;
+
+    (d0, d1)
+}
+
+#[inline(always)]
+fn update_best_from_block<T: F32x8Convert>(
+    token: T,
+    blk: &crate::palette::NbrBlock,
+    color: OKLab,
+    best_idx: &mut u8,
+    best_dist: &mut f32,
+) {
+    let (d0, d1) = nbr_dists_16(token, blk, color);
+    let m = d0.min(d1).reduce_min();
+    if m < *best_dist {
+        let mv = f32x8::splat_t(token, m);
+        let mask = d0.simd_eq(mv).bitcast_to_i32().bitmask()
+            | (d1.simd_eq(mv).bitcast_to_i32().bitmask() << 8);
+        let k = (mask.trailing_zeros() as usize) & 15;
+        *best_dist = m;
+        *best_idx = blk.idx[k];
+    }
+}
+
+/// SIMD seeded nearest-neighbor search over raw `(centroids, half_min_sep_sq, nbr_blocks)`.
+/// Shared by `median_cut` k-means pixel refinement and `Palette`.
+#[inline(always)]
+pub(crate) fn nearest_seeded_raw_simd<T: F32x8Convert>(
+    token: T,
+    entries: &[OKLab],
+    half_min_sep_sq: &[f32],
+    blocks: &[crate::palette::NbrBlock],
+    color: OKLab,
+    seed: u8,
+) -> (u8, f32) {
+    let s = seed as usize;
+    let mut best_idx = seed;
+    let mut best_dist = color.distance_sq(entries[s]);
+    if best_dist < half_min_sep_sq[s] {
+        return (best_idx, best_dist);
+    }
+    update_best_from_block(token, &blocks[s], color, &mut best_idx, &mut best_dist);
+    (best_idx, best_dist)
+}
+
+/// SIMD seeded nearest-neighbor search returning `(best_idx, best_dist_sq)`.
+/// Uses Voronoi ball early exit before touching the neighbor block.
+#[inline(always)]
+pub(crate) fn nearest_seeded_simd<T: F32x8Convert>(
+    token: T,
+    palette: &crate::palette::Palette,
+    color: OKLab,
+    seed: u8,
+) -> (u8, f32) {
+    nearest_seeded_raw_simd(
+        token,
+        palette.entries_oklab(),
+        palette.half_min_sep_sq(),
+        palette.nbr_blocks(),
+        color,
+        seed,
+    )
+}
+
+/// SIMD two-seed nearest-neighbor search returning `(best_idx, best_dist_sq)`.
+/// Checks exact Voronoi balls on both seeds before scanning pre-gathered
+/// 2×`f32x8` neighbor blocks.
+#[inline(always)]
+pub(crate) fn nearest_seeded_2_simd<T: F32x8Convert>(
+    token: T,
+    palette: &crate::palette::Palette,
+    color: OKLab,
+    seed1: u8,
+    seed2: u8,
+) -> (u8, f32) {
+    let entries = palette.entries_oklab();
+    let half_min_sep = palette.half_min_sep_sq();
+    let s1 = seed1 as usize;
+    let mut best_idx = seed1;
+    let mut best_dist = color.distance_sq(entries[s1]);
+    if best_dist < half_min_sep[s1] {
+        return (best_idx, best_dist);
+    }
+
+    if seed2 != seed1 {
+        let s2 = seed2 as usize;
+        let d2 = color.distance_sq(entries[s2]);
+        if d2 < half_min_sep[s2] {
+            return (seed2, d2);
+        }
+        if d2 < best_dist {
+            best_dist = d2;
+            best_idx = seed2;
+        }
+        let blocks = palette.nbr_blocks();
+        update_best_from_block(token, &blocks[s1], color, &mut best_idx, &mut best_dist);
+        update_best_from_block(token, &blocks[s2], color, &mut best_idx, &mut best_dist);
+    } else {
+        update_best_from_block(
+            token,
+            &palette.nbr_blocks()[s1],
+            color,
+            &mut best_idx,
+            &mut best_dist,
+        );
+    }
+
+    (best_idx, best_dist)
+}
+
+/// SIMD seeded top-4 search returning both indices and squared distances,
+/// pruning any neighbor whose distance strictly exceeds `max_dist_sq`.
+///
+/// Uses a Voronoi radius early exit and a SIMD bitmask to skip rejected lanes,
+/// with 4 register-allocated slots instead of a stack insertion-sort loop.
+#[inline(always)]
+pub(crate) fn k_nearest_seeded_dists_simd<T: F32x8Convert>(
+    token: T,
+    palette: &crate::palette::Palette,
+    color: OKLab,
+    seed: u8,
+    max_dist_sq: f32,
+    out_idx: &mut [u8],
+    out_dist: &mut [f32],
+) -> usize {
+    let slots = out_idx.len().min(4);
+    if slots == 0 {
+        return 0;
+    }
+
+    let entries = palette.entries_oklab();
+    let s = seed as usize;
+    let d_seed = color.distance_sq(entries[s]);
+    let blk = &palette.nbr_blocks()[s];
+
+    let mut d0_best = f32::MAX;
+    let mut d1_best = f32::MAX;
+    let mut d2_best = f32::MAX;
+    let mut d3_best = f32::MAX;
+    let mut i0_best = 0u8;
+    let mut i1_best = 0u8;
+    let mut i2_best = 0u8;
+    let mut i3_best = 0u8;
+    let mut filled = 0usize;
+
+    if d_seed <= max_dist_sq {
+        d0_best = d_seed;
+        i0_best = seed;
+        filled = 1;
+    }
+
+    if blk.count > 0 {
+        let (vd0, vd1) = nbr_dists_16(token, blk, color);
+        let vmax = f32x8::splat_t(token, max_dist_sq);
+        let mut m0 = vd0.simd_le(vmax).bitcast_to_i32().bitmask();
+        let mut m1 = vd1.simd_le(vmax).bitcast_to_i32().bitmask();
+
+        macro_rules! insert4 {
+            ($d:expr, $idx:expr) => {{
+                let d = $d;
+                let idx = $idx;
+                if d < d3_best {
+                    if d < d1_best {
+                        if d < d0_best {
+                            d3_best = d2_best;
+                            i3_best = i2_best;
+                            d2_best = d1_best;
+                            i2_best = i1_best;
+                            d1_best = d0_best;
+                            i1_best = i0_best;
+                            d0_best = d;
+                            i0_best = idx;
+                        } else {
+                            d3_best = d2_best;
+                            i3_best = i2_best;
+                            d2_best = d1_best;
+                            i2_best = i1_best;
+                            d1_best = d;
+                            i1_best = idx;
+                        }
+                    } else if d < d2_best {
+                        d3_best = d2_best;
+                        i3_best = i2_best;
+                        d2_best = d;
+                        i2_best = idx;
+                    } else {
+                        d3_best = d;
+                        i3_best = idx;
+                    }
+                    if filled < slots {
+                        filled += 1;
+                    }
+                }
+            }};
+        }
+
+        if m0 != 0 {
+            let a0 = vd0.to_array();
+            while m0 != 0 {
+                let k = m0.trailing_zeros() as usize;
+                m0 &= m0 - 1;
+                insert4!(a0[k], blk.idx[k]);
+            }
+        }
+        if m1 != 0 {
+            let a1 = vd1.to_array();
+            while m1 != 0 {
+                let k = m1.trailing_zeros() as usize;
+                m1 &= m1 - 1;
+                insert4!(a1[k], blk.idx[8 + k]);
+            }
+        }
+    }
+
+    let idxs = [i0_best, i1_best, i2_best, i3_best];
+    let dists = [d0_best, d1_best, d2_best, d3_best];
+    for ((oi, od), (&i, &d)) in out_idx[..filled]
+        .iter_mut()
+        .zip(&mut out_dist[..filled])
+        .zip(idxs.iter().zip(dists.iter()))
+    {
+        *oi = i;
+        *od = d;
+    }
+    filled
 }
 
 // ============================================================================

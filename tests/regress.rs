@@ -340,9 +340,9 @@ fn regress_gradient_64_balanced_256c() {
         256,
         &Baseline {
             name: "gradient_64/balanced/256c",
-            mpe: 0.030521,
-            ss2: 75.63,
-            ba: 4.2767,
+            mpe: 0.023353,
+            ss2: 79.55,
+            ba: 3.3641,
         },
     );
 }
@@ -374,9 +374,9 @@ fn regress_gradient_64_best_256c() {
         256,
         &Baseline {
             name: "gradient_64/best/256c",
-            mpe: 0.030091,
-            ss2: 75.86,
-            ba: 4.2217,
+            mpe: 0.023427,
+            ss2: 79.51,
+            ba: 3.3734,
         },
     );
 }
