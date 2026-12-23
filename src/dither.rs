@@ -442,7 +442,13 @@ fn compute_dither_map(
 ) -> crate::Result<Vec<f32>> {
     let mut poll = RowPoll::new(width, stop);
     let len = width * height;
-    let mut map = vec![1.0f32; len];
+    // Append each weight once. A full-image fill here would precede the first poll.
+    let mut map = Vec::with_capacity(len);
+    let chunk_width = if stop.may_stop() {
+        POLL_PIXELS
+    } else {
+        usize::MAX
+    };
 
     // Thresholds in squared OKLab distance.
     // Below edge_low: fully smooth, ratio = 1.0
@@ -471,82 +477,63 @@ fn compute_dither_map(
         }
     }
 
-    // Interior rows (1..height-1) and columns (1..width-1): branch-free 4-neighbor pass.
-    if height >= 3 && width >= 3 {
-        for y in 1..height - 1 {
-            poll.check(y - 1, stop)?;
-            let row = y * width;
-            let prev_row = &lab_buf[row - width..row];
-            let cur_row = &lab_buf[row..row + width];
-            let next_row = &lab_buf[row + width..row + 2 * width];
-            let out_row = &mut map[row..row + width];
-
-            // Left edge (x = 0)
-            let c0 = cur_row[0];
-            let d0 = dist_sq3(c0, cur_row[1])
-                .max(dist_sq3(c0, prev_row[0]))
-                .max(dist_sq3(c0, next_row[0]));
-            out_row[0] = edge_weight(d0);
-
-            // Interior (1..width-1) — zero boundary checks
-            for x in 1..width - 1 {
-                let c = cur_row[x];
-                let d = dist_sq3(c, cur_row[x - 1])
-                    .max(dist_sq3(c, cur_row[x + 1]))
-                    .max(dist_sq3(c, prev_row[x]))
-                    .max(dist_sq3(c, next_row[x]));
-                out_row[x] = edge_weight(d);
+    for y in 0..height {
+        poll.check(y, stop)?;
+        let row = y * width;
+        let cur = &lab_buf[row..row + width];
+        for (block, chunk) in cur.chunks(chunk_width).enumerate() {
+            if block != 0 {
+                crate::error::check_stop(stop)?;
             }
-
-            // Right edge (x = width - 1)
-            let last = width - 1;
-            let cl = cur_row[last];
-            let dl = dist_sq3(cl, cur_row[last - 1])
-                .max(dist_sq3(cl, prev_row[last]))
-                .max(dist_sq3(cl, next_row[last]));
-            out_row[last] = edge_weight(dl);
-        }
-        // Top and bottom border rows
-        for &y in &[0usize, height - 1] {
-            for x in 0..width {
-                let idx = y * width + x;
-                let c = lab_buf[idx];
-                let mut max_dist_sq = 0.0f32;
-                if x > 0 {
-                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx - 1]));
+            let start = block * chunk_width;
+            let end = start + chunk.len();
+            if y > 0 && y + 1 < height && width >= 3 {
+                let prev = &lab_buf[row - width..row];
+                let next = &lab_buf[row + width..row + 2 * width];
+                // Only the two image edges lack a neighbor. Chunk edges
+                // must see the same pixels as the uninterrupted row.
+                if start == 0 {
+                    map.push(edge_weight(
+                        dist_sq3(cur[0], cur[1])
+                            .max(dist_sq3(cur[0], prev[0]))
+                            .max(dist_sq3(cur[0], next[0])),
+                    ));
                 }
-                if x + 1 < width {
-                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx + 1]));
+                map.extend((start.max(1)..end.min(width - 1)).map(|x| {
+                    let c = cur[x];
+                    edge_weight(
+                        dist_sq3(c, cur[x - 1])
+                            .max(dist_sq3(c, cur[x + 1]))
+                            .max(dist_sq3(c, prev[x]))
+                            .max(dist_sq3(c, next[x])),
+                    )
+                }));
+                if end == width {
+                    let x = width - 1;
+                    map.push(edge_weight(
+                        dist_sq3(cur[x], cur[x - 1])
+                            .max(dist_sq3(cur[x], prev[x]))
+                            .max(dist_sq3(cur[x], next[x])),
+                    ));
                 }
-                if y > 0 {
-                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx - width]));
+            } else {
+                for x in start..end {
+                    let c = cur[x];
+                    let mut d = 0.0f32;
+                    if x > 0 {
+                        d = d.max(dist_sq3(c, cur[x - 1]));
+                    }
+                    if x + 1 < width {
+                        d = d.max(dist_sq3(c, cur[x + 1]));
+                    }
+                    if y > 0 {
+                        d = d.max(dist_sq3(c, lab_buf[row + x - width]));
+                    }
+                    if y + 1 < height {
+                        d = d.max(dist_sq3(c, lab_buf[row + x + width]));
+                    }
+                    map.push(edge_weight(d));
                 }
-                if y + 1 < height {
-                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx + width]));
-                }
-                map[idx] = edge_weight(max_dist_sq);
-            }
-        }
-    } else {
-        for y in 0..height {
-            poll.check(y, stop)?;
-            for x in 0..width {
-                let idx = y * width + x;
-                let c = lab_buf[idx];
-                let mut max_dist_sq = 0.0f32;
-                if x > 0 {
-                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx - 1]));
-                }
-                if x + 1 < width {
-                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx + 1]));
-                }
-                if y > 0 {
-                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx - width]));
-                }
-                if y + 1 < height {
-                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx + width]));
-                }
-                map[idx] = edge_weight(max_dist_sq);
             }
         }
     }
@@ -3494,6 +3481,40 @@ fn map_indices<P>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wide_dither_map_polls_inside_every_row_and_preserves_edges() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        struct Timeout(AtomicUsize);
+        impl enough::Stop for Timeout {
+            fn check(&self) -> Result<(), enough::StopReason> {
+                if self.0.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    return Err(enough::StopReason::TimedOut);
+                }
+                Ok(())
+            }
+        }
+        let width = POLL_PIXELS * 2 + 3;
+        for height in [1, 2, 3, 5] {
+            let mut labs = vec![OKLab::new(0.0, 0.0, 0.0); width * height];
+            labs[POLL_PIXELS] = OKLab::new(1.0, 0.0, 0.0);
+            let polls = width.div_ceil(POLL_PIXELS) * height;
+            for n in 1..=polls {
+                let err = compute_dither_map(&labs, width, height, &Timeout(n.into())).unwrap_err();
+                assert!(matches!(
+                    err.error(),
+                    crate::QuantizeError::Cancelled(enough::StopReason::TimedOut)
+                ));
+            }
+            let map =
+                compute_dither_map(&labs, width, height, &Timeout(usize::MAX.into())).unwrap();
+            assert_eq!(map.len(), labs.len());
+            for (i, weight) in map.into_iter().enumerate() {
+                let edge = (i % width).abs_diff(POLL_PIXELS) + i / width <= 1;
+                let expected = if edge { 0.4 } else { 1.0 };
+                assert!((weight - expected).abs() < 1e-6, "pixel {i}");
+            }
+        }
+    }
 
     fn make_gradient(width: usize) -> Vec<rgb::RGB<u8>> {
         (0..width)
