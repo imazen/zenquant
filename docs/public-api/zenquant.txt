@@ -6,33 +6,33 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenquant.txt 176 lines (supported surface) | zenquant.features.txt 0 added (features: joint,std) | zenquant.internal.txt 241 lines (156 hidden + 253 excluded-feature)
+# files: zenquant.txt 188 lines (supported surface) | zenquant.features.txt 0 added (features: imgref-interop,joint,rgb-interop,std) | zenquant.internal.txt 241 lines (156 hidden + 273 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 2
 #   pub types (struct/enum/trait/alias)        13
-#   free functions                             14
-#   inherent methods                           38
+#   free functions                             18
+#   inherent methods                           42
 #   struct fields                              60
-#   enum variants                              34
+#   enum variants                              38
 #   re-exports                                  5
-#   trait roster entries (type × trait)        37
+#   trait roster entries (type × trait)        57
 #   auto-trait-complete types                   9
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                          134
-#   error                            32
+#   (root)                          144
+#   error                            34
 
-## items (164 lines)
+## items (176 lines)
 
 pub mod zenquant
 pub use Img
 pub use ImgRef
 pub use ImgVec
-pub use RGB
-pub use RGBA
+pub use how_far
+pub use zenpixels
 pub mod error
 pub error::QuantizeError::Cancelled(enough::reason::StopReason)
 pub error::QuantizeError::DimensionMismatch
@@ -57,12 +57,14 @@ pub error::QuantizeError::InvalidQualityScore::setting: &'static str
 pub error::QuantizeError::InvalidQualityScore::value: f32
 pub error::QuantizeError::NoTransparentColor
 pub error::QuantizeError::NoVisibleColors
+pub error::QuantizeError::PackingFailed
 pub error::QuantizeError::QualityNotMet
 pub error::QuantizeError::QualityNotMet::achieved_ssim2: f32
 pub error::QuantizeError::QualityNotMet::min_ssim2: f32
 pub error::QuantizeError::TooManyPixels
 pub error::QuantizeError::TooManyPixels::max: usize
 pub error::QuantizeError::TooManyPixels::pixels: usize
+pub error::QuantizeError::UnsupportedPixelFormat
 pub error::QuantizeError::ZeroDimension
 #[non_exhaustive] pub enum OptimizeFor
 pub OptimizeFor::Balanced
@@ -101,12 +103,14 @@ pub QuantizeError::InvalidQualityScore::setting: &'static str
 pub QuantizeError::InvalidQualityScore::value: f32
 pub QuantizeError::NoTransparentColor
 pub QuantizeError::NoVisibleColors
+pub QuantizeError::PackingFailed
 pub QuantizeError::QualityNotMet
 pub QuantizeError::QualityNotMet::achieved_ssim2: f32
 pub QuantizeError::QualityNotMet::min_ssim2: f32
 pub QuantizeError::TooManyPixels
 pub QuantizeError::TooManyPixels::max: usize
 pub QuantizeError::TooManyPixels::pixels: usize
+pub QuantizeError::UnsupportedPixelFormat
 pub QuantizeError::ZeroDimension
 #[non_exhaustive] pub struct DispatchError
 pub DispatchError::dispatch: core::option::Option<alloc::boxed::Box<EffectiveDispatch>>
@@ -136,6 +140,7 @@ pub EffectiveDispatch::run_refinement: core::option::Option<&'static str>
 pub EffectiveDispatch::target_tier: core::option::Option<&'static str>
 pub struct QuantizeConfig
 pub fn QuantizeConfig::new(OutputFormat) -> Self
+pub fn QuantizeConfig::validate_input(&self, usize, usize, usize) -> error::Result<()>
 pub fn QuantizeConfig::with_compute_quality_metric(self, bool) -> Self
 pub fn QuantizeConfig::with_kmeans_sample_cap(self, usize) -> Self
 pub fn QuantizeConfig::with_max_colors(self, u32) -> Self
@@ -160,11 +165,13 @@ pub fn QuantizeResult::remap_with_stop(&self, &[rgb::formats::rgb::Rgb<u8>], usi
 pub fn QuantizeResult::ssimulacra2_estimate(&self) -> core::option::Option<f32>
 pub fn QuantizeResult::temporal_remapper(&self, &QuantizeConfig) -> TemporalRemapper
 pub fn QuantizeResult::transparent_index(&self) -> core::option::Option<u8>
+pub fn QuantizeResult::remap_view(&self, zenpixels::pixel::view::PixelView<'_>, &QuantizeConfig, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<QuantizeResult>
 pub struct SceneDetector
 pub fn SceneDetector::finish(&mut self) -> core::option::Option<usize>
 pub fn SceneDetector::new() -> Self
 pub fn SceneDetector::push_frame(&mut self, imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>) -> core::option::Option<usize>
 pub fn SceneDetector::push_frame_rgba(&mut self, imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>) -> core::option::Option<usize>
+pub fn SceneDetector::push_view(&mut self, zenpixels::pixel::view::PixelView<'_>, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<core::option::Option<usize>>
 pub fn SceneDetector::reset(&mut self)
 pub struct TemporalRemapper
 pub fn TemporalRemapper::palette(&self) -> &[[u8; 3]]
@@ -176,34 +183,39 @@ pub fn TemporalRemapper::remap_with_stop(&mut self, &[rgb::formats::rgb::Rgb<u8>
 pub fn TemporalRemapper::reset(&mut self)
 pub fn TemporalRemapper::transparent_index(&self) -> core::option::Option<u8>
 pub fn TemporalRemapper::with_tolerance(self, f32) -> Self
+pub fn TemporalRemapper::remap_view(&mut self, zenpixels::pixel::view::PixelView<'_>, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
 pub fn build_palette(&[imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>], &QuantizeConfig) -> error::Result<QuantizeResult>
 pub fn build_palette_rgba(&[imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>], &QuantizeConfig) -> error::Result<QuantizeResult>
 pub fn build_palette_rgba_with_stop(&[imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>], &QuantizeConfig, &dyn enough::Stop) -> error::Result<QuantizeResult>
+pub fn build_palette_views(&[zenpixels::pixel::view::PixelView<'_>], &QuantizeConfig, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<QuantizeResult>
 pub fn build_palette_with_stop(&[imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>], &QuantizeConfig, &dyn enough::Stop) -> error::Result<QuantizeResult>
 pub fn detect_scene_cuts(&[imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>]) -> error::Result<alloc::vec::Vec<usize>>
 pub fn detect_scene_cuts_rgba(&[imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>]) -> error::Result<alloc::vec::Vec<usize>>
 pub fn detect_scene_cuts_rgba_with_stop(&[imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>], &dyn enough::Stop) -> error::Result<alloc::vec::Vec<usize>>
+pub fn detect_scene_cuts_views(&[zenpixels::pixel::view::PixelView<'_>], core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<usize>>
 pub fn detect_scene_cuts_with_stop(&[imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>], &dyn enough::Stop) -> error::Result<alloc::vec::Vec<usize>>
 pub fn quantize(&[rgb::formats::rgb::Rgb<u8>], usize, usize, &QuantizeConfig) -> error::Result<QuantizeResult>
 pub fn quantize_rgba(&[rgb::formats::rgba::Rgba<u8>], usize, usize, &QuantizeConfig) -> error::Result<QuantizeResult>
 pub fn quantize_rgba_with_dispatch(&[rgb::formats::rgba::Rgba<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> core::result::Result<(QuantizeResult, EffectiveDispatch), DispatchError>
 pub fn quantize_rgba_with_stop(&[rgb::formats::rgba::Rgba<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> error::Result<QuantizeResult>
+pub fn quantize_view(zenpixels::pixel::view::PixelView<'_>, &QuantizeConfig, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<QuantizeResult>
+pub fn quantize_view_with_dispatch(zenpixels::pixel::view::PixelView<'_>, &QuantizeConfig, core::option::Option<&dyn how_far::pulse::Pulse>) -> core::result::Result<(QuantizeResult, EffectiveDispatch), DispatchError>
 pub fn quantize_with_dispatch(&[rgb::formats::rgb::Rgb<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> core::result::Result<(QuantizeResult, EffectiveDispatch), DispatchError>
 pub fn quantize_with_stop(&[rgb::formats::rgb::Rgb<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> error::Result<QuantizeResult>
 pub type Result<T> = core::result::Result<T, whereat::at::At<error::QuantizeError>> [also: error]
 
 ## trait impls (10 types)
 
-DispatchError: Debug, Display, Error
-EffectiveDispatch: Clone, Debug
-OptimizeFor: Clone, Copy, Debug, Default, Eq, Hash, PartialEq
-OutputFormat: Clone, Copy, Debug, Eq, Hash, PartialEq
-Quality: Clone, Copy, Debug, Default, Eq, Hash, PartialEq
-QuantizeConfig: Clone, Debug
-QuantizeResult: Debug
-SceneDetector: Clone, Debug, Default
-TemporalRemapper: Clone, Debug
-error::QuantizeError: Clone, Debug, Display, Error
+DispatchError: Debug, Display, Error, Forget, Move
+EffectiveDispatch: Clone, Debug, Forget, Move
+OptimizeFor: Clone, Copy, Debug, Default, Eq, Forget, Hash, Move, PartialEq
+OutputFormat: Clone, Copy, Debug, Eq, Forget, Hash, Move, PartialEq
+Quality: Clone, Copy, Debug, Default, Eq, Forget, Hash, Move, PartialEq
+QuantizeConfig: Clone, Debug, Forget, Move
+QuantizeResult: Debug, Forget, Move
+SceneDetector: Clone, Debug, Default, Forget, Move
+TemporalRemapper: Clone, Debug, Forget, Move
+error::QuantizeError: Clone, Debug, Display, Error, Forget, Move
 
 ## auto traits
 

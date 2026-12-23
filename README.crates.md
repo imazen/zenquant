@@ -42,6 +42,13 @@ fn main() -> zenquant::Result<()> {
 
 ## Usage
 
+Use `quantize_view(view, &config, None)` with a zenpixels `PixelView` in
+sRGB RGB8 or straight sRGB RGBA8. For animations use `build_palette_views`,
+`TemporalRemapper::remap_view` and `SceneDetector::push_view`. Packed frames
+are borrowed. Palette and scene scans skip padding directly. A strided
+frame needs one tight copy for single-image quantization or remapping.
+Pass `Some(&how_far::StopOnly::borrowed(stop))` to cancel with a stop token.
+
 - **Transparency and animation.** Use `quantize_rgba` for per-entry alpha or GIF transparency. Use `build_palette_rgba` with `QuantizeResult::temporal_remapper` for shimmer-free frame remapping, and `SceneDetector` / `detect_scene_cuts_rgba` to split palettes at scene cuts.
 - **Quality and resource limits.** Pick `OptimizeFor::Balanced` (default) or `OptimizeFor::Quality` with `with_optimize_for`, set an estimated quality floor with `with_min_ssim2`, and cap input size with `with_max_pixels` (default 120 million pixels).
 - **Errors and cancellation.** `zenquant::Result<T>` carries `whereat::At<QuantizeError>`. Use `error.error()` to inspect the variant and `error.full_trace()` to log the origin and context. The `*_with_stop` entry points accept an `enough::Stop` token and record where a stop was observed.
@@ -51,6 +58,7 @@ fn main() -> zenquant::Result<()> {
 ## Features
 
 - `std` (default) enables standard-library integrations in math and error tracing. Use `default-features = false` for `no_std` + `alloc`.
+- `rgb-interop` enables the `rgb` slice APIs. `imgref-interop` (default) includes it and adds the `ImgRef` adapters. With defaults disabled, enable the adapters you use explicitly. The native view API needs neither feature.
 - `joint` enables joint index selection and DEFLATE optimization for indexed PNG.
 
 
