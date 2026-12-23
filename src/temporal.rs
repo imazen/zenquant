@@ -80,10 +80,9 @@ fn transparent_sentinel() -> OKLab {
 /// temporal stabilization.
 ///
 /// Create via [`QuantizeResult::temporal_remapper`](crate::QuantizeResult::temporal_remapper)
-/// after building a shared palette with [`build_palette`](crate::build_palette) or
-/// [`build_palette_rgba`](crate::build_palette_rgba). Call [`reset`](Self::reset)
+/// after building a shared palette with [`crate::build_palette_views`]. Call [`reset`](Self::reset)
 /// on scene cuts (for example at frame indices returned by
-/// [`detect_scene_cuts`](crate::detect_scene_cuts)).
+/// [`crate::detect_scene_cuts_views`]).
 #[derive(Debug, Clone)]
 pub struct TemporalRemapper {
     palette: Palette,
@@ -186,6 +185,7 @@ impl TemporalRemapper {
     }
 
     /// Remap the next RGB frame against the shared palette with temporal locking.
+    #[cfg(feature = "rgb-interop")]
     pub fn remap(
         &mut self,
         pixels: &[rgb::RGB<u8>],
@@ -198,9 +198,20 @@ impl TemporalRemapper {
     /// Same as [`remap`](Self::remap) with cooperative cancellation.
     ///
     /// If cancelled or errored, previously committed frame state is left intact.
+    #[cfg(feature = "rgb-interop")]
     pub fn remap_with_stop(
         &mut self,
         pixels: &[rgb::RGB<u8>],
+        width: usize,
+        height: usize,
+        stop: &dyn enough::Stop,
+    ) -> Result<Vec<u8>> {
+        self.remap_packed(pixels, width, height, stop)
+    }
+
+    pub(crate) fn remap_packed(
+        &mut self,
+        pixels: &[crate::packed::Rgb8],
         width: usize,
         height: usize,
         stop: &dyn enough::Stop,
@@ -321,6 +332,7 @@ impl TemporalRemapper {
     }
 
     /// Remap the next RGBA frame against the shared palette with temporal locking.
+    #[cfg(feature = "rgb-interop")]
     pub fn remap_rgba(
         &mut self,
         pixels: &[rgb::RGBA<u8>],
@@ -333,9 +345,20 @@ impl TemporalRemapper {
     /// Same as [`remap_rgba`](Self::remap_rgba) with cooperative cancellation.
     ///
     /// If cancelled or errored, previously committed frame state is left intact.
+    #[cfg(feature = "rgb-interop")]
     pub fn remap_rgba_with_stop(
         &mut self,
         pixels: &[rgb::RGBA<u8>],
+        width: usize,
+        height: usize,
+        stop: &dyn enough::Stop,
+    ) -> Result<Vec<u8>> {
+        self.remap_rgba_packed(pixels, width, height, stop)
+    }
+
+    pub(crate) fn remap_rgba_packed(
+        &mut self,
+        pixels: &[crate::packed::Rgba8],
         width: usize,
         height: usize,
         stop: &dyn enough::Stop,
@@ -504,7 +527,7 @@ impl TemporalRemapper {
         Ok(indices)
     }
 
-    fn validate_common(
+    pub(crate) fn validate_common(
         &self,
         len: usize,
         width: usize,
@@ -551,7 +574,7 @@ impl TemporalRemapper {
 #[archmage::attune(_*_t)]
 fn temporal_dither_rgb_tier(
     token: Token,
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     labs: &[OKLab],
     weights: &[f32],
     palette: &Palette,
@@ -827,7 +850,7 @@ fn temporal_dither_rgb_tier(
 #[archmage::attune(_*_t)]
 fn temporal_dither_rgba_binary_tier(
     token: Token,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     weights: &[f32],
     palette: &Palette,
@@ -1125,7 +1148,7 @@ fn temporal_dither_rgba_binary_tier(
 #[archmage::attune(_*_t)]
 fn temporal_dither_rgba_alpha_tier(
     token: Token,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     weights: &[f32],
     palette: &Palette,
@@ -1408,15 +1431,19 @@ mod tests {
     #[test]
     fn static_dithered_gradient_locks_completely_across_motion() {
         let (w, h) = (64, 64);
-        let make_frame = |box_y: usize| -> Vec<rgb::RGB<u8>> {
+        let make_frame = |box_y: usize| -> Vec<crate::packed::Rgb8> {
             let mut px = Vec::with_capacity(w * h);
             for y in 0..h {
                 for x in 0..w {
                     if x < 12 && y >= box_y && y < box_y + 12 {
-                        px.push(rgb::RGB::new(250, 220, 40));
+                        px.push(crate::packed::Rgb8::new(250, 220, 40));
                     } else {
                         // Smooth gradient that requires dithering with 16 colors
-                        px.push(rgb::RGB::new((40 + x * 2) as u8, (60 + y * 2) as u8, 140));
+                        px.push(crate::packed::Rgb8::new(
+                            (40 + x * 2) as u8,
+                            (60 + y * 2) as u8,
+                            140,
+                        ));
                     }
                 }
             }
@@ -1454,8 +1481,8 @@ mod tests {
     #[test]
     fn slow_fade_unlocks_without_ghosting() {
         let (w, h) = (32, 32);
-        let dark = vec![rgb::RGB::new(30, 30, 30); w * h];
-        let bright = vec![rgb::RGB::new(220, 220, 220); w * h];
+        let dark = vec![crate::packed::Rgb8::new(30, 30, 30); w * h];
+        let bright = vec![crate::packed::Rgb8::new(220, 220, 220); w * h];
         let cfg = QuantizeConfig::new(OutputFormat::Png)
             .with_quality(Quality::Fast)
             .with_max_colors(16);
@@ -1470,7 +1497,7 @@ mod tests {
         // Ramp by +2 sRGB per frame for 80 frames (30 -> 188)
         for step in 0..80u8 {
             let v = 30 + step * 2;
-            let frame = vec![rgb::RGB::new(v, v, v); w * h];
+            let frame = vec![crate::packed::Rgb8::new(v, v, v); w * h];
             last = remapper.remap(&frame, w, h).unwrap();
         }
         let pal = remapper.palette();
@@ -1485,17 +1512,17 @@ mod tests {
     #[test]
     fn rgba_transparency_transitions_and_full_alpha() {
         let (w, h) = (32, 32);
-        let mut f0 = vec![rgb::RGBA::new(40, 120, 200, 255); w * h];
-        let mut f1 = vec![rgb::RGBA::new(40, 120, 200, 255); w * h];
+        let mut f0 = vec![crate::packed::Rgba8::new(40, 120, 200, 255); w * h];
+        let mut f1 = vec![crate::packed::Rgba8::new(40, 120, 200, 255); w * h];
         // Left quarter transparent in f0, semi-transparent in f1; middle semi in f0, transparent in f1
         for y in 0..h {
             for x in 0..8 {
-                f0[y * w + x] = rgb::RGBA::new(0, 0, 0, 0);
-                f1[y * w + x] = rgb::RGBA::new(220, 80, 40, 128);
+                f0[y * w + x] = crate::packed::Rgba8::new(0, 0, 0, 0);
+                f1[y * w + x] = crate::packed::Rgba8::new(220, 80, 40, 128);
             }
             for x in 8..16 {
-                f0[y * w + x] = rgb::RGBA::new(220, 80, 40, 128);
-                f1[y * w + x] = rgb::RGBA::new(0, 0, 0, 0);
+                f0[y * w + x] = crate::packed::Rgba8::new(220, 80, 40, 128);
+                f1[y * w + x] = crate::packed::Rgba8::new(0, 0, 0, 0);
             }
         }
         let cfg = QuantizeConfig::new(OutputFormat::Png)
@@ -1558,8 +1585,8 @@ mod tests {
             }
         }
         let (w, h) = (32, 32);
-        let f0 = vec![rgb::RGB::new(100, 150, 200); w * h];
-        let f1 = vec![rgb::RGB::new(220, 60, 40); w * h];
+        let f0 = vec![crate::packed::Rgb8::new(100, 150, 200); w * h];
+        let f1 = vec![crate::packed::Rgb8::new(220, 60, 40); w * h];
         let cfg = QuantizeConfig::new(OutputFormat::Png).with_max_colors(16);
         let shared =
             build_palette(&[ImgRef::new(&f0, w, h), ImgRef::new(&f1, w, h)], &cfg).unwrap();
@@ -1577,7 +1604,7 @@ mod tests {
 
     #[test]
     fn rejects_nonfinite_tolerance() {
-        let f0 = vec![rgb::RGB::new(10, 20, 30); 16];
+        let f0 = vec![crate::packed::Rgb8::new(10, 20, 30); 16];
         let cfg = QuantizeConfig::new(OutputFormat::Png).with_max_colors(8);
         let shared = build_palette(&[ImgRef::new(&f0, 4, 4)], &cfg).unwrap();
         let mut remapper = shared.temporal_remapper(&cfg).with_tolerance(f32::NAN);

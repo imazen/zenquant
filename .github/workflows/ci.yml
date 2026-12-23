@@ -53,6 +53,8 @@ jobs:
         run: |
           cargo test --lib
           cargo test --test api_contract
+          cargo test --test native
+          cargo test --no-default-features --test native
 
       - name: Test (joint feature)
         run: |

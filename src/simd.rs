@@ -73,14 +73,14 @@ pub(crate) trait SrgbPixel {
     fn rgb(&self) -> (u8, u8, u8);
 }
 
-impl SrgbPixel for rgb::RGB<u8> {
+impl SrgbPixel for crate::packed::Rgb8 {
     #[inline(always)]
     fn rgb(&self) -> (u8, u8, u8) {
         (self.r, self.g, self.b)
     }
 }
 
-impl SrgbPixel for rgb::RGBA<u8> {
+impl SrgbPixel for crate::packed::Rgba8 {
     #[inline(always)]
     fn rgb(&self) -> (u8, u8, u8) {
         (self.r, self.g, self.b)
@@ -110,7 +110,7 @@ impl LabSlot for OKLab {
 ///
 /// Uses batches of eight lanes, including the padded tail, with one rounding
 /// per multiply-add on every backend.
-pub(crate) fn batch_srgb_to_oklab(pixels: &[rgb::RGB<u8>], out: &mut [[f32; 3]]) {
+pub(crate) fn batch_srgb_to_oklab(pixels: &[crate::packed::Rgb8], out: &mut [[f32; 3]]) {
     assert_eq!(pixels.len(), out.len());
     incant!(
         batch_srgb_to_oklab_dispatch(pixels, out),
@@ -119,7 +119,7 @@ pub(crate) fn batch_srgb_to_oklab(pixels: &[rgb::RGB<u8>], out: &mut [[f32; 3]])
 }
 
 /// Batch conversion for the fast dither path shares the same OKLab kernel.
-pub(crate) fn batch_srgb_to_oklab_fast(pixels: &[rgb::RGB<u8>], out: &mut [[f32; 3]]) {
+pub(crate) fn batch_srgb_to_oklab_fast(pixels: &[crate::packed::Rgb8], out: &mut [[f32; 3]]) {
     batch_srgb_to_oklab(pixels, out);
 }
 
@@ -162,7 +162,7 @@ pub(crate) fn batch_oklab_with_stop<P: SrgbPixel>(
 
 /// Convert a slice of sRGB RGBA pixels to `[L, a, b]` triples without an
 /// intermediate `Vec<RGB<u8>>`.
-pub(crate) fn batch_srgb_rgba_to_oklab(pixels: &[rgb::RGBA<u8>], out: &mut [[f32; 3]]) {
+pub(crate) fn batch_srgb_rgba_to_oklab(pixels: &[crate::packed::Rgba8], out: &mut [[f32; 3]]) {
     assert_eq!(pixels.len(), out.len());
     incant!(
         batch_srgb_to_oklab_dispatch(pixels, out),
@@ -1494,7 +1494,7 @@ mod tests {
     #[test]
     fn batch_conversion_matches_scalar_bits() {
         let pixels: Vec<_> = (0..33)
-            .map(|i| rgb::RGB::new((7 * i) as u8, (13 * i) as u8, (19 * i) as u8))
+            .map(|i| crate::packed::Rgb8::new((7 * i) as u8, (13 * i) as u8, (19 * i) as u8))
             .collect();
         let mut actual = [[0.0; 3]; 33];
         let mut scalar = [[0.0; 3]; 33];
@@ -1543,15 +1543,15 @@ mod tests {
     #[test]
     fn batch_conversion_black_white_primaries() {
         let pixels = vec![
-            rgb::RGB::new(0, 0, 0),       // black
-            rgb::RGB::new(255, 255, 255), // white
-            rgb::RGB::new(255, 0, 0),     // red
-            rgb::RGB::new(0, 255, 0),     // green
-            rgb::RGB::new(0, 0, 255),     // blue
-            rgb::RGB::new(128, 128, 128), // mid gray
-            rgb::RGB::new(255, 255, 0),   // yellow
-            rgb::RGB::new(0, 255, 255),   // cyan
-            rgb::RGB::new(255, 0, 255),   // magenta
+            crate::packed::Rgb8::new(0, 0, 0),       // black
+            crate::packed::Rgb8::new(255, 255, 255), // white
+            crate::packed::Rgb8::new(255, 0, 0),     // red
+            crate::packed::Rgb8::new(0, 255, 0),     // green
+            crate::packed::Rgb8::new(0, 0, 255),     // blue
+            crate::packed::Rgb8::new(128, 128, 128), // mid gray
+            crate::packed::Rgb8::new(255, 255, 0),   // yellow
+            crate::packed::Rgb8::new(0, 255, 255),   // cyan
+            crate::packed::Rgb8::new(255, 0, 255),   // magenta
         ];
 
         let mut out = vec![[0.0f32; 3]; pixels.len()];
@@ -1581,7 +1581,9 @@ mod tests {
     #[test]
     fn batch_conversion_all_grays() {
         // Test all 256 gray values — exercises every LUT entry
-        let pixels: Vec<rgb::RGB<u8>> = (0..=255).map(|v| rgb::RGB::new(v, v, v)).collect();
+        let pixels: Vec<crate::packed::Rgb8> = (0..=255)
+            .map(|v| crate::packed::Rgb8::new(v, v, v))
+            .collect();
         let mut out = vec![[0.0f32; 3]; 256];
         batch_srgb_to_oklab(&pixels, &mut out);
 
@@ -1604,10 +1606,10 @@ mod tests {
     fn batch_conversion_remainder_handling() {
         // Non-multiple-of-8 lengths
         for len in [1, 3, 7, 9, 15, 17] {
-            let pixels: Vec<rgb::RGB<u8>> = (0..len)
+            let pixels: Vec<crate::packed::Rgb8> = (0..len)
                 .map(|i| {
                     let v = (i as u16 * 37 % 256) as u8;
-                    rgb::RGB::new(v, 255 - v, ((v as u16 * 3) % 256) as u8)
+                    crate::packed::Rgb8::new(v, 255 - v, ((v as u16 * 3) % 256) as u8)
                 })
                 .collect();
             let mut out = vec![[0.0f32; 3]; len];
@@ -1631,10 +1633,10 @@ mod tests {
 
     #[test]
     fn batch_vec_matches_array_output() {
-        let pixels: Vec<rgb::RGB<u8>> = (0..20)
+        let pixels: Vec<crate::packed::Rgb8> = (0..20)
             .map(|i| {
                 let v = (i as u16 * 47 % 256) as u8;
-                rgb::RGB::new(
+                crate::packed::Rgb8::new(
                     v,
                     ((v as u16 + 80) % 256) as u8,
                     ((v as u16 + 160) % 256) as u8,

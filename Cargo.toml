@@ -15,8 +15,11 @@ readme = "README.crates.md"
 include = ["/src", "LICENSE-AGPL3", "LICENSE-COMMERCIAL", "README.crates.md", "CHANGELOG.md"]
 
 [dependencies]
-rgb = "0.8.53"
-imgref = "1"
+rgb = { version = "0.8.53", default-features = false, features = ["bytemuck"], optional = true }
+zenpixels = { version = "0.6.0", default-features = false }
+how-far = { version = "0.1.0", default-features = false }
+bytemuck = { version = "1.25.2", default-features = false, features = ["derive"] }
+imgref = { version = "1", optional = true }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
 thiserror = { version = "2", default-features = false }
 linear-srgb = { version = "0.7.1", default-features = false }
@@ -55,7 +58,9 @@ zensim = { version = "0.2.4", features = ["imgref"] }
 zenpng = { default-features = false, version = "0.1.4" }
 
 [features]
-default = ["std"]
+default = ["std", "imgref-interop"]
+rgb-interop = ["dep:rgb"]
+imgref-interop = ["dep:imgref", "rgb-interop"]
 std = ["linear-srgb/std", "archmage/std", "magetypes/std", "whereat/std"]
 # zennode = ["dep:zennode"]
 # Joint deflate+quantization optimization for PNG.
@@ -65,7 +70,7 @@ joint = []
 # `archmage/testable_dispatch` lets benches/tier_isolation.rs disable the
 # baseline SIMD token (NEON on aarch64) so the scalar arm is real rather than a
 # second measurement of the SIMD path.
-_dev = ["archmage/testable_dispatch"]
+_dev = ["archmage/testable_dispatch", "imgref-interop"]
 
 [[example]]
 name = "compare"

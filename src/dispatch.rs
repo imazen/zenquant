@@ -5,8 +5,7 @@ use crate::{
 
 /// Effective settings and executed stages for one successful quantization.
 ///
-/// Returned only by [`crate::quantize_with_dispatch`] and
-/// [`crate::quantize_rgba_with_dispatch`]. This observes automatic choices;
+/// Returned by [`crate::quantize_view_with_dispatch`] and its RGB adapters. This observes automatic choices;
 /// it does not configure the quantizer. Exact-palette inputs bypass masking,
 /// refinement, dithering and joint optimization even when requested.
 #[derive(Debug, Clone)]

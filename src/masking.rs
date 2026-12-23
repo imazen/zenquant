@@ -16,7 +16,11 @@ use crate::{Result, error::check_stop};
 /// - High weight (≈1.0) = smooth region → protect quality, allocate palette entries
 /// - Low weight (≈0.1) = textured region → error is masked, allow more quantization
 #[allow(dead_code)] // reachable via the feature-gated `_dev` module
-pub fn compute_masking_weights(pixels: &[rgb::RGB<u8>], width: usize, height: usize) -> Vec<f32> {
+pub fn compute_masking_weights(
+    pixels: &[crate::packed::Rgb8],
+    width: usize,
+    height: usize,
+) -> Vec<f32> {
     compute_masking_weights_with_stop(pixels, width, height, &enough::Unstoppable)
         .expect("Unstoppable::check never fails")
 }
@@ -25,7 +29,7 @@ pub fn compute_masking_weights(pixels: &[rgb::RGB<u8>], width: usize, height: us
 /// row stride inside each O(pixels) phase; on stop the partial weights are
 /// discarded and the [`StopReason`](enough::StopReason) is returned.
 pub fn compute_masking_weights_with_stop(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     width: usize,
     height: usize,
     stop: &dyn enough::Stop,
@@ -73,7 +77,7 @@ pub fn compute_masking_weights_from_labs_with_stop(
 /// Same as above but for RGBA input.
 #[allow(dead_code)] // reachable via the feature-gated `_dev` module
 pub fn compute_masking_weights_rgba(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     width: usize,
     height: usize,
 ) -> Vec<f32> {
@@ -84,7 +88,7 @@ pub fn compute_masking_weights_rgba(
 /// [`compute_masking_weights_rgba`] with a [`stop`](enough::Stop) token. See
 /// [`compute_masking_weights_with_stop`].
 pub fn compute_masking_weights_rgba_with_stop(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     width: usize,
     height: usize,
     stop: &dyn enough::Stop,
@@ -99,14 +103,14 @@ pub fn compute_masking_weights_rgba_with_stop(
 
 /// Extract OKLab L (lightness) channel from RGB pixels.
 /// Uses fast_cbrt (~3x faster than f32::cbrt, ~22 bits precision).
-fn extract_luminance(pixels: &[rgb::RGB<u8>]) -> Vec<f32> {
+fn extract_luminance(pixels: &[crate::packed::Rgb8]) -> Vec<f32> {
     pixels
         .iter()
         .map(|p| srgb_to_oklab_l_fast(p.r, p.g, p.b))
         .collect()
 }
 
-fn extract_luminance_rgba(pixels: &[rgb::RGBA<u8>]) -> Vec<f32> {
+fn extract_luminance_rgba(pixels: &[crate::packed::Rgba8]) -> Vec<f32> {
     pixels
         .iter()
         .map(|p| srgb_to_oklab_l_fast(p.r, p.g, p.b))
@@ -789,8 +793,8 @@ fn upscale_and_weights(
 mod tests {
     use super::*;
 
-    fn flat_image(r: u8, g: u8, b: u8, width: usize, height: usize) -> Vec<rgb::RGB<u8>> {
-        vec![rgb::RGB { r, g, b }; width * height]
+    fn flat_image(r: u8, g: u8, b: u8, width: usize, height: usize) -> Vec<crate::packed::Rgb8> {
+        vec![crate::packed::Rgb8 { r, g, b }; width * height]
     }
 
     #[test]
@@ -810,9 +814,9 @@ mod tests {
         for y in 0..16 {
             for x in 0..16 {
                 if (x + y) % 2 == 0 {
-                    pixels.push(rgb::RGB { r: 0, g: 0, b: 0 });
+                    pixels.push(crate::packed::Rgb8 { r: 0, g: 0, b: 0 });
                 } else {
-                    pixels.push(rgb::RGB {
+                    pixels.push(crate::packed::Rgb8 {
                         r: 255,
                         g: 255,
                         b: 255,
@@ -835,7 +839,7 @@ mod tests {
         let mut pixels = Vec::with_capacity(32 * 32);
         for i in 0..(32 * 32) {
             let v = (i % 256) as u8;
-            pixels.push(rgb::RGB { r: v, g: v, b: v });
+            pixels.push(crate::packed::Rgb8 { r: v, g: v, b: v });
         }
         let weights = compute_masking_weights(&pixels, 32, 32);
         for &w in &weights {

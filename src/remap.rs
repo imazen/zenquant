@@ -36,7 +36,7 @@ impl RunPriority {
 /// - Textured regions (low weight): higher threshold → prefer runs
 #[cfg(test)]
 pub fn remap_pixels(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     weights: &[f32],
     palette: &Palette,
     run_priority: RunPriority,
@@ -315,7 +315,7 @@ fn viterbi_scanline_with_labs_simd<T: magetypes::simd::backends::F32x8Convert, P
 #[archmage::attune(_*_t)]
 fn viterbi_refine_rgb_tier(
     token: Token,
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     labs: &[OKLab],
     width: usize,
     height: usize,
@@ -360,7 +360,7 @@ fn viterbi_refine_rgb_tier(
 #[archmage::attune(_*_t)]
 fn viterbi_refine_rgba_tier(
     token: Token,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     width: usize,
     height: usize,
@@ -429,7 +429,7 @@ fn viterbi_refine_rgba_tier(
 /// Same as `viterbi_refine` but skips sRGB→OKLab conversion.
 #[allow(clippy::too_many_arguments)]
 pub fn viterbi_refine_with_labs(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     labs: &[OKLab],
     width: usize,
     height: usize,
@@ -446,7 +446,7 @@ pub fn viterbi_refine_with_labs(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn viterbi_refine_locked_with_labs(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     labs: &[OKLab],
     width: usize,
     height: usize,
@@ -471,7 +471,7 @@ pub(crate) fn viterbi_refine_locked_with_labs(
 /// Per-scanline Viterbi DP for RGBA images using pre-computed OKLab values.
 #[allow(clippy::too_many_arguments)]
 pub fn viterbi_refine_rgba_with_labs(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     width: usize,
     height: usize,
@@ -488,7 +488,7 @@ pub fn viterbi_refine_rgba_with_labs(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn viterbi_refine_rgba_locked_with_labs(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     width: usize,
     height: usize,
@@ -573,7 +573,7 @@ pub(crate) fn run_extend_refine_locked_with_labs(
 /// Lightweight run-extension post-pass for RGBA using pre-computed OKLab.
 #[allow(clippy::too_many_arguments)]
 pub fn run_extend_refine_rgba_with_labs(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     width: usize,
     height: usize,
@@ -590,7 +590,7 @@ pub fn run_extend_refine_rgba_with_labs(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_extend_refine_rgba_locked_with_labs(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     width: usize,
     height: usize,
@@ -673,8 +673,8 @@ mod tests {
     fn quality_mode_finds_nearest() {
         let palette = make_test_palette();
         let pixels = vec![
-            rgb::RGB { r: 0, g: 0, b: 0 },
-            rgb::RGB {
+            crate::packed::Rgb8 { r: 0, g: 0, b: 0 },
+            crate::packed::Rgb8 {
                 r: 255,
                 g: 255,
                 b: 255,
@@ -695,7 +695,7 @@ mod tests {
         for i in 0..20 {
             // Oscillate between 84 and 86 — straddles the 85/170 boundary area
             let v = if i % 2 == 0 { 84 } else { 86 };
-            pixels.push(rgb::RGB { r: v, g: v, b: v });
+            pixels.push(crate::packed::Rgb8 { r: v, g: v, b: v });
         }
         let weights = vec![0.2; 20]; // low weight = textured
 
