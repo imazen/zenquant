@@ -9,11 +9,22 @@
 
 extern crate alloc;
 
+use crate::{
+    packed::{Rgb8, Rgba8},
+    view::{Channels, Raster, channels},
+};
 use alloc::vec::Vec;
+use how_far::{NoPulse, Pulse};
+#[cfg(feature = "imgref-interop")]
 use imgref::ImgRef;
+use whereat::ResultAtExt;
+#[cfg(feature = "imgref-interop")]
 use whereat::at;
+use zenpixels::PixelView;
 
-use crate::error::{QuantizeError, Result, check_stop};
+#[cfg(feature = "imgref-interop")]
+use crate::error::QuantizeError;
+use crate::error::{Result, check_stop};
 
 /// Number of spatial tiles along each axis (4×4 = 16 tiles).
 const TILES_PER_AXIS: usize = 4;
@@ -34,55 +45,23 @@ struct FrameSig {
     color_hist: [f32; COLOR_BINS],
 }
 
-impl FrameSig {
-    fn from_rgb(frame: ImgRef<'_, rgb::RGB<u8>>) -> Self {
-        let w = frame.width();
-        let h = frame.height();
-        let mut tile_luma = [[0u32; LUMA_BINS]; NUM_TILES];
-        let mut tile_sum = [0u64; NUM_TILES];
-        let mut tile_rgb_sum = [[0u64; 3]; NUM_TILES];
-        let mut tile_cnt = [0u32; NUM_TILES];
-        let mut color_cnt = [0u32; COLOR_BINS];
-        let mut total = 0u32;
+trait ScenePixel: Copy + 'static {
+    fn visible_rgb(self) -> Option<(u8, u8, u8)>;
+}
 
-        let step_y = if h < SUBSAMPLE { 1 } else { SUBSAMPLE };
-        let step_x = if w < SUBSAMPLE { 1 } else { SUBSAMPLE };
-
-        for (y, row) in frame.rows().enumerate().step_by(step_y) {
-            let ty = (y * TILES_PER_AXIS / h).min(TILES_PER_AXIS - 1);
-            let mut x = 0usize;
-            while x < w {
-                let tx = (x * TILES_PER_AXIS / w).min(TILES_PER_AXIS - 1);
-                let t = ty * TILES_PER_AXIS + tx;
-                let p = row[x];
-                let luma =
-                    ((77u32 * p.r as u32 + 150 * p.g as u32 + 29 * p.b as u32) >> 8) as usize;
-                tile_luma[t][luma >> 4] += 1;
-                tile_sum[t] += luma as u64;
-                tile_rgb_sum[t][0] += p.r as u64;
-                tile_rgb_sum[t][1] += p.g as u64;
-                tile_rgb_sum[t][2] += p.b as u64;
-                tile_cnt[t] += 1;
-                let cb = (((p.r as usize) >> 6) << 4)
-                    | (((p.g as usize) >> 6) << 2)
-                    | ((p.b as usize) >> 6);
-                color_cnt[cb] += 1;
-                total += 1;
-                x += step_x;
-            }
-        }
-
-        Self::normalize(
-            &tile_luma,
-            &tile_sum,
-            &tile_rgb_sum,
-            &tile_cnt,
-            &color_cnt,
-            total,
-        )
+impl ScenePixel for Rgb8 {
+    fn visible_rgb(self) -> Option<(u8, u8, u8)> {
+        Some((self.r, self.g, self.b))
     }
+}
+impl ScenePixel for Rgba8 {
+    fn visible_rgb(self) -> Option<(u8, u8, u8)> {
+        (self.a != 0).then_some((self.r, self.g, self.b))
+    }
+}
 
-    fn from_rgba(frame: ImgRef<'_, rgb::RGBA<u8>>) -> Self {
+impl FrameSig {
+    fn from_frame<P: ScenePixel>(frame: &impl Raster<P>, stop: &dyn enough::Stop) -> Result<Self> {
         let w = frame.width();
         let h = frame.height();
         let mut tile_luma = [[0u32; LUMA_BINS]; NUM_TILES];
@@ -95,25 +74,28 @@ impl FrameSig {
         let step_y = if h < SUBSAMPLE { 1 } else { SUBSAMPLE };
         let step_x = if w < SUBSAMPLE { 1 } else { SUBSAMPLE };
 
+        let mut sampled = 0usize;
         for (y, row) in frame.rows().enumerate().step_by(step_y) {
             let ty = (y * TILES_PER_AXIS / h).min(TILES_PER_AXIS - 1);
             let mut x = 0usize;
             while x < w {
                 let tx = (x * TILES_PER_AXIS / w).min(TILES_PER_AXIS - 1);
                 let t = ty * TILES_PER_AXIS + tx;
-                let p = row[x];
-                if p.a != 0 {
-                    let luma =
-                        ((77u32 * p.r as u32 + 150 * p.g as u32 + 29 * p.b as u32) >> 8) as usize;
+                if sampled.is_multiple_of(crate::CANCEL_STRIDE) {
+                    check_stop(stop)?;
+                }
+                sampled += 1;
+                if let Some((r, g, b)) = row[x].visible_rgb() {
+                    let luma = ((77u32 * r as u32 + 150 * g as u32 + 29 * b as u32) >> 8) as usize;
                     tile_luma[t][luma >> 4] += 1;
                     tile_sum[t] += luma as u64;
-                    tile_rgb_sum[t][0] += p.r as u64;
-                    tile_rgb_sum[t][1] += p.g as u64;
-                    tile_rgb_sum[t][2] += p.b as u64;
+                    tile_rgb_sum[t][0] += r as u64;
+                    tile_rgb_sum[t][1] += g as u64;
+                    tile_rgb_sum[t][2] += b as u64;
                     tile_cnt[t] += 1;
-                    let cb = (((p.r as usize) >> 6) << 4)
-                        | (((p.g as usize) >> 6) << 2)
-                        | ((p.b as usize) >> 6);
+                    let cb = (((r as usize) >> 6) << 4)
+                        | (((g as usize) >> 6) << 2)
+                        | ((b as usize) >> 6);
                     color_cnt[cb] += 1;
                     total += 1;
                 }
@@ -121,14 +103,14 @@ impl FrameSig {
             }
         }
 
-        Self::normalize(
+        Ok(Self::normalize(
             &tile_luma,
             &tile_sum,
             &tile_rgb_sum,
             &tile_cnt,
             &color_cnt,
             total,
-        )
+        ))
     }
 
     fn normalize(
@@ -169,15 +151,13 @@ impl FrameSig {
 
 /// Streaming lightweight scene-change detector with 1-frame flash rejection.
 ///
-/// Feed frames sequentially via [`push_frame`](Self::push_frame) or
-/// [`push_frame_rgba`](Self::push_frame_rgba), then call [`finish`](Self::finish)
+/// Feed frames sequentially via [`Self::push_view`], then call [`Self::finish`]
 /// at end-of-stream. Each returned `Some(index)` is the 0-based frame index
 /// where a new scene begins (never `0`). Because a 1-frame lookahead is used
 /// to reject single-frame flashes, cut `k` is reported when frame `k + 1` is
 /// pushed (or on `finish()` for the final frame).
 ///
-/// For in-memory slices, [`detect_scene_cuts`] and [`detect_scene_cuts_rgba`]
-/// provide a one-call wrapper producing identical results.
+/// For in-memory slices, [`detect_scene_cuts_views`] provides a one-call wrapper producing identical results.
 #[derive(Debug, Clone)]
 pub struct SceneDetector {
     frame_count: usize,
@@ -223,17 +203,34 @@ impl SceneDetector {
 
     /// Push the next RGB frame. Returns `Some(cut_index)` if the previous
     /// buffered frame was confirmed to start a new scene.
+    #[cfg(feature = "imgref-interop")]
     pub fn push_frame(&mut self, frame: ImgRef<'_, rgb::RGB<u8>>) -> Option<usize> {
-        let sig = FrameSig::from_rgb(frame);
+        let sig = FrameSig::from_frame(&frame, &NoPulse).expect("no cancellation requested");
         self.push_sig(sig)
     }
 
     /// Push the next RGBA frame (fully transparent pixels `a == 0` are ignored).
     /// Returns `Some(cut_index)` if the previous buffered frame was confirmed
     /// to start a new scene.
+    #[cfg(feature = "imgref-interop")]
     pub fn push_frame_rgba(&mut self, frame: ImgRef<'_, rgb::RGBA<u8>>) -> Option<usize> {
-        let sig = FrameSig::from_rgba(frame);
+        let sig = FrameSig::from_frame(&frame, &NoPulse).expect("no cancellation requested");
         self.push_sig(sig)
+    }
+
+    /// Analyze an sRGB RGB8 or straight RGBA8 view, ignoring fully transparent
+    /// samples and row padding. Cancellation leaves the buffered frame intact.
+    pub fn push_view(
+        &mut self,
+        frame: PixelView<'_>,
+        pulse: Option<&dyn Pulse>,
+    ) -> Result<Option<usize>> {
+        let stop = pulse.unwrap_or(&NoPulse);
+        let sig = match channels(&frame)? {
+            Channels::Rgb => FrameSig::from_frame::<Rgb8>(&frame, stop).at()?,
+            Channels::Rgba => FrameSig::from_frame::<Rgba8>(&frame, stop).at()?,
+        };
+        Ok(self.push_sig(sig))
     }
 
     /// Flush the final buffered frame at end-of-stream.
@@ -364,6 +361,7 @@ impl SceneDetector {
     }
 }
 
+#[cfg(feature = "imgref-interop")]
 fn validate_scene_frames<P>(frames: &[ImgRef<'_, P>]) -> Result<()> {
     for (index, frame) in frames.iter().enumerate() {
         let w = frame.width();
@@ -403,11 +401,13 @@ fn validate_scene_frames<P>(frames: &[ImgRef<'_, P>]) -> Result<()> {
 /// Returns 0-based frame indices where each new scene begins (never includes `0`).
 /// Useful for splitting long animations or video clips into per-scene shared
 /// palettes via [`build_palette`](crate::build_palette).
+#[cfg(feature = "imgref-interop")]
 pub fn detect_scene_cuts(frames: &[ImgRef<'_, rgb::RGB<u8>>]) -> Result<Vec<usize>> {
     detect_scene_cuts_with_stop(frames, &enough::Unstoppable)
 }
 
 /// Same as [`detect_scene_cuts`] with cooperative cancellation.
+#[cfg(feature = "imgref-interop")]
 pub fn detect_scene_cuts_with_stop(
     frames: &[ImgRef<'_, rgb::RGB<u8>>],
     stop: &dyn enough::Stop,
@@ -417,7 +417,7 @@ pub fn detect_scene_cuts_with_stop(
     let mut cuts = Vec::new();
     for &frame in frames {
         check_stop(stop)?;
-        if let Some(cut) = detector.push_frame(frame) {
+        if let Some(cut) = detector.push_sig(FrameSig::from_frame(&frame, stop).at()?) {
             cuts.push(cut);
         }
     }
@@ -431,11 +431,13 @@ pub fn detect_scene_cuts_with_stop(
 ///
 /// Fully transparent pixels (`a == 0`) are ignored. Returns 0-based frame
 /// indices where each new scene begins (never includes `0`).
+#[cfg(feature = "imgref-interop")]
 pub fn detect_scene_cuts_rgba(frames: &[ImgRef<'_, rgb::RGBA<u8>>]) -> Result<Vec<usize>> {
     detect_scene_cuts_rgba_with_stop(frames, &enough::Unstoppable)
 }
 
 /// Same as [`detect_scene_cuts_rgba`] with cooperative cancellation.
+#[cfg(feature = "imgref-interop")]
 pub fn detect_scene_cuts_rgba_with_stop(
     frames: &[ImgRef<'_, rgb::RGBA<u8>>],
     stop: &dyn enough::Stop,
@@ -445,7 +447,25 @@ pub fn detect_scene_cuts_rgba_with_stop(
     let mut cuts = Vec::new();
     for &frame in frames {
         check_stop(stop)?;
-        if let Some(cut) = detector.push_frame_rgba(frame) {
+        if let Some(cut) = detector.push_sig(FrameSig::from_frame(&frame, stop).at()?) {
+            cuts.push(cut);
+        }
+    }
+    if let Some(cut) = detector.finish() {
+        cuts.push(cut);
+    }
+    Ok(cuts)
+}
+
+/// Return scene start indices using the same lookahead as [`SceneDetector::push_view`].
+pub fn detect_scene_cuts_views(
+    frames: &[PixelView<'_>],
+    pulse: Option<&dyn Pulse>,
+) -> Result<Vec<usize>> {
+    let mut detector = SceneDetector::new();
+    let mut cuts = Vec::new();
+    for frame in frames {
+        if let Some(cut) = detector.push_view(frame.reborrow(), pulse).at()? {
             cuts.push(cut);
         }
     }

@@ -4,9 +4,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- Quantize sRGB RGB8 and straight RGBA8 zenpixels views, build shared palettes, remap frames and detect scene cuts with one optional pulse. Packed views borrow the caller’s pixels.
+
 ### QUEUED BREAKING CHANGES
 
-None.
+- With default features disabled, enable `rgb-interop` for RGB slice APIs or `imgref-interop` for both adapters. Default builds continue to expose both.
 
 ## [0.2.1] - 2026-12-20
 

@@ -955,7 +955,7 @@ pub fn wu_quantize_alpha(
 ///    guaranteed to not change cluster and skip the search entirely.
 pub fn refine_against_pixels(
     centroids: Vec<OKLab>,
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     weights: &[f32],
     iterations: usize,
     max_samples: usize,
@@ -1024,7 +1024,7 @@ fn refine_rgb_assign_tier(
     grid_labs: &[OKLab],
     nn_cache: &mut [u8],
     rebuild_cache: bool,
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     labs: &[OKLab],
     weights: &[f32],
     assignments: &mut [u8],
@@ -1127,7 +1127,7 @@ fn refine_rgba_assign_tier(
     grid_labs: &[OKLab],
     nn_cache: &mut [u8],
     rebuild_cache: bool,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     weights: &[f32],
     assignments: &mut [u8],
@@ -1230,7 +1230,7 @@ fn refine_rgba_assign_tier(
 /// The `pixels` parameter is still needed for the sRGB NN cache lookup.
 pub fn refine_against_pixels_from_labs(
     mut centroids: Vec<OKLab>,
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     labs: &[OKLab],
     weights: &[f32],
     iterations: usize,
@@ -1359,7 +1359,7 @@ pub fn refine_against_pixels_from_labs(
 #[cfg_attr(not(any(test, feature = "_dev")), allow(dead_code))]
 pub fn refine_against_pixels_rgba(
     centroids: Vec<OKLab>,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     weights: &[f32],
     iterations: usize,
     max_samples: usize,
@@ -1399,7 +1399,7 @@ pub fn refine_against_pixels_rgba(
 #[allow(clippy::too_many_arguments)]
 pub fn refine_against_pixels_rgba_from_labs(
     mut centroids: Vec<OKLab>,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     weights: &[f32],
     iterations: usize,
@@ -1548,7 +1548,7 @@ fn macqueen_3d_tier(
     counts: &mut [f32],
     labs: &[OKLab],
     weights: &[f32],
-    rgba_alpha: Option<&[rgb::RGBA<u8>]>,
+    rgba_alpha: Option<&[crate::packed::Rgba8]>,
     samples: usize,
     stop: &dyn enough::Stop,
 ) -> crate::Result<()> {
@@ -1678,7 +1678,7 @@ pub(crate) fn refine_macqueen_from_labs(
 /// Online MacQueen k-means refinement for RGBA pixels (binary alpha; skips `a == 0`).
 pub(crate) fn refine_macqueen_rgba_from_labs(
     centroids: Vec<OKLab>,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     weights: &[f32],
     max_samples: usize,
@@ -1691,7 +1691,7 @@ fn refine_macqueen_3d(
     centroids: Vec<OKLab>,
     labs: &[OKLab],
     weights: &[f32],
-    rgba_alpha: Option<&[rgb::RGBA<u8>]>,
+    rgba_alpha: Option<&[crate::packed::Rgba8]>,
     max_samples: usize,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<OKLab>> {
@@ -1750,7 +1750,7 @@ fn macqueen_4d_tier(
     token: Token,
     chunks: &mut [crate::simd::AlphaChunk],
     counts: &mut [f32],
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     weights: &[f32],
     samples: usize,
@@ -1876,7 +1876,7 @@ fn macqueen_4d_tier(
 /// Online MacQueen k-means refinement for full-alpha RGBA pixels in 4D OKLabA space.
 pub(crate) fn refine_macqueen_alpha_from_labs(
     centroids: Vec<OKLabA>,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     weights: &[f32],
     max_samples: usize,
@@ -1967,7 +1967,7 @@ fn precompute_nn_grid() -> Vec<OKLab> {
                 let r = ((r_idx << shift) | (1 << (shift - 1))) as u8;
                 let g = ((g_idx << shift) | (1 << (shift - 1))) as u8;
                 let b = ((b_idx << shift) | (1 << (shift - 1))) as u8;
-                grid_rgb.push(rgb::RGB::new(r, g, b));
+                grid_rgb.push(crate::packed::Rgb8::new(r, g, b));
             }
         }
     }
@@ -2156,7 +2156,7 @@ fn kmeans_refine_alpha(
 fn refine_alpha_assign_tier(
     token: Token,
     pal_alpha: &crate::simd::PaletteSimdAlpha,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     weights: &[f32],
     assignments: &mut [u8],
@@ -2213,7 +2213,7 @@ fn refine_alpha_assign_tier(
 /// pre-computed OKLab values and hoisted 2-way unrolled AoSoA 4D SIMD search.
 pub(crate) fn refine_against_pixels_alpha_from_labs(
     mut centroids: Vec<OKLabA>,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     weights: &[f32],
     iterations: usize,
@@ -2307,7 +2307,7 @@ pub(crate) fn refine_against_pixels_alpha_from_labs(
 #[cfg_attr(not(any(test, feature = "_dev")), allow(dead_code))]
 pub fn refine_against_pixels_alpha(
     centroids: Vec<OKLabA>,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     weights: &[f32],
     iterations: usize,
     max_samples: usize,
@@ -2344,11 +2344,11 @@ mod cancellation_tests {
     }
 
     /// Two well-separated color clusters, fully opaque.
-    fn two_cluster_rgba() -> Vec<rgb::RGBA<u8>> {
+    fn two_cluster_rgba() -> Vec<crate::packed::Rgba8> {
         let mut px = Vec::with_capacity(256);
         for i in 0..128 {
-            px.push(rgb::RGBA::new(200 + (i % 16) as u8, 20, 20, 255));
-            px.push(rgb::RGBA::new(20, 20, 200 + (i % 16) as u8, 255));
+            px.push(crate::packed::Rgba8::new(200 + (i % 16) as u8, 20, 20, 255));
+            px.push(crate::packed::Rgba8::new(20, 20, 200 + (i % 16) as u8, 255));
         }
         px
     }
@@ -2464,9 +2464,9 @@ mod cancellation_tests {
 
     #[test]
     fn refine_against_pixels_honors_stop() {
-        let px: Vec<rgb::RGB<u8>> = two_cluster_rgba()
+        let px: Vec<crate::packed::Rgb8> = two_cluster_rgba()
             .iter()
-            .map(|p| rgb::RGB::new(p.r, p.g, p.b))
+            .map(|p| crate::packed::Rgb8::new(p.r, p.g, p.b))
             .collect();
         let weights = vec![1.0f32; px.len()];
         let start = offset_centroids();
@@ -2805,8 +2805,8 @@ mod interrupted_refinement_tests {
         .expect_err("macqueen 3d must cancel");
         assert!(matches!(err.error(), crate::QuantizeError::Cancelled(_)));
 
-        let rgba: Vec<rgb::RGBA<u8>> = (0..labs.len())
-            .map(|i| rgb::RGBA::new(i as u8, 128, 64, 200))
+        let rgba: Vec<crate::packed::Rgba8> = (0..labs.len())
+            .map(|i| crate::packed::Rgba8::new(i as u8, 128, 64, 200))
             .collect();
         let seeds_a: Vec<OKLabA> = seeds.iter().map(|&l| l.with_alpha(0.8)).collect();
         let err = refine_macqueen_alpha_from_labs(

@@ -555,7 +555,7 @@ impl Palette {
         let shift = 8 - BITS; // 4
 
         // Batch-convert all 4096 grid cell centers to OKLab
-        let grid_pixels: Vec<rgb::RGB<u8>> = (0..TOTAL)
+        let grid_pixels: Vec<crate::packed::Rgb8> = (0..TOTAL)
             .map(|idx| {
                 let ri = idx / (SIZE * SIZE);
                 let gi = (idx / SIZE) % SIZE;
@@ -563,7 +563,7 @@ impl Palette {
                 let r = ((ri << shift) | (1 << (shift - 1))) as u8;
                 let g = ((gi << shift) | (1 << (shift - 1))) as u8;
                 let b = ((bi << shift) | (1 << (shift - 1))) as u8;
-                rgb::RGB::new(r, g, b)
+                crate::packed::Rgb8::new(r, g, b)
             })
             .collect();
         let grid_labs = crate::simd::batch_srgb_to_oklab_vec(&grid_pixels);

@@ -226,8 +226,9 @@ impl MpeAccumulator {
 /// (edge/texture detection, same as zenquant's quantization pipeline). This gives
 /// perceptually-weighted scores where errors in textured regions are masked.
 /// Pass explicit weights to override.
+#[cfg(any(test, feature = "rgb-interop"))]
 pub fn compute_mpe(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     palette: &[[u8; 3]],
     indices: &[u8],
     width: usize,
@@ -247,7 +248,7 @@ pub fn compute_mpe(
 }
 
 pub(crate) fn compute_mpe_with_stop(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     palette: &[[u8; 3]],
     indices: &[u8],
     width: usize,
@@ -333,8 +334,9 @@ pub(crate) fn compute_rgb_from_labs(
 /// Composites both original and quantized against a checkerboard pattern
 /// so that transparency differences (especially at edges) show up as
 /// visible color errors rather than being silently skipped.
+#[cfg(any(test, feature = "rgb-interop"))]
 pub fn compute_mpe_rgba(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     palette: &[[u8; 4]],
     indices: &[u8],
     width: usize,
@@ -354,7 +356,7 @@ pub fn compute_mpe_rgba(
 }
 
 pub(crate) fn compute_mpe_rgba_with_stop(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     palette: &[[u8; 4]],
     indices: &[u8],
     width: usize,
@@ -582,16 +584,16 @@ fn mpe_to_ssimulacra2(mpe: f32) -> f32 {
 mod tests {
     use super::*;
 
-    fn make_flat_image(r: u8, g: u8, b: u8, n: usize) -> Vec<rgb::RGB<u8>> {
-        vec![rgb::RGB { r, g, b }; n]
+    fn make_flat_image(r: u8, g: u8, b: u8, n: usize) -> Vec<crate::packed::Rgb8> {
+        vec![crate::packed::Rgb8 { r, g, b }; n]
     }
 
-    fn make_gradient(width: usize, height: usize) -> Vec<rgb::RGB<u8>> {
+    fn make_gradient(width: usize, height: usize) -> Vec<crate::packed::Rgb8> {
         let mut pixels = Vec::with_capacity(width * height);
         for y in 0..height {
             for x in 0..width {
                 let v = ((y * width + x) * 255 / (width * height).max(1)) as u8;
-                pixels.push(rgb::RGB { r: v, g: v, b: v });
+                pixels.push(crate::packed::Rgb8 { r: v, g: v, b: v });
             }
         }
         pixels
@@ -707,7 +709,7 @@ mod tests {
 
     #[test]
     fn single_pixel() {
-        let pixels = vec![rgb::RGB {
+        let pixels = vec![crate::packed::Rgb8 {
             r: 100,
             g: 50,
             b: 25,
@@ -726,7 +728,7 @@ mod tests {
         // When both original and palette are fully transparent, compositing
         // over checkerboard gives identical results → score 0.
         let pixels = vec![
-            rgb::RGBA {
+            crate::packed::Rgba8 {
                 r: 0,
                 g: 0,
                 b: 0,
@@ -748,7 +750,7 @@ mod tests {
         // (Uses red, not white, because a 4×4 image fits in one white
         // checker cell — opaque white would blend identically.)
         let pixels = vec![
-            rgb::RGBA {
+            crate::packed::Rgba8 {
                 r: 0,
                 g: 0,
                 b: 0,

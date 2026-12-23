@@ -616,7 +616,7 @@ fn dp_row_optimize_subbyte(
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn optimize_rgb(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     width: usize,
     height: usize,
     weights: &[f32],
@@ -1113,25 +1113,25 @@ mod tests {
 
     #[test]
     fn optimize_rgb_produces_valid_output() {
-        let pixels: Vec<rgb::RGB<u8>> = vec![
-            rgb::RGB::new(255, 0, 0),
-            rgb::RGB::new(0, 255, 0),
-            rgb::RGB::new(0, 0, 255),
-            rgb::RGB::new(255, 255, 0),
-            rgb::RGB::new(255, 0, 0),
-            rgb::RGB::new(0, 255, 0),
-            rgb::RGB::new(0, 0, 255),
-            rgb::RGB::new(255, 255, 0),
+        let pixels: Vec<crate::packed::Rgb8> = vec![
+            crate::packed::Rgb8::new(255, 0, 0),
+            crate::packed::Rgb8::new(0, 255, 0),
+            crate::packed::Rgb8::new(0, 0, 255),
+            crate::packed::Rgb8::new(255, 255, 0),
+            crate::packed::Rgb8::new(255, 0, 0),
+            crate::packed::Rgb8::new(0, 255, 0),
+            crate::packed::Rgb8::new(0, 0, 255),
+            crate::packed::Rgb8::new(255, 255, 0),
         ];
         let width = 4;
         let height = 2;
         let weights = vec![1.0f32; 8];
 
         let centroids: Vec<OKLab> = [
-            rgb::RGB::new(255u8, 0, 0),
-            rgb::RGB::new(0, 255, 0),
-            rgb::RGB::new(0, 0, 255),
-            rgb::RGB::new(255, 255, 0),
+            crate::packed::Rgb8::new(255u8, 0, 0),
+            crate::packed::Rgb8::new(0, 255, 0),
+            crate::packed::Rgb8::new(0, 0, 255),
+            crate::packed::Rgb8::new(255, 255, 0),
         ]
         .iter()
         .map(|c| crate::oklab::srgb_to_oklab(c.r, c.g, c.b))
@@ -1215,7 +1215,7 @@ mod tests {
         let mut pixels = Vec::with_capacity(width * height);
         for y in 0..height {
             for x in 0..width {
-                pixels.push(rgb::RGB::new(
+                pixels.push(crate::packed::Rgb8::new(
                     (x * 31) as u8,
                     (y * 15) as u8,
                     ((x + y) * 7) as u8,
@@ -1225,10 +1225,10 @@ mod tests {
         let weights = vec![1.0f32; width * height];
 
         let centroids: Vec<OKLab> = [
-            rgb::RGB::new(255u8, 0, 0),
-            rgb::RGB::new(0, 255, 0),
-            rgb::RGB::new(0, 0, 255),
-            rgb::RGB::new(255, 255, 0),
+            crate::packed::Rgb8::new(255u8, 0, 0),
+            crate::packed::Rgb8::new(0, 255, 0),
+            crate::packed::Rgb8::new(0, 0, 255),
+            crate::packed::Rgb8::new(255, 255, 0),
         ]
         .iter()
         .map(|c| crate::oklab::srgb_to_oklab(c.r, c.g, c.b))

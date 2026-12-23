@@ -726,7 +726,7 @@ fn load_oklab_row(labs: &[OKLab], row_start: usize, dst: &mut [[f32; 3]]) {
 #[inline(always)]
 fn load_oklaba_row(
     labs: &[OKLab],
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     row_start: usize,
     dst: &mut [[f32; 4]],
 ) {
@@ -783,7 +783,7 @@ pub struct DitherParams<'a> {
 /// - OKLab gamut clamping: prevents error-adjusted values from drifting
 ///   outside the representable color space.
 pub fn dither_image(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     params: &DitherParams<'_>,
     mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
@@ -882,7 +882,7 @@ fn dither_adaptive_fast_rows<
     const RUN_BIAS: bool,
 >(
     token: T,
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     labs: &[OKLab],
     weights: &[f32],
     palette: &Palette,
@@ -1083,7 +1083,7 @@ fn dither_adaptive_fast_rows<
 #[archmage::attune(_*_t)]
 fn dither_image_rows_tier(
     token: Token,
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     labs: &[OKLab],
     indices: &mut [u8],
     params: &DitherParams<'_>,
@@ -1381,7 +1381,7 @@ fn dither_image_rows_tier(
 /// Apply serpentine Floyd-Steinberg dithering for RGBA images.
 /// Transparent pixels pass through unchanged.
 pub fn dither_image_rgba(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     params: &DitherParams<'_>,
     mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
@@ -1472,7 +1472,7 @@ pub fn dither_image_rgba(
 #[archmage::attune(_*_t)]
 fn dither_image_rgba_rows_tier(
     token: Token,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     indices: &mut [u8],
     params: &DitherParams<'_>,
@@ -1710,7 +1710,7 @@ fn dither_image_rgba_rows_tier(
 /// Alpha-aware serpentine dithering: error diffusion includes alpha channel.
 /// Used when the palette has per-entry alpha values (PNG, WebP, JXL, Generic).
 pub fn dither_image_rgba_alpha(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     params: &DitherParams<'_>,
     mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
@@ -1803,7 +1803,7 @@ pub fn dither_image_rgba_alpha(
 #[archmage::attune(_*_t)]
 fn dither_image_rgba_alpha_rows_tier(
     token: Token,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     pal_alpha: &crate::simd::PaletteSimdAlpha,
     indices: &mut [u8],
@@ -2052,7 +2052,7 @@ fn dither_image_rgba_alpha_rows_tier(
 /// FS kernel (7/16, 3/16, 5/16, 1/16) in OKLab space using a full-image buffer
 /// for maximum quality.
 fn dither_image_ordered(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     params: &DitherParams<'_>,
     adaptive: bool,
     mpe_acc: Option<&mut MpeAccumulator>,
@@ -2092,7 +2092,7 @@ fn dither_ordered_fast_rows<
     const RUN_BIAS: bool,
 >(
     token: T,
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     labs: &[OKLab],
     weights: &[f32],
     palette: &Palette,
@@ -2247,7 +2247,7 @@ fn dither_ordered_fast_rows<
 #[archmage::attune(_*_t)]
 fn dither_image_ordered_rows_tier(
     token: Token,
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     indices: &mut [u8],
     params: &DitherParams<'_>,
     run_bias: f32,
@@ -2479,7 +2479,7 @@ fn dither_image_ordered_rows_tier(
 
 /// Fast OKLab Floyd-Steinberg dithering for RGBA images (binary transparency).
 fn dither_image_rgba_ordered(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     params: &DitherParams<'_>,
     adaptive: bool,
     mpe_acc: Option<&mut MpeAccumulator>,
@@ -2512,7 +2512,7 @@ fn dither_image_rgba_ordered(
 #[archmage::attune(_*_t)]
 fn dither_image_rgba_ordered_rows_tier(
     token: Token,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     indices: &mut [u8],
     params: &DitherParams<'_>,
     transparent_index: Option<u8>,
@@ -2669,7 +2669,7 @@ fn dither_image_rgba_ordered_rows_tier(
 
 /// Fast OKLab Floyd-Steinberg dithering for RGBA with full alpha quantization.
 fn dither_image_rgba_alpha_ordered(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     params: &DitherParams<'_>,
     adaptive: bool,
     mpe_acc: Option<&mut MpeAccumulator>,
@@ -2714,7 +2714,7 @@ fn dither_image_rgba_alpha_ordered(
 #[archmage::attune(_*_t)]
 fn dither_image_rgba_alpha_ordered_rows_tier(
     token: Token,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     pal_alpha: &crate::simd::PaletteSimdAlpha,
     indices: &mut [u8],
@@ -2864,7 +2864,7 @@ fn dither_image_rgba_alpha_ordered_rows_tier(
 /// edge-aware dither map. No error propagation — each pixel is independent,
 /// so the result is fully deterministic per position.
 fn dither_image_blue_noise(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     params: &DitherParams<'_>,
     mut mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
@@ -2959,7 +2959,7 @@ fn dither_image_blue_noise(
 /// Blue noise dithering for RGBA images with binary transparency.
 /// Transparent pixels (alpha == 0) map to transparent_idx.
 fn dither_image_rgba_blue_noise(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     params: &DitherParams<'_>,
     mut mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
@@ -3060,7 +3060,7 @@ fn dither_image_rgba_blue_noise(
 /// Blue noise dithering for RGBA images with full alpha channel.
 /// Applies noise to alpha as well (for palettes with per-entry alpha).
 fn dither_image_rgba_alpha_blue_noise(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     params: &DitherParams<'_>,
     mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
@@ -3103,7 +3103,7 @@ fn dither_image_rgba_alpha_blue_noise(
 #[archmage::attune(_*_t)]
 fn dither_image_rgba_alpha_blue_noise_rows_tier(
     token: Token,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     pal_alpha: &crate::simd::PaletteSimdAlpha,
     indices: &mut [u8],
@@ -3205,7 +3205,7 @@ fn dither_image_rgba_alpha_blue_noise_rows_tier(
 /// back to `palette.nearest` once and caches the resolved index in the table,
 /// keeping output bit-identical to [`simple_remap`] at ~150× the throughput.
 pub(crate) fn exact_remap_rgb(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     palette: &Palette,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
@@ -3266,7 +3266,7 @@ pub(crate) fn exact_remap_rgb(
 /// When `full_alpha` is true, keys include alpha (`(r,g,b,a)`); otherwise
 /// keys are RGB-only and alpha == 0 maps directly to `transparent_idx`.
 pub(crate) fn exact_remap_rgba(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     palette: &Palette,
     transparent_idx: u8,
     full_alpha: bool,
@@ -3383,7 +3383,7 @@ pub(crate) fn exact_remap_rgba(
 #[archmage::attune(_*_t)]
 fn simple_remap_rgba_alpha_tier(
     token: Token,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     pal_alpha: &crate::simd::PaletteSimdAlpha,
     transparent_idx: u8,
@@ -3411,7 +3411,7 @@ fn simple_remap_rgba_alpha_tier(
 
 /// Simple nearest-color remap for alpha-aware palettes.
 pub(crate) fn simple_remap_rgba_alpha(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     palette: &Palette,
     transparent_idx: u8,
     stop: &dyn enough::Stop,
@@ -3427,7 +3427,7 @@ pub(crate) fn simple_remap_rgba_alpha(
 
 /// Simple nearest-color remap without dithering.
 pub(crate) fn simple_remap(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     palette: &Palette,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
@@ -3443,7 +3443,7 @@ pub(crate) fn simple_remap(
 }
 
 pub(crate) fn simple_remap_rgba(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     palette: &Palette,
     transparent_idx: u8,
     stop: &dyn enough::Stop,
@@ -3524,7 +3524,7 @@ mod tests {
         let rgb = make_gradient(len);
         let rgba: Vec<_> = rgb
             .iter()
-            .map(|p| rgb::RGBA::new(p.r, p.g, p.b, 255))
+            .map(|p| crate::packed::Rgba8::new(p.r, p.g, p.b, 255))
             .collect();
         let labs: Vec<_> = rgb.iter().map(|p| srgb_to_oklab(p.r, p.g, p.b)).collect();
         let palette = make_test_palette();
@@ -3610,11 +3610,11 @@ mod tests {
         }
     }
 
-    fn make_gradient(width: usize) -> Vec<rgb::RGB<u8>> {
+    fn make_gradient(width: usize) -> Vec<crate::packed::Rgb8> {
         (0..width)
             .map(|x| {
                 let v = (x * 255 / width.max(1)) as u8;
-                rgb::RGB { r: v, g: v, b: v }
+                crate::packed::Rgb8 { r: v, g: v, b: v }
             })
             .collect()
     }
@@ -3636,10 +3636,13 @@ mod tests {
             false,
             crate::palette::PaletteSortStrategy::Luminance,
         );
-        let rgb = [rgb::RGB::new(0, 0, 0), rgb::RGB::new(104, 104, 104)];
+        let rgb = [
+            crate::packed::Rgb8::new(0, 0, 0),
+            crate::packed::Rgb8::new(104, 104, 104),
+        ];
         let rgba = [
-            rgb::RGBA::new(0, 0, 0, 255),
-            rgb::RGBA::new(104, 104, 104, 255),
+            crate::packed::Rgba8::new(0, 0, 0, 255),
+            crate::packed::Rgba8::new(104, 104, 104, 255),
         ];
         let params = DitherParams {
             width: 2,
@@ -3696,7 +3699,7 @@ mod tests {
         for y in 0..height {
             for x in 0..width {
                 let v = ((x + y) * 255 / (width + height)) as u8;
-                pixels.push(rgb::RGB { r: v, g: v, b: v });
+                pixels.push(crate::packed::Rgb8 { r: v, g: v, b: v });
             }
         }
         let weights = vec![0.5; width * height];
@@ -3727,7 +3730,7 @@ mod tests {
         for y in 0..height {
             for x in 0..width {
                 let v = ((x + y) * 255 / (width + height)) as u8;
-                pixels.push(rgb::RGB { r: v, g: v, b: v });
+                pixels.push(crate::packed::Rgb8 { r: v, g: v, b: v });
             }
         }
         let weights = vec![0.5; width * height];

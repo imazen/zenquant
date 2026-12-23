@@ -4,15 +4,20 @@
 //! masking (butteraugli-inspired AQ weights), OKLab color space, and optional
 //! Viterbi DP for run-length–friendly index ordering.
 //!
+//! The default `imgref-interop` feature includes `rgb-interop`. Disable default
+//! features to use the native view API without either adapter. Enable `std`
+//! independently for standard-library support.
+//!
 //! # Quick start
 //!
 //! ```
-//! use zenquant::{OutputFormat, QuantizeConfig, RGB};
+//! use zenquant::{OutputFormat, QuantizeConfig, zenpixels::{PixelView, PixelFormat}};
 //!
 //! fn main() -> zenquant::Result<()> {
-//!     let pixels = [RGB::new(255, 0, 0), RGB::new(0, 0, 255)];
+//!     let pixels = [[255u8,0,0],[0,0,255]];
+//!     let view = PixelView::from_bytes(pixels.as_flattened(), 2, 1, PixelFormat::RGB8_SRGB).unwrap();
 //!     let config = QuantizeConfig::new(OutputFormat::Png);
-//!     let indexed = zenquant::quantize(&pixels, 2, 1, &config)?;
+//!     let indexed = zenquant::quantize_view(view, &config, None)?;
 //!
 //!     assert_eq!(indexed.palette().len(), 2);
 //!     assert_eq!(indexed.indices().len(), pixels.len());
@@ -29,8 +34,8 @@
 //!   space, so "nearest color" actually looks nearest.
 //! - **Format-aware tuning**: palette sorting and dither strength are
 //!   optimized per output format (GIF, PNG, WebP lossless).
-//! - **Shared palettes**: [`build_palette`] and [`build_palette_rgba`] build
-//!   a single palette from multiple frames, then [`QuantizeResult::remap`]
+//! - **Shared palettes**: [`build_palette_views`] builds
+//!   a single palette from multiple frames, then [`QuantizeResult::remap_view`]
 //!   maps each frame against it.
 //! - **`no_std` + `alloc`**: always `no_std`; works in WASM and embedded contexts.
 //!
@@ -70,17 +75,28 @@ pub mod error;
 pub(crate) mod joint;
 #[cfg(feature = "joint")]
 mod joint_predict;
+mod packed;
 mod scene;
+mod view;
+pub use how_far;
+pub use scene::detect_scene_cuts_views;
+use view::Raster;
+pub use view::{build_palette_views, quantize_view, quantize_view_with_dispatch};
+pub use zenpixels;
 pub(crate) mod simd;
 mod temporal;
 // #[cfg(feature = "zennode")]
 // pub mod zennode_defs;
 
 pub use error::{QuantizeError, Result};
+#[cfg(feature = "imgref-interop")]
 pub use imgref::{Img, ImgRef, ImgVec};
+#[cfg(feature = "rgb-interop")]
 pub use rgb::{RGB, RGBA};
+pub use scene::SceneDetector;
+#[cfg(feature = "imgref-interop")]
 pub use scene::{
-    SceneDetector, detect_scene_cuts, detect_scene_cuts_rgba, detect_scene_cuts_rgba_with_stop,
+    detect_scene_cuts, detect_scene_cuts_rgba, detect_scene_cuts_rgba_with_stop,
     detect_scene_cuts_with_stop,
 };
 pub use temporal::TemporalRemapper;
@@ -90,8 +106,11 @@ pub use temporal::TemporalRemapper;
 #[doc(hidden)]
 pub mod _internals {
     pub use crate::dither::DitherMode;
+    #[cfg(feature = "rgb-interop")]
     pub use crate::masking::compute_masking_weights;
-    pub use crate::metric::{MpeResult, compute_mpe, compute_mpe_rgba};
+    pub use crate::metric::MpeResult;
+    #[cfg(feature = "rgb-interop")]
+    pub use crate::metric::{compute_mpe, compute_mpe_rgba};
     pub use crate::oklab::srgb_to_oklab;
     pub use crate::palette::index_delta_score;
     pub use crate::remap::{RunPriority, average_run_length};
@@ -409,7 +428,7 @@ pub struct QuantizeConfig {
     /// stride-subsampled internally. Default: 131072.
     kmeans_sample_cap: usize,
     kmeans_sample_cap_explicit: bool,
-    /// Maximum total pixels (`width × height`) accepted by [`quantize`]. Bounds
+    /// Maximum total pixels (`width × height`) accepted by [`quantize_view`]. Bounds
     /// the secondary full-image scratch allocations (OKLab/masking/histogram
     /// buffers, ~12–16 B/px on top of the caller's input) when dimensions come
     /// from untrusted input. Default: `Some(120_000_000)` (120 MP — admits
@@ -418,6 +437,13 @@ pub struct QuantizeConfig {
 }
 
 impl QuantizeConfig {
+    /// Check a proposed packed input before allocating or converting it.
+    /// `pixel_count` counts pixels, excluding padding. This applies the same
+    /// dimension, pixel budget and configuration checks as quantization.
+    pub fn validate_input(&self, width: usize, height: usize, pixel_count: usize) -> Result<()> {
+        validate_inputs(pixel_count, width, height, self).at()
+    }
+
     /// Create a new config for the given output format.
     ///
     /// Defaults: 256 colors, [`Quality::Best`], [`OptimizeFor::Balanced`], adaptive dithering.
@@ -521,7 +547,7 @@ impl QuantizeConfig {
         self
     }
 
-    /// Maximum total pixels (`width × height`) accepted by [`quantize`].
+    /// Maximum total pixels (`width × height`) accepted by [`quantize_view`].
     ///
     /// Bounds the secondary full-image scratch allocations from
     /// attacker-controlled dimensions. Default: `Some(120_000_000)` (120 MP).
@@ -931,9 +957,9 @@ macro_rules! quantize_rgba_body {
         if let Some((exact_colors, has_transparent)) =
             histogram::detect_exact_palette_rgba($pixels, max_colors, $stop).at().at_str("detect exact RGBA palette")?
         {
-            let rgb_colors: Vec<rgb::RGB<u8>> = exact_colors
+            let rgb_colors: Vec<crate::packed::Rgb8> = exact_colors
                 .iter()
-                .map(|c| rgb::RGB::new(c.r, c.g, c.b))
+                .map(|c| crate::packed::Rgb8::new(c.r, c.g, c.b))
                 .collect();
             let centroids = simd::batch_srgb_to_oklab_vec(&rgb_colors);
             let pal = if tuning.alpha_mode == AlphaMode::Full {
@@ -1472,6 +1498,7 @@ impl QuantizeResult {
     /// // Remap each frame against the shared palette
     /// let frame_result = shared.remap(&frame, w, h, &config).unwrap();
     /// ```
+    #[cfg(feature = "rgb-interop")]
     pub fn remap(
         &self,
         pixels: &[rgb::RGB<u8>],
@@ -1493,6 +1520,7 @@ impl QuantizeResult {
     /// Same as [`remap`](Self::remap) but takes a [`stop`](enough::Stop) token,
     /// polled during dithering and scanline refinement.
     /// Returns a traced [`QuantizeError::Cancelled`] if a poll signals a stop.
+    #[cfg(feature = "rgb-interop")]
     pub fn remap_with_stop(
         &self,
         pixels: &[rgb::RGB<u8>],
@@ -1533,6 +1561,7 @@ impl QuantizeResult {
     ///     // result.palette() is identical across all frames
     /// }
     /// ```
+    #[cfg(feature = "rgb-interop")]
     pub fn remap_rgba(
         &self,
         pixels: &[rgb::RGBA<u8>],
@@ -1554,6 +1583,7 @@ impl QuantizeResult {
     /// Same as [`remap_rgba`](Self::remap_rgba) but takes a
     /// [`stop`](enough::Stop) token. See [`remap_with_stop`](Self::remap_with_stop)
     /// for the cancellation semantics.
+    #[cfg(feature = "rgb-interop")]
     pub fn remap_rgba_with_stop(
         &self,
         pixels: &[rgb::RGBA<u8>],
@@ -1587,6 +1617,7 @@ impl QuantizeResult {
     /// cropped subregion would shift the noise tile and break temporal
     /// stability.
     #[doc(hidden)]
+    #[cfg(feature = "rgb-interop")]
     pub fn remap_with_prev(
         &self,
         pixels: &[rgb::RGB<u8>],
@@ -1609,6 +1640,7 @@ impl QuantizeResult {
     /// Remap RGBA with temporal clamping. See [`remap_with_prev`](Self::remap_with_prev)
     /// for full-frame buffer requirements.
     #[doc(hidden)]
+    #[cfg(feature = "rgb-interop")]
     pub fn remap_rgba_with_prev(
         &self,
         pixels: &[rgb::RGBA<u8>],
@@ -1720,6 +1752,7 @@ fn select_compression_tier(target_ssim2: f32) -> &'static CompressionTier {
 /// let palette = result.palette();   // &[[u8; 3]] — sRGB palette
 /// let indices = result.indices();   // &[u8] — row-major palette indices
 /// ```
+#[cfg(feature = "rgb-interop")]
 pub fn quantize(
     pixels: &[rgb::RGB<u8>],
     width: usize,
@@ -1729,14 +1762,25 @@ pub fn quantize(
     quantize_with_stop(pixels, width, height, config, &enough::Unstoppable)
 }
 
-quantize_body!(plain,unused,pixels,width,height,config,stop, [
 /// Quantize an RGB image to an indexed palette, with cooperative cancellation.
 ///
 /// Same as [`quantize`] but takes a [`stop`](enough::Stop) token: when it
 /// signals cancellation at a phase boundary, this returns
 /// [`QuantizeError::Cancelled`] with the partial work discarded.
+#[cfg(feature = "rgb-interop")]
 pub fn quantize_with_stop(
     pixels: &[rgb::RGB<u8>],
+    width: usize,
+    height: usize,
+    config: &QuantizeConfig,
+    stop: &dyn enough::Stop,
+) -> Result<QuantizeResult> {
+    quantize_packed(pixels, width, height, config, stop)
+}
+
+quantize_body!(plain,unused,pixels,width,height,config,stop, [
+fn quantize_packed(
+    pixels: &[crate::packed::Rgb8],
     width: usize,
     height: usize,
     config: &QuantizeConfig,
@@ -1750,6 +1794,7 @@ pub fn quantize_with_stop(
 /// branches to ordinary quantize calls. Errors retain the observation available
 /// at failure in [`DispatchError`]; cancellation behavior is inherited. Palette construction/remapping
 /// entry points do not participate in this per-call report.
+#[cfg(feature = "rgb-interop")]
 pub fn quantize_with_dispatch(
     pixels: &[rgb::RGB<u8>],
     width: usize,
@@ -1763,7 +1808,7 @@ pub fn quantize_with_dispatch(
 }
 quantize_body!(capture,report,pixels,width,height,config,stop, [
 fn quantize_impl<S: dispatch::Sink>(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     width: usize,
     height: usize,
     config: &QuantizeConfig,
@@ -1796,6 +1841,7 @@ fn quantize_impl<S: dispatch::Sink>(
 /// let indices = result.indices();            // &[u8]
 /// let transparent = result.transparent_index(); // Option<u8>
 /// ```
+#[cfg(feature = "rgb-interop")]
 pub fn quantize_rgba(
     pixels: &[rgb::RGBA<u8>],
     width: usize,
@@ -1805,14 +1851,25 @@ pub fn quantize_rgba(
     quantize_rgba_with_stop(pixels, width, height, config, &enough::Unstoppable)
 }
 
-quantize_rgba_body!(plain,unused,pixels,width,height,config,stop, [
 /// Quantize an RGBA image to an indexed palette, with cooperative cancellation.
 ///
 /// Same as [`quantize_rgba`] but takes a [`stop`](enough::Stop) token: when it
 /// signals cancellation at a phase boundary, this returns
 /// [`QuantizeError::Cancelled`] with the partial work discarded.
+#[cfg(feature = "rgb-interop")]
 pub fn quantize_rgba_with_stop(
     pixels: &[rgb::RGBA<u8>],
+    width: usize,
+    height: usize,
+    config: &QuantizeConfig,
+    stop: &dyn enough::Stop,
+) -> Result<QuantizeResult> {
+    quantize_rgba_packed(pixels, width, height, config, stop)
+}
+
+quantize_rgba_body!(plain,unused,pixels,width,height,config,stop, [
+fn quantize_rgba_packed(
+    pixels: &[crate::packed::Rgba8],
     width: usize,
     height: usize,
     config: &QuantizeConfig,
@@ -1826,6 +1883,7 @@ pub fn quantize_rgba_with_stop(
 /// branches to ordinary quantize calls. Errors retain the observation available
 /// at failure in [`DispatchError`]; cancellation behavior is inherited. Palette construction/remapping
 /// entry points do not participate in this per-call report.
+#[cfg(feature = "rgb-interop")]
 pub fn quantize_rgba_with_dispatch(
     pixels: &[rgb::RGBA<u8>],
     width: usize,
@@ -1839,7 +1897,7 @@ pub fn quantize_rgba_with_dispatch(
 }
 quantize_rgba_body!(capture,report,pixels,width,height,config,stop, [
 fn quantize_rgba_impl<S: dispatch::Sink>(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     width: usize,
     height: usize,
     config: &QuantizeConfig,
@@ -1874,6 +1932,7 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
 ///     let result = shared.remap(&pixels, frame.width(), frame.height(), &config).unwrap();
 /// }
 /// ```
+#[cfg(feature = "imgref-interop")]
 pub fn build_palette(
     frames: &[ImgRef<'_, rgb::RGB<u8>>],
     config: &QuantizeConfig,
@@ -1883,8 +1942,17 @@ pub fn build_palette(
 
 /// Same as [`build_palette`] with cooperative cancellation. An observed stop
 /// returns [`QuantizeError::Cancelled`] with the stop reason and its location.
+#[cfg(feature = "imgref-interop")]
 pub fn build_palette_with_stop(
     frames: &[ImgRef<'_, rgb::RGB<u8>>],
+    config: &QuantizeConfig,
+    stop: &dyn enough::Stop,
+) -> Result<QuantizeResult> {
+    build_palette_core(frames, config, stop)
+}
+
+fn build_palette_core(
+    frames: &[impl Raster<crate::packed::Rgb8>],
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
 ) -> Result<QuantizeResult> {
@@ -2041,6 +2109,7 @@ pub fn build_palette_with_stop(
 ///     let result = shared.remap_rgba(&pixels, frame.width(), frame.height(), &config).unwrap();
 /// }
 /// ```
+#[cfg(feature = "imgref-interop")]
 pub fn build_palette_rgba(
     frames: &[ImgRef<'_, rgb::RGBA<u8>>],
     config: &QuantizeConfig,
@@ -2050,8 +2119,17 @@ pub fn build_palette_rgba(
 
 /// Same as [`build_palette_rgba`] but takes a [`stop`](enough::Stop) token. See
 /// [`build_palette_with_stop`] for the cancellation semantics.
+#[cfg(feature = "imgref-interop")]
 pub fn build_palette_rgba_with_stop(
     frames: &[ImgRef<'_, rgb::RGBA<u8>>],
+    config: &QuantizeConfig,
+    stop: &dyn enough::Stop,
+) -> Result<QuantizeResult> {
+    build_palette_rgba_core(frames, config, stop)
+}
+
+fn build_palette_rgba_core(
+    frames: &[impl Raster<crate::packed::Rgba8>],
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
 ) -> Result<QuantizeResult> {
@@ -2066,9 +2144,9 @@ pub fn build_palette_rgba_with_stop(
     let all_exact = detect_exact_palette_multi_rgba(frames, max_colors, stop).at()?;
     if let Some((exact_colors, has_transparent)) = all_exact {
         if tuning.alpha_mode == AlphaMode::Full {
-            let rgb_colors: Vec<rgb::RGB<u8>> = exact_colors
+            let rgb_colors: Vec<crate::packed::Rgb8> = exact_colors
                 .iter()
-                .map(|c| rgb::RGB::new(c.r, c.g, c.b))
+                .map(|c| crate::packed::Rgb8::new(c.r, c.g, c.b))
                 .collect();
             let labs = simd::batch_srgb_to_oklab_vec(&rgb_colors);
             let centroids: Vec<oklab::OKLabA> = labs
@@ -2088,9 +2166,9 @@ pub fn build_palette_rgba_with_stop(
                 mpe_result: None,
             });
         } else {
-            let rgb_colors: Vec<rgb::RGB<u8>> = exact_colors
+            let rgb_colors: Vec<crate::packed::Rgb8> = exact_colors
                 .iter()
-                .map(|c| rgb::RGB::new(c.r, c.g, c.b))
+                .map(|c| crate::packed::Rgb8::new(c.r, c.g, c.b))
                 .collect();
             let centroids = simd::batch_srgb_to_oklab_vec(&rgb_colors);
             let mut pal = palette::Palette::from_centroids_sorted(
@@ -2279,14 +2357,14 @@ fn append_samples<T: Copy>(dst: &mut Vec<T>, samples: &[T], stop: &dyn enough::S
     Ok(())
 }
 
-fn append_frame<T: Copy>(
+fn append_frame<T: Copy + 'static>(
     dst: &mut Vec<T>,
-    frame: &ImgRef<'_, T>,
+    frame: &impl Raster<T>,
     stop: &dyn enough::Stop,
 ) -> Result<()> {
     let count = frame.width() * frame.height();
-    if frame.stride() == frame.width() {
-        return append_samples(dst, &frame.buf()[..count], stop).at();
+    if let Some(packed) = frame.packed() {
+        return append_samples(dst, packed, stop).at();
     }
 
     // Skip row padding even when a batch spans many short rows.
@@ -2298,7 +2376,10 @@ fn append_frame<T: Copy>(
     Ok(())
 }
 
-fn validate_palette_frames<T>(frames: &[ImgRef<'_, T>], config: &QuantizeConfig) -> Result<usize> {
+fn validate_palette_frames<T: Copy + 'static>(
+    frames: &[impl Raster<T>],
+    config: &QuantizeConfig,
+) -> Result<usize> {
     if frames.is_empty() {
         return Err(at!(QuantizeError::ZeroDimension));
     }
@@ -2329,21 +2410,7 @@ fn validate_palette_frames<T>(frames: &[ImgRef<'_, T>], config: &QuantizeConfig)
     check_pixel_cap(total_pixels, config).at()?;
 
     for (index, frame) in frames.iter().enumerate() {
-        let (width, height, stride) = (frame.width(), frame.height(), frame.stride());
-        let len = frame.buf().len();
-        // The last row may omit trailing padding.
-        let required = (height - 1)
-            .checked_mul(stride)
-            .and_then(|span| span.checked_add(width));
-        if stride < width || required.is_none_or(|required| len < required) {
-            return Err(at!(QuantizeError::InvalidFrameLayout {
-                index,
-                width,
-                height,
-                stride,
-                len
-            }));
-        }
+        frame.validate_layout(index)?;
     }
     Ok(total_pixels)
 }
@@ -2351,7 +2418,7 @@ fn validate_palette_frames<T>(frames: &[ImgRef<'_, T>], config: &QuantizeConfig)
 /// Internal: remap RGB pixels against an existing palette.
 fn remap_rgb_impl(
     source_palette: &palette::Palette,
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     width: usize,
     height: usize,
     config: &QuantizeConfig,
@@ -2508,7 +2575,7 @@ fn remap_rgb_impl(
 /// Internal: remap RGBA pixels against an existing palette.
 fn remap_rgba_impl(
     source_palette: &palette::Palette,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     width: usize,
     height: usize,
     config: &QuantizeConfig,
@@ -2681,10 +2748,10 @@ fn remap_rgba_impl(
 
 /// Detect if all RGB frames combined have ≤max_colors unique colors.
 fn detect_exact_palette_multi_rgb(
-    frames: &[ImgRef<'_, rgb::RGB<u8>>],
+    frames: &[impl Raster<crate::packed::Rgb8>],
     max_colors: usize,
     stop: &dyn enough::Stop,
-) -> Result<Option<Vec<rgb::RGB<u8>>>> {
+) -> Result<Option<Vec<crate::packed::Rgb8>>> {
     let mut seen = alloc::collections::BTreeSet::new();
     for frame in frames {
         let mut pixels = frame.pixels();
@@ -2702,7 +2769,7 @@ fn detect_exact_palette_multi_rgb(
     }
     Ok(Some(
         seen.into_iter()
-            .map(|k| rgb::RGB {
+            .map(|k| crate::packed::Rgb8 {
                 r: (k >> 16) as u8,
                 g: (k >> 8) as u8,
                 b: k as u8,
@@ -2714,7 +2781,7 @@ fn detect_exact_palette_multi_rgb(
 /// Detect if all RGBA frames combined have ≤max_colors unique opaque colors.
 /// Returns the palette and whether any fully-transparent pixels exist.
 fn detect_exact_palette_multi_rgba(
-    frames: &[ImgRef<'_, rgb::RGBA<u8>>],
+    frames: &[impl Raster<crate::packed::Rgba8>],
     max_colors: usize,
     stop: &dyn enough::Stop,
 ) -> Result<Option<histogram::RgbaExactPalette>> {
@@ -2743,7 +2810,7 @@ fn detect_exact_palette_multi_rgba(
     }
     let colors = seen
         .into_iter()
-        .map(|k| rgb::RGBA {
+        .map(|k| crate::packed::Rgba8 {
             r: (k >> 24) as u8,
             g: (k >> 16) as u8,
             b: (k >> 8) as u8,
@@ -2881,11 +2948,11 @@ mod with_stop_entry_point_tests {
 
     /// A gradient with far more unique colors than the palette, so the
     /// exact-palette fast path (which skips k-means entirely) cannot trigger.
-    fn gradient_rgb(width: usize, height: usize) -> Vec<rgb::RGB<u8>> {
+    fn gradient_rgb(width: usize, height: usize) -> Vec<crate::packed::Rgb8> {
         let mut px = Vec::with_capacity(width * height);
         for y in 0..height {
             for x in 0..width {
-                px.push(rgb::RGB::new(
+                px.push(crate::packed::Rgb8::new(
                     (x * 255 / width) as u8,
                     (y * 255 / height) as u8,
                     ((x + y) * 255 / (width + height)) as u8,
@@ -2895,10 +2962,10 @@ mod with_stop_entry_point_tests {
         px
     }
 
-    fn gradient_rgba(width: usize, height: usize) -> Vec<rgb::RGBA<u8>> {
+    fn gradient_rgba(width: usize, height: usize) -> Vec<crate::packed::Rgba8> {
         gradient_rgb(width, height)
             .into_iter()
-            .map(|p| rgb::RGBA::new(p.r, p.g, p.b, 255))
+            .map(|p| crate::packed::Rgba8::new(p.r, p.g, p.b, 255))
             .collect()
     }
 
@@ -3002,7 +3069,7 @@ mod with_stop_entry_point_tests {
         let rgba: Vec<_> = rgb
             .iter()
             .enumerate()
-            .map(|(i, p)| rgb::RGBA::new(p.r, p.g, p.b, i as u8))
+            .map(|(i, p)| crate::packed::Rgba8::new(p.r, p.g, p.b, i as u8))
             .collect();
         let bits = |lab: &oklab::OKLab| [lab.l, lab.a, lab.b].map(f32::to_bits);
         for n in [
@@ -3319,10 +3386,10 @@ mod max_pixels_tests {
     /// A one-pixel palette, enough to drive `remap_*` past palette construction.
     fn tiny_palette() -> QuantizeResult {
         let px = vec![
-            rgb::RGB::new(0u8, 0, 0),
-            rgb::RGB::new(255, 255, 255),
-            rgb::RGB::new(255, 0, 0),
-            rgb::RGB::new(0, 0, 255),
+            crate::packed::Rgb8::new(0u8, 0, 0),
+            crate::packed::Rgb8::new(255, 255, 255),
+            crate::packed::Rgb8::new(255, 0, 0),
+            crate::packed::Rgb8::new(0, 0, 255),
         ];
         let cfg = QuantizeConfig::new(OutputFormat::Png).with_max_colors(4);
         quantize(&px, 2, 2, &cfg).expect("2x2 quantize must succeed")
@@ -3367,7 +3434,10 @@ mod max_pixels_tests {
     // whose length matches their declared size.
     #[test]
     fn build_palette_caps_the_sum_across_frames() {
-        let buf = [rgb::RGB::new(0u8, 0, 0), rgb::RGB::new(255, 255, 255)];
+        let buf = [
+            crate::packed::Rgb8::new(0u8, 0, 0),
+            crate::packed::Rgb8::new(255, 255, 255),
+        ];
         let frame = ImgRef::new(&buf, 2, 1);
 
         let uncapped = QuantizeConfig::new(OutputFormat::Png);
@@ -3396,8 +3466,8 @@ mod max_pixels_tests {
     #[test]
     fn build_palette_rgba_caps_the_sum_across_frames() {
         let buf = [
-            rgb::RGBA::new(0u8, 0, 0, 255),
-            rgb::RGBA::new(255, 255, 255, 255),
+            crate::packed::Rgba8::new(0u8, 0, 0, 255),
+            crate::packed::Rgba8::new(255, 255, 255, 255),
         ];
         let frame = ImgRef::new(&buf, 2, 1);
 
