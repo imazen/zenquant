@@ -43,6 +43,31 @@ pub(crate) const DEFAULT_TEMPORAL_TOLERANCE: f32 = 0.005;
 const POLL_PIXELS: usize = 8192;
 const MAX_FS_IN_ERR_SQ: f32 = 0.0025; // 0.05 OKLab radius
 
+// Only modify staging storage until the frame has passed its final stop check.
+// A retry must discard any partially staged reference left by cancellation.
+fn stage_reference<T: Copy>(
+    staging: &mut Vec<T>,
+    previous: Option<&[T]>,
+    len: usize,
+    fill: T,
+    stop: &dyn enough::Stop,
+) -> Result<()> {
+    staging.clear();
+    staging.reserve(len);
+    if let Some(previous) = previous {
+        return crate::append_samples(staging, previous, stop).at();
+    }
+    if let Some(stop) = stop.live() {
+        while staging.len() < len {
+            check_stop(stop)?;
+            staging.resize((staging.len() + POLL_PIXELS).min(len), fill);
+        }
+    } else {
+        staging.resize(len, fill);
+    }
+    Ok(())
+}
+
 /// Sentinel stored in `ref_lab[i]` for transparent (`a == 0`) pixels so that
 /// any transition from transparent to opaque fails `distance_sq <= tol_sq`
 /// (NaN comparisons are always `false`) and unlocks cleanly.
@@ -190,7 +215,7 @@ impl TemporalRemapper {
             return Err(at!(QuantizeError::NoVisibleColors));
         }
 
-        let labs = simd::batch_srgb_to_oklab_vec(pixels);
+        let labs = simd::batch_oklab_with_stop(pixels, stop).at()?;
         check_stop(stop)?;
 
         let use_masking = matches!(
@@ -213,11 +238,14 @@ impl TemporalRemapper {
         };
 
         let same_dims = self.has_prev && self.width == width && self.height == height;
-        self.staging_ref_lab
-            .resize(expected, OKLab::new(0.0, 0.0, 0.0));
-        if same_dims {
-            self.staging_ref_lab.copy_from_slice(&self.ref_lab);
-        }
+        stage_reference(
+            &mut self.staging_ref_lab,
+            same_dims.then_some(self.ref_lab.as_slice()),
+            expected,
+            OKLab::new(0.0, 0.0, 0.0),
+            stop,
+        )
+        .at()?;
         self.locked_mask.resize(expected, 0);
         let mut indices = vec![0u8; expected];
 
@@ -277,6 +305,8 @@ impl TemporalRemapper {
             }
         }
 
+        drop(labs);
+        drop(weights);
         check_stop(stop)?;
 
         // Atomic commit after full frame succeeds
@@ -328,7 +358,7 @@ impl TemporalRemapper {
             }
         }
 
-        let labs = simd::batch_srgb_rgba_to_oklab_vec(pixels);
+        let labs = simd::batch_oklab_with_stop(pixels, stop).at()?;
         check_stop(stop)?;
 
         let use_masking = matches!(
@@ -351,16 +381,24 @@ impl TemporalRemapper {
         };
 
         let same_dims = self.has_prev && self.width == width && self.height == height;
-        self.staging_ref_lab
-            .resize(expected, transparent_sentinel());
-        if same_dims {
-            self.staging_ref_lab.copy_from_slice(&self.ref_lab);
-        }
+        stage_reference(
+            &mut self.staging_ref_lab,
+            same_dims.then_some(self.ref_lab.as_slice()),
+            expected,
+            transparent_sentinel(),
+            stop,
+        )
+        .at()?;
         if self.has_full_alpha {
-            self.staging_ref_alpha.resize(expected, 0.0);
-            if same_dims && self.ref_alpha.len() == expected {
-                self.staging_ref_alpha.copy_from_slice(&self.ref_alpha);
-            }
+            stage_reference(
+                &mut self.staging_ref_alpha,
+                (same_dims && self.ref_alpha.len() == expected)
+                    .then_some(self.ref_alpha.as_slice()),
+                expected,
+                0.0,
+                stop,
+            )
+            .at()?;
         }
         self.locked_mask.resize(expected, 0);
         let mut indices = vec![0u8; expected];
@@ -448,6 +486,8 @@ impl TemporalRemapper {
             }
         }
 
+        drop(labs);
+        drop(weights);
         check_stop(stop)?;
 
         // Atomic commit after full frame succeeds
@@ -1478,6 +1518,35 @@ mod tests {
         );
         // Static opaque right half stays locked
         assert_eq!(i0[20], i1[20]);
+    }
+
+    #[test]
+    fn reference_staging_can_stop_mid_batch_sequence_and_retry() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        struct Timeout(AtomicUsize);
+        impl enough::Stop for Timeout {
+            fn check(&self) -> core::result::Result<(), enough::StopReason> {
+                if self.0.fetch_add(1, Ordering::Relaxed) == 1 {
+                    return Err(enough::StopReason::TimedOut);
+                }
+                Ok(())
+            }
+        }
+
+        let previous = vec![7u8; POLL_PIXELS + 1];
+        let mut staging = Vec::new();
+        for source in [None, Some(previous.as_slice())] {
+            let stop = Timeout(AtomicUsize::new(0));
+            let err = stage_reference(&mut staging, source, previous.len(), 0, &stop).unwrap_err();
+            assert!(matches!(
+                err.error(),
+                QuantizeError::Cancelled(enough::StopReason::TimedOut)
+            ));
+            assert_eq!(staging.len(), POLL_PIXELS);
+            assert_eq!(stop.0.load(Ordering::Relaxed), 2);
+            stage_reference(&mut staging, Some(&previous), previous.len(), 0, &stop).unwrap();
+            assert_eq!(staging, previous);
+        }
     }
 
     #[test]

@@ -37,6 +37,17 @@ impl RowPoll {
         }
         Ok(())
     }
+
+    // The row check covers the first block. Count pixels in scan order so
+    // reverse rows and transparent runs have the same cancellation cadence.
+    #[inline]
+    #[track_caller]
+    fn check_step(step: usize, stop: &dyn enough::Stop) -> crate::Result<()> {
+        if step != 0 && step.is_multiple_of(POLL_PIXELS) && stop.may_stop() {
+            crate::error::check_stop(stop)?;
+        }
+        Ok(())
+    }
 }
 
 /// Dithering mode.
@@ -434,9 +445,21 @@ fn diffuse_err_4ch(
 /// Pixels near edges (high contrast to neighbors) get reduced dither strength
 /// to prevent error diffusion from bleeding across color boundaries. Smooth
 /// areas keep full dither strength for clean gradient rendering.
-fn compute_dither_map(lab_buf: &[[f32; 3]], width: usize, height: usize) -> Vec<f32> {
+fn compute_dither_map(
+    lab_buf: &[OKLab],
+    width: usize,
+    height: usize,
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<f32>> {
+    let mut poll = RowPoll::new(width, stop);
     let len = width * height;
-    let mut map = vec![1.0f32; len];
+    // Append each weight once. A full-image fill here would precede the first poll.
+    let mut map = Vec::with_capacity(len);
+    let chunk_width = if stop.may_stop() {
+        POLL_PIXELS
+    } else {
+        usize::MAX
+    };
 
     // Thresholds in squared OKLab distance.
     // Below edge_low: fully smooth, ratio = 1.0
@@ -448,10 +471,10 @@ fn compute_dither_map(lab_buf: &[[f32; 3]], width: usize, height: usize) -> Vec<
     const ATTEN: f32 = 1.0 - MIN_RATIO;
 
     #[inline(always)]
-    fn dist_sq3(a: [f32; 3], b: [f32; 3]) -> f32 {
-        let dl = a[0] - b[0];
-        let da = a[1] - b[1];
-        let db = a[2] - b[2];
+    fn dist_sq3(a: OKLab, b: OKLab) -> f32 {
+        let dl = a.l - b.l;
+        let da = a.a - b.a;
+        let db = a.b - b.b;
         dl * dl + da * da + db * db
     }
 
@@ -465,85 +488,68 @@ fn compute_dither_map(lab_buf: &[[f32; 3]], width: usize, height: usize) -> Vec<
         }
     }
 
-    // Interior rows (1..height-1) and columns (1..width-1): branch-free 4-neighbor pass.
-    if height >= 3 && width >= 3 {
-        for y in 1..height - 1 {
-            let row = y * width;
-            let prev_row = &lab_buf[row - width..row];
-            let cur_row = &lab_buf[row..row + width];
-            let next_row = &lab_buf[row + width..row + 2 * width];
-            let out_row = &mut map[row..row + width];
-
-            // Left edge (x = 0)
-            let c0 = cur_row[0];
-            let d0 = dist_sq3(c0, cur_row[1])
-                .max(dist_sq3(c0, prev_row[0]))
-                .max(dist_sq3(c0, next_row[0]));
-            out_row[0] = edge_weight(d0);
-
-            // Interior (1..width-1) — zero boundary checks
-            for x in 1..width - 1 {
-                let c = cur_row[x];
-                let d = dist_sq3(c, cur_row[x - 1])
-                    .max(dist_sq3(c, cur_row[x + 1]))
-                    .max(dist_sq3(c, prev_row[x]))
-                    .max(dist_sq3(c, next_row[x]));
-                out_row[x] = edge_weight(d);
+    for y in 0..height {
+        poll.check(y, stop)?;
+        let row = y * width;
+        let cur = &lab_buf[row..row + width];
+        for (block, chunk) in cur.chunks(chunk_width).enumerate() {
+            if block != 0 {
+                crate::error::check_stop(stop)?;
             }
-
-            // Right edge (x = width - 1)
-            let last = width - 1;
-            let cl = cur_row[last];
-            let dl = dist_sq3(cl, cur_row[last - 1])
-                .max(dist_sq3(cl, prev_row[last]))
-                .max(dist_sq3(cl, next_row[last]));
-            out_row[last] = edge_weight(dl);
-        }
-        // Top and bottom border rows
-        for &y in &[0usize, height - 1] {
-            for x in 0..width {
-                let idx = y * width + x;
-                let c = lab_buf[idx];
-                let mut max_dist_sq = 0.0f32;
-                if x > 0 {
-                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx - 1]));
+            let start = block * chunk_width;
+            let end = start + chunk.len();
+            if y > 0 && y + 1 < height && width >= 3 {
+                let prev = &lab_buf[row - width..row];
+                let next = &lab_buf[row + width..row + 2 * width];
+                // Only the two image edges lack a neighbor. Chunk edges
+                // must see the same pixels as the uninterrupted row.
+                if start == 0 {
+                    map.push(edge_weight(
+                        dist_sq3(cur[0], cur[1])
+                            .max(dist_sq3(cur[0], prev[0]))
+                            .max(dist_sq3(cur[0], next[0])),
+                    ));
                 }
-                if x + 1 < width {
-                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx + 1]));
+                map.extend((start.max(1)..end.min(width - 1)).map(|x| {
+                    let c = cur[x];
+                    edge_weight(
+                        dist_sq3(c, cur[x - 1])
+                            .max(dist_sq3(c, cur[x + 1]))
+                            .max(dist_sq3(c, prev[x]))
+                            .max(dist_sq3(c, next[x])),
+                    )
+                }));
+                if end == width {
+                    let x = width - 1;
+                    map.push(edge_weight(
+                        dist_sq3(cur[x], cur[x - 1])
+                            .max(dist_sq3(cur[x], prev[x]))
+                            .max(dist_sq3(cur[x], next[x])),
+                    ));
                 }
-                if y > 0 {
-                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx - width]));
+            } else {
+                for x in start..end {
+                    let c = cur[x];
+                    let mut d = 0.0f32;
+                    if x > 0 {
+                        d = d.max(dist_sq3(c, cur[x - 1]));
+                    }
+                    if x + 1 < width {
+                        d = d.max(dist_sq3(c, cur[x + 1]));
+                    }
+                    if y > 0 {
+                        d = d.max(dist_sq3(c, lab_buf[row + x - width]));
+                    }
+                    if y + 1 < height {
+                        d = d.max(dist_sq3(c, lab_buf[row + x + width]));
+                    }
+                    map.push(edge_weight(d));
                 }
-                if y + 1 < height {
-                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx + width]));
-                }
-                map[idx] = edge_weight(max_dist_sq);
-            }
-        }
-    } else {
-        for y in 0..height {
-            for x in 0..width {
-                let idx = y * width + x;
-                let c = lab_buf[idx];
-                let mut max_dist_sq = 0.0f32;
-                if x > 0 {
-                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx - 1]));
-                }
-                if x + 1 < width {
-                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx + 1]));
-                }
-                if y > 0 {
-                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx - width]));
-                }
-                if y + 1 < height {
-                    max_dist_sq = max_dist_sq.max(dist_sq3(c, lab_buf[idx + width]));
-                }
-                map[idx] = edge_weight(max_dist_sq);
             }
         }
     }
 
-    map
+    Ok(map)
 }
 
 /// Compute one row of the edge-aware dither map directly from `&[OKLab]` into
@@ -820,7 +826,7 @@ pub fn dither_image(
     let labs: &[OKLab] = if let Some(labs) = precomputed_labs {
         labs
     } else {
-        owned_labs = crate::simd::batch_srgb_to_oklab_vec(pixels);
+        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
         &owned_labs
     };
 
@@ -998,6 +1004,7 @@ fn dither_adaptive_fast_rows<
 
         if y % 2 == 0 {
             for x in 0..width {
+                RowPoll::check_step(x, stop)?;
                 let (err_l, err_a, err_b) = process_pixel!(x);
                 if has_next {
                     if SIERRA {
@@ -1032,6 +1039,7 @@ fn dither_adaptive_fast_rows<
             }
         } else {
             for x in (0..width).rev() {
+                RowPoll::check_step(width - 1 - x, stop)?;
                 let (err_l, err_a, err_b) = process_pixel!(x);
                 if has_next {
                     if SIERRA {
@@ -1201,6 +1209,7 @@ fn dither_image_rows_tier(
         let mut prev_index: Option<u8> = None;
 
         for x_step in 0..width {
+            RowPoll::check_step(x_step, stop)?;
             let x = if forward { x_step } else { width - 1 - x_step };
             let idx = row_start + x;
             let current = OKLab::new(cur_row[x][0], cur_row[x][1], cur_row[x][2]);
@@ -1429,7 +1438,7 @@ pub fn dither_image_rgba(
     let labs: &[OKLab] = if let Some(labs) = precomputed_labs {
         labs
     } else {
-        owned_labs = crate::simd::batch_srgb_rgba_to_oklab_vec(pixels);
+        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
         &owned_labs
     };
 
@@ -1520,6 +1529,7 @@ fn dither_image_rgba_rows_tier(
         let mut prev_index: Option<u8> = None;
 
         for x_step in 0..width {
+            RowPoll::check_step(x_step, stop)?;
             let x = if forward { x_step } else { width - 1 - x_step };
             let idx = row_start + x;
 
@@ -1757,7 +1767,7 @@ pub fn dither_image_rgba_alpha(
     let labs: &[OKLab] = if let Some(labs) = precomputed_labs {
         labs
     } else {
-        owned_labs = crate::simd::batch_srgb_rgba_to_oklab_vec(pixels);
+        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
         &owned_labs
     };
 
@@ -1851,6 +1861,7 @@ fn dither_image_rgba_alpha_rows_tier(
         let mut prev_index: Option<u8> = None;
 
         for x_step in 0..width {
+            RowPoll::check_step(x_step, stop)?;
             let x = if forward { x_step } else { width - 1 - x_step };
             let idx = row_start + x;
 
@@ -2181,6 +2192,7 @@ fn dither_ordered_fast_rows<
 
         if y % 2 == 0 {
             for x in 0..width {
+                RowPoll::check_step(x, stop)?;
                 let (err_l, err_a, err_b) = process_pixel!(x);
                 if has_next {
                     if x > 0 {
@@ -2203,6 +2215,7 @@ fn dither_ordered_fast_rows<
             }
         } else {
             for x in (0..width).rev() {
+                RowPoll::check_step(width - 1 - x, stop)?;
                 let (err_l, err_a, err_b) = process_pixel!(x);
                 if has_next {
                     if x + 1 < width {
@@ -2350,6 +2363,7 @@ fn dither_image_ordered_rows_tier(
         let mut prev_index: Option<u8> = None;
 
         for x_step in 0..width {
+            RowPoll::check_step(x_step, stop)?;
             let x = if forward { x_step } else { width - 1 - x_step };
             let idx = row_start + x;
             let p = pixels[idx];
@@ -2552,6 +2566,7 @@ fn dither_image_rgba_ordered_rows_tier(
         let mut prev_index: Option<u8> = None;
 
         for x_step in 0..width {
+            RowPoll::check_step(x_step, stop)?;
             let x = if forward { x_step } else { width - 1 - x_step };
             let idx = row_start + x;
 
@@ -2668,7 +2683,7 @@ fn dither_image_rgba_alpha_ordered(
     let labs: &[OKLab] = if let Some(labs) = params.precomputed_labs {
         labs
     } else {
-        owned_labs = crate::simd::batch_srgb_rgba_to_oklab_vec(pixels);
+        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
         &owned_labs
     };
 
@@ -2743,6 +2758,7 @@ fn dither_image_rgba_alpha_ordered_rows_tier(
         let mut prev_index: Option<u8> = None;
 
         for x_step in 0..width {
+            RowPoll::check_step(x_step, stop)?;
             let x = if forward { x_step } else { width - 1 - x_step };
             let idx = row_start + x;
 
@@ -2866,16 +2882,14 @@ fn dither_image_blue_noise(
     let run_bias = run_priority.bias();
 
     // Convert to OKLab for dither map computation (read-only after this)
-    let mut lab_buf = vec![[0.0f32; 3]; pixels.len()];
-    if let Some(labs) = precomputed_labs {
-        for (dst, src) in lab_buf.iter_mut().zip(labs.iter()) {
-            *dst = [src.l, src.a, src.b];
-        }
+    let owned_labs;
+    let labs = if let Some(labs) = precomputed_labs {
+        labs
     } else {
-        crate::simd::batch_srgb_to_oklab(pixels, &mut lab_buf);
-    }
-
-    let dither_map = compute_dither_map(&lab_buf, width, height);
+        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
+        &owned_labs
+    };
+    let dither_map = compute_dither_map(labs, width, height, stop).at()?;
     let mut indices = vec![0u8; pixels.len()];
 
     // Noise scales: L has wider perceptual range than a,b
@@ -2888,6 +2902,7 @@ fn dither_image_blue_noise(
         let mut prev_index: Option<u8> = None;
 
         for x in 0..width {
+            RowPoll::check_step(x, stop)?;
             let idx = y * width + x;
             let p = pixels[idx];
             let orig_lab =
@@ -2963,20 +2978,14 @@ fn dither_image_rgba_blue_noise(
     let transparent_idx = transparent_index.unwrap_or(0);
     let run_bias = run_priority.bias();
 
-    let mut lab_buf = vec![[0.0f32; 3]; pixels.len()];
-    if let Some(labs) = precomputed_labs {
-        for (dst, src) in lab_buf.iter_mut().zip(labs.iter()) {
-            *dst = [src.l, src.a, src.b];
-        }
+    let owned_labs;
+    let labs = if let Some(labs) = precomputed_labs {
+        labs
     } else {
-        let rgb_pixels: Vec<rgb::RGB<u8>> = pixels
-            .iter()
-            .map(|p| rgb::RGB::new(p.r, p.g, p.b))
-            .collect();
-        crate::simd::batch_srgb_to_oklab(&rgb_pixels, &mut lab_buf);
-    }
-
-    let dither_map = compute_dither_map(&lab_buf, width, height);
+        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
+        &owned_labs
+    };
+    let dither_map = compute_dither_map(labs, width, height, stop).at()?;
     let mut indices = vec![0u8; pixels.len()];
 
     let noise_l = dither_strength * 0.15;
@@ -2988,6 +2997,7 @@ fn dither_image_rgba_blue_noise(
         let mut prev_index: Option<u8> = None;
 
         for x in 0..width {
+            RowPoll::check_step(x, stop)?;
             let idx = y * width + x;
 
             if pixels[idx].a == 0 {
@@ -3063,7 +3073,7 @@ fn dither_image_rgba_alpha_blue_noise(
     let labs: &[OKLab] = if let Some(labs) = params.precomputed_labs {
         labs
     } else {
-        owned_labs = crate::simd::batch_srgb_rgba_to_oklab_vec(pixels);
+        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
         &owned_labs
     };
 
@@ -3130,6 +3140,7 @@ fn dither_image_rgba_alpha_blue_noise_rows_tier(
         let mut prev_index: Option<u8> = None;
 
         for (x, &dither_w) in dither_map_row.iter().enumerate().take(width) {
+            RowPoll::check_step(x, stop)?;
             let idx = row_start + x;
 
             if pixels[idx].a == 0 {
@@ -3405,7 +3416,7 @@ pub(crate) fn simple_remap_rgba_alpha(
     transparent_idx: u8,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
-    let labs = crate::simd::batch_srgb_rgba_to_oklab_vec(pixels);
+    let labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
     let pal_alpha = crate::simd::PaletteSimdAlpha::from_palette(palette);
     archmage::attuned!(
         simple_remap_rgba_alpha_tier(pixels, &labs, &pal_alpha, transparent_idx, stop),
@@ -3494,6 +3505,110 @@ fn map_indices<P>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    struct Timeout(AtomicUsize);
+    impl enough::Stop for Timeout {
+        fn check(&self) -> Result<(), enough::StopReason> {
+            if self.0.fetch_sub(1, Ordering::Relaxed) == 1 {
+                return Err(enough::StopReason::TimedOut);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn wide_mapping_checks_inside_forward_and_reverse_rows() {
+        let width = POLL_PIXELS * 2 + 3;
+        let height = 2;
+        let len = width * height;
+        let rgb = make_gradient(len);
+        let rgba: Vec<_> = rgb
+            .iter()
+            .map(|p| rgb::RGBA::new(p.r, p.g, p.b, 255))
+            .collect();
+        let labs: Vec<_> = rgb.iter().map(|p| srgb_to_oklab(p.r, p.g, p.b)).collect();
+        let palette = make_test_palette();
+        let weights = vec![1.0; len];
+        let checks = width.div_ceil(POLL_PIXELS) * height;
+        for mode in [
+            DitherMode::BlueNoise,
+            DitherMode::Adaptive,
+            DitherMode::Linear,
+            DitherMode::SierraLite,
+            DitherMode::Ordered,
+            DitherMode::FloydSteinberg,
+        ] {
+            let params = DitherParams {
+                width,
+                height,
+                weights: &weights,
+                palette: &palette,
+                mode,
+                run_priority: RunPriority::Quality,
+                dither_strength: 0.5,
+                prev_indices: None,
+                precomputed_labs: Some(&labs),
+            };
+            // RGB and binary RGBA blue noise first build a separate full map.
+            let extra = if mode == DitherMode::BlueNoise {
+                checks
+            } else {
+                0
+            };
+            let check = |result: crate::Result<Vec<u8>>| {
+                let Err(error) = result else {
+                    panic!("missed final chunk in {mode:?}")
+                };
+                assert!(matches!(
+                    error.error(),
+                    crate::QuantizeError::Cancelled(enough::StopReason::TimedOut)
+                ));
+            };
+            check(dither_image(
+                &rgb,
+                &params,
+                None,
+                &Timeout((checks + extra).into()),
+            ));
+            check(dither_image_rgba(
+                &rgba,
+                &params,
+                None,
+                &Timeout((checks + extra).into()),
+            ));
+            check(dither_image_rgba_alpha(
+                &rgba,
+                &params,
+                None,
+                &Timeout(checks.into()),
+            ));
+        }
+    }
+
+    #[test]
+    fn wide_dither_map_polls_inside_every_row_and_preserves_edges() {
+        let width = POLL_PIXELS * 2 + 3;
+        for height in [1, 2, 3, 5] {
+            let mut labs = vec![OKLab::new(0.0, 0.0, 0.0); width * height];
+            labs[POLL_PIXELS] = OKLab::new(1.0, 0.0, 0.0);
+            let polls = width.div_ceil(POLL_PIXELS) * height;
+            for n in 1..=polls {
+                let err = compute_dither_map(&labs, width, height, &Timeout(n.into())).unwrap_err();
+                assert!(matches!(
+                    err.error(),
+                    crate::QuantizeError::Cancelled(enough::StopReason::TimedOut)
+                ));
+            }
+            let map =
+                compute_dither_map(&labs, width, height, &Timeout(usize::MAX.into())).unwrap();
+            assert_eq!(map.len(), labs.len());
+            for (i, weight) in map.into_iter().enumerate() {
+                let edge = (i % width).abs_diff(POLL_PIXELS) + i / width <= 1;
+                let expected = if edge { 0.4 } else { 1.0 };
+                assert!((weight - expected).abs() < 1e-6, "pixel {i}");
+            }
+        }
+    }
 
     fn make_gradient(width: usize) -> Vec<rgb::RGB<u8>> {
         (0..width)

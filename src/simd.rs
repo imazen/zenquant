@@ -69,7 +69,7 @@ fn fused_madd<T: F32x8Convert, const RELAXED_FUSES: bool>(
 // ============================================================================
 
 /// Pixel input trait for unified RGB/RGBA batch sRGB→OKLab conversion.
-trait SrgbPixel {
+pub(crate) trait SrgbPixel {
     fn rgb(&self) -> (u8, u8, u8);
 }
 
@@ -125,7 +125,7 @@ pub(crate) fn batch_srgb_to_oklab_fast(pixels: &[rgb::RGB<u8>], out: &mut [[f32;
 
 /// Convert a slice of sRGB pixels directly to a `Vec<OKLab>` without an
 /// intermediate `Vec<[f32; 3]>` copy.
-pub(crate) fn batch_srgb_to_oklab_vec(pixels: &[rgb::RGB<u8>]) -> Vec<OKLab> {
+pub(crate) fn batch_srgb_to_oklab_vec<P: SrgbPixel>(pixels: &[P]) -> Vec<OKLab> {
     let mut out = vec![OKLab::new(0.0, 0.0, 0.0); pixels.len()];
     incant!(
         batch_srgb_to_oklab_dispatch(pixels, &mut out),
@@ -134,15 +134,30 @@ pub(crate) fn batch_srgb_to_oklab_vec(pixels: &[rgb::RGB<u8>]) -> Vec<OKLab> {
     out
 }
 
-/// Convert a slice of sRGB RGBA pixels directly to a `Vec<OKLab>` (ignoring
-/// alpha) without allocating an intermediate `Vec<RGB<u8>>` or `Vec<[f32; 3]>`.
-pub(crate) fn batch_srgb_rgba_to_oklab_vec(pixels: &[rgb::RGBA<u8>]) -> Vec<OKLab> {
-    let mut out = vec![OKLab::new(0.0, 0.0, 0.0); pixels.len()];
-    incant!(
-        batch_srgb_to_oklab_dispatch(pixels, &mut out),
-        [v3, neon, wasm128, scalar]
-    );
-    out
+/// Keep the same eight-lane groups as a single dispatch, including the final
+/// padded tail. Initialize only the current batch so zeroing a large output
+/// cannot delay the first poll. Small inputs rely on their caller's entry poll.
+pub(crate) fn batch_oklab_with_stop<P: SrgbPixel>(
+    pixels: &[P],
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<OKLab>> {
+    use crate::CANCEL_STRIDE;
+    if pixels.len() <= CANCEL_STRIDE || stop.live().is_none() {
+        return Ok(batch_srgb_to_oklab_vec(pixels));
+    }
+
+    let mut labs = Vec::with_capacity(pixels.len());
+    for chunk in pixels.chunks(CANCEL_STRIDE) {
+        crate::error::check_stop(stop)?;
+        let start = labs.len();
+        labs.resize(start + chunk.len(), OKLab::new(0.0, 0.0, 0.0));
+        let out = &mut labs[start..];
+        incant!(
+            batch_srgb_to_oklab_dispatch(chunk, out),
+            [v3, neon, wasm128, scalar]
+        );
+    }
+    Ok(labs)
 }
 
 /// Convert a slice of sRGB RGBA pixels to `[L, a, b]` triples without an
