@@ -37,6 +37,17 @@ impl RowPoll {
         }
         Ok(())
     }
+
+    // The row check covers the first block. Count pixels in scan order so
+    // reverse rows and transparent runs have the same cancellation cadence.
+    #[inline]
+    #[track_caller]
+    fn check_step(step: usize, stop: &dyn enough::Stop) -> crate::Result<()> {
+        if step != 0 && step.is_multiple_of(POLL_PIXELS) && stop.may_stop() {
+            crate::error::check_stop(stop)?;
+        }
+        Ok(())
+    }
 }
 
 /// Dithering mode.
@@ -993,6 +1004,7 @@ fn dither_adaptive_fast_rows<
 
         if y % 2 == 0 {
             for x in 0..width {
+                RowPoll::check_step(x, stop)?;
                 let (err_l, err_a, err_b) = process_pixel!(x);
                 if has_next {
                     if SIERRA {
@@ -1027,6 +1039,7 @@ fn dither_adaptive_fast_rows<
             }
         } else {
             for x in (0..width).rev() {
+                RowPoll::check_step(width - 1 - x, stop)?;
                 let (err_l, err_a, err_b) = process_pixel!(x);
                 if has_next {
                     if SIERRA {
@@ -1196,6 +1209,7 @@ fn dither_image_rows_tier(
         let mut prev_index: Option<u8> = None;
 
         for x_step in 0..width {
+            RowPoll::check_step(x_step, stop)?;
             let x = if forward { x_step } else { width - 1 - x_step };
             let idx = row_start + x;
             let current = OKLab::new(cur_row[x][0], cur_row[x][1], cur_row[x][2]);
@@ -1515,6 +1529,7 @@ fn dither_image_rgba_rows_tier(
         let mut prev_index: Option<u8> = None;
 
         for x_step in 0..width {
+            RowPoll::check_step(x_step, stop)?;
             let x = if forward { x_step } else { width - 1 - x_step };
             let idx = row_start + x;
 
@@ -1846,6 +1861,7 @@ fn dither_image_rgba_alpha_rows_tier(
         let mut prev_index: Option<u8> = None;
 
         for x_step in 0..width {
+            RowPoll::check_step(x_step, stop)?;
             let x = if forward { x_step } else { width - 1 - x_step };
             let idx = row_start + x;
 
@@ -2176,6 +2192,7 @@ fn dither_ordered_fast_rows<
 
         if y % 2 == 0 {
             for x in 0..width {
+                RowPoll::check_step(x, stop)?;
                 let (err_l, err_a, err_b) = process_pixel!(x);
                 if has_next {
                     if x > 0 {
@@ -2198,6 +2215,7 @@ fn dither_ordered_fast_rows<
             }
         } else {
             for x in (0..width).rev() {
+                RowPoll::check_step(width - 1 - x, stop)?;
                 let (err_l, err_a, err_b) = process_pixel!(x);
                 if has_next {
                     if x + 1 < width {
@@ -2345,6 +2363,7 @@ fn dither_image_ordered_rows_tier(
         let mut prev_index: Option<u8> = None;
 
         for x_step in 0..width {
+            RowPoll::check_step(x_step, stop)?;
             let x = if forward { x_step } else { width - 1 - x_step };
             let idx = row_start + x;
             let p = pixels[idx];
@@ -2547,6 +2566,7 @@ fn dither_image_rgba_ordered_rows_tier(
         let mut prev_index: Option<u8> = None;
 
         for x_step in 0..width {
+            RowPoll::check_step(x_step, stop)?;
             let x = if forward { x_step } else { width - 1 - x_step };
             let idx = row_start + x;
 
@@ -2738,6 +2758,7 @@ fn dither_image_rgba_alpha_ordered_rows_tier(
         let mut prev_index: Option<u8> = None;
 
         for x_step in 0..width {
+            RowPoll::check_step(x_step, stop)?;
             let x = if forward { x_step } else { width - 1 - x_step };
             let idx = row_start + x;
 
@@ -2881,6 +2902,7 @@ fn dither_image_blue_noise(
         let mut prev_index: Option<u8> = None;
 
         for x in 0..width {
+            RowPoll::check_step(x, stop)?;
             let idx = y * width + x;
             let p = pixels[idx];
             let orig_lab =
@@ -2975,6 +2997,7 @@ fn dither_image_rgba_blue_noise(
         let mut prev_index: Option<u8> = None;
 
         for x in 0..width {
+            RowPoll::check_step(x, stop)?;
             let idx = y * width + x;
 
             if pixels[idx].a == 0 {
@@ -3117,6 +3140,7 @@ fn dither_image_rgba_alpha_blue_noise_rows_tier(
         let mut prev_index: Option<u8> = None;
 
         for (x, &dither_w) in dither_map_row.iter().enumerate().take(width) {
+            RowPoll::check_step(x, stop)?;
             let idx = row_start + x;
 
             if pixels[idx].a == 0 {
@@ -3481,18 +3505,88 @@ fn map_indices<P>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    struct Timeout(AtomicUsize);
+    impl enough::Stop for Timeout {
+        fn check(&self) -> Result<(), enough::StopReason> {
+            if self.0.fetch_sub(1, Ordering::Relaxed) == 1 {
+                return Err(enough::StopReason::TimedOut);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn wide_mapping_checks_inside_forward_and_reverse_rows() {
+        let width = POLL_PIXELS * 2 + 3;
+        let height = 2;
+        let len = width * height;
+        let rgb = make_gradient(len);
+        let rgba: Vec<_> = rgb
+            .iter()
+            .map(|p| rgb::RGBA::new(p.r, p.g, p.b, 255))
+            .collect();
+        let labs: Vec<_> = rgb.iter().map(|p| srgb_to_oklab(p.r, p.g, p.b)).collect();
+        let palette = make_test_palette();
+        let weights = vec![1.0; len];
+        let checks = width.div_ceil(POLL_PIXELS) * height;
+        for mode in [
+            DitherMode::BlueNoise,
+            DitherMode::Adaptive,
+            DitherMode::Linear,
+            DitherMode::SierraLite,
+            DitherMode::Ordered,
+            DitherMode::FloydSteinberg,
+        ] {
+            let params = DitherParams {
+                width,
+                height,
+                weights: &weights,
+                palette: &palette,
+                mode,
+                run_priority: RunPriority::Quality,
+                dither_strength: 0.5,
+                prev_indices: None,
+                precomputed_labs: Some(&labs),
+            };
+            // RGB and binary RGBA blue noise first build a separate full map.
+            let extra = if mode == DitherMode::BlueNoise {
+                checks
+            } else {
+                0
+            };
+            let check = |result: crate::Result<Vec<u8>>| {
+                let Err(error) = result else {
+                    panic!("missed final chunk in {mode:?}")
+                };
+                assert!(matches!(
+                    error.error(),
+                    crate::QuantizeError::Cancelled(enough::StopReason::TimedOut)
+                ));
+            };
+            check(dither_image(
+                &rgb,
+                &params,
+                None,
+                &Timeout((checks + extra).into()),
+            ));
+            check(dither_image_rgba(
+                &rgba,
+                &params,
+                None,
+                &Timeout((checks + extra).into()),
+            ));
+            check(dither_image_rgba_alpha(
+                &rgba,
+                &params,
+                None,
+                &Timeout(checks.into()),
+            ));
+        }
+    }
+
     #[test]
     fn wide_dither_map_polls_inside_every_row_and_preserves_edges() {
-        use core::sync::atomic::{AtomicUsize, Ordering};
-        struct Timeout(AtomicUsize);
-        impl enough::Stop for Timeout {
-            fn check(&self) -> Result<(), enough::StopReason> {
-                if self.0.fetch_sub(1, Ordering::Relaxed) == 1 {
-                    return Err(enough::StopReason::TimedOut);
-                }
-                Ok(())
-            }
-        }
         let width = POLL_PIXELS * 2 + 3;
         for height in [1, 2, 3, 5] {
             let mut labs = vec![OKLab::new(0.0, 0.0, 0.0); width * height];
