@@ -81,7 +81,10 @@ mod view;
 pub use how_far;
 pub use scene::detect_scene_cuts_views;
 use view::Raster;
-pub use view::{build_palette_views, quantize_view, quantize_view_with_dispatch};
+pub use view::{
+    build_palette_rgba_views, build_palette_views, quantize_rgba_view, quantize_view,
+    quantize_view_with_dispatch,
+};
 pub use zenpixels;
 pub(crate) mod simd;
 mod temporal;

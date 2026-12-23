@@ -73,6 +73,29 @@ fn active_rows_match_dense_input_and_legacy_adapters() {
         let first = temporal.remap_view(strided(), None).unwrap();
         assert_eq!(first, temporal.remap_view(dense(), None).unwrap());
 
+        if alpha {
+            same(
+                &still,
+                &quantize_rgba_view(strided(), &config, None).unwrap(),
+            );
+            let rgba = build_palette_rgba_views(&[strided(), dense()], &config, None).unwrap();
+            same(&pal, &rgba);
+            assert_eq!(
+                first,
+                rgba.temporal_remapper(&config)
+                    .remap_rgba_view(strided(), None)
+                    .unwrap()
+            );
+        } else {
+            assert!(matches!(
+                quantize_rgba_view(dense(), &config, None)
+                    .unwrap_err()
+                    .error(),
+                QuantizeError::UnsupportedPixelFormat
+            ));
+            assert!(build_palette_rgba_views(&[strided()], &config, None).is_err());
+            assert!(temporal.remap_rgba_view(dense(), None).is_err());
+        }
         #[cfg(feature = "imgref-interop")]
         if alpha {
             let px: &[RGBA<u8>] = bytemuck::cast_slice(&tight);
@@ -205,4 +228,14 @@ fn scene_detection_ignores_padding_and_retries_cancelled_frames() {
         .map(|data| PixelView::from_bytes(data, 64, 64, PixelFormat::RGB8_SRGB).unwrap())
         .collect();
     assert_eq!(cuts, detect_scene_cuts_views(&views, None).unwrap());
+    let mixed: Vec<_> = (0..frames.len())
+        .map(|i| {
+            if i % 2 == 0 {
+                frames[i].reborrow()
+            } else {
+                views[i].reborrow()
+            }
+        })
+        .collect();
+    assert_eq!(cuts, detect_scene_cuts_views(&mixed, None).unwrap());
 }

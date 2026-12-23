@@ -6,14 +6,14 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenquant.txt 188 lines (supported surface) | zenquant.features.txt 0 added (features: imgref-interop,joint,rgb-interop,std) | zenquant.internal.txt 241 lines (156 hidden + 273 excluded-feature)
+# files: zenquant.txt 191 lines (supported surface) | zenquant.features.txt 0 added (features: imgref-interop,joint,rgb-interop,std) | zenquant.internal.txt 241 lines (156 hidden + 273 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 2
 #   pub types (struct/enum/trait/alias)        13
-#   free functions                             18
-#   inherent methods                           42
+#   free functions                             20
+#   inherent methods                           43
 #   struct fields                              60
 #   enum variants                              38
 #   re-exports                                  5
@@ -22,10 +22,10 @@
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                          144
+#   (root)                          147
 #   error                            34
 
-## items (176 lines)
+## items (179 lines)
 
 pub mod zenquant
 pub use Img
@@ -183,9 +183,11 @@ pub fn TemporalRemapper::remap_with_stop(&mut self, &[rgb::formats::rgb::Rgb<u8>
 pub fn TemporalRemapper::reset(&mut self)
 pub fn TemporalRemapper::transparent_index(&self) -> core::option::Option<u8>
 pub fn TemporalRemapper::with_tolerance(self, f32) -> Self
+pub fn TemporalRemapper::remap_rgba_view(&mut self, zenpixels::pixel::view::PixelView<'_>, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
 pub fn TemporalRemapper::remap_view(&mut self, zenpixels::pixel::view::PixelView<'_>, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<alloc::vec::Vec<u8>>
 pub fn build_palette(&[imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>], &QuantizeConfig) -> error::Result<QuantizeResult>
 pub fn build_palette_rgba(&[imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>], &QuantizeConfig) -> error::Result<QuantizeResult>
+pub fn build_palette_rgba_views(&[zenpixels::pixel::view::PixelView<'_>], &QuantizeConfig, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<QuantizeResult>
 pub fn build_palette_rgba_with_stop(&[imgref::ImgRef<'_, rgb::formats::rgba::Rgba<u8>>], &QuantizeConfig, &dyn enough::Stop) -> error::Result<QuantizeResult>
 pub fn build_palette_views(&[zenpixels::pixel::view::PixelView<'_>], &QuantizeConfig, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<QuantizeResult>
 pub fn build_palette_with_stop(&[imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>], &QuantizeConfig, &dyn enough::Stop) -> error::Result<QuantizeResult>
@@ -196,6 +198,7 @@ pub fn detect_scene_cuts_views(&[zenpixels::pixel::view::PixelView<'_>], core::o
 pub fn detect_scene_cuts_with_stop(&[imgref::ImgRef<'_, rgb::formats::rgb::Rgb<u8>>], &dyn enough::Stop) -> error::Result<alloc::vec::Vec<usize>>
 pub fn quantize(&[rgb::formats::rgb::Rgb<u8>], usize, usize, &QuantizeConfig) -> error::Result<QuantizeResult>
 pub fn quantize_rgba(&[rgb::formats::rgba::Rgba<u8>], usize, usize, &QuantizeConfig) -> error::Result<QuantizeResult>
+pub fn quantize_rgba_view(zenpixels::pixel::view::PixelView<'_>, &QuantizeConfig, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<QuantizeResult>
 pub fn quantize_rgba_with_dispatch(&[rgb::formats::rgba::Rgba<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> core::result::Result<(QuantizeResult, EffectiveDispatch), DispatchError>
 pub fn quantize_rgba_with_stop(&[rgb::formats::rgba::Rgba<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> error::Result<QuantizeResult>
 pub fn quantize_view(zenpixels::pixel::view::PixelView<'_>, &QuantizeConfig, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<QuantizeResult>

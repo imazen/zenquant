@@ -152,6 +152,28 @@ pub fn quantize_view(
     }
 }
 
+/// Quantize only straight sRGB RGBA8. Use this narrower entry point in
+/// RGBA-only encoders to avoid linking the RGB quantization kernels.
+pub fn quantize_rgba_view(
+    view: PixelView<'_>,
+    config: &QuantizeConfig,
+    pulse: Option<&dyn Pulse>,
+) -> Result<QuantizeResult> {
+    let stop = pulse.unwrap_or(&NoPulse);
+    check_stop(stop)?;
+    require_rgba(&view)?;
+    let (w, h) = (view.width() as usize, view.height() as usize);
+    crate::check_pixel_cap(w * h, config).at()?;
+    crate::quantize_rgba_packed(&samples(&view, stop)?, w, h, config, stop).at()
+}
+
+fn require_rgba(view: &PixelView<'_>) -> Result<()> {
+    if channels(view)? != Channels::Rgba {
+        return Err(at!(QuantizeError::UnsupportedPixelFormat));
+    }
+    Ok(())
+}
+
 /// Like [`quantize_view`], with the settings and stages used by the quantizer.
 pub fn quantize_view_with_dispatch(
     view: PixelView<'_>,
@@ -192,6 +214,21 @@ pub fn build_palette_views(
     }
 }
 
+/// Build a shared palette for straight sRGB RGBA8 views without linking
+/// the RGB palette builder.
+pub fn build_palette_rgba_views(
+    frames: &[PixelView<'_>],
+    config: &QuantizeConfig,
+    pulse: Option<&dyn Pulse>,
+) -> Result<QuantizeResult> {
+    let stop = pulse.unwrap_or(&NoPulse);
+    for frame in frames {
+        check_stop(stop)?;
+        require_rgba(frame)?;
+    }
+    crate::build_palette_rgba_core(frames, config, stop).at()
+}
+
 impl QuantizeResult {
     /// Remap a [`quantize_view`]-compatible frame with this palette.
     pub fn remap_view(
@@ -214,6 +251,21 @@ impl QuantizeResult {
 }
 
 impl TemporalRemapper {
+    /// Remap only straight sRGB RGBA8, omitting the RGB remapping kernels
+    /// from RGBA-only applications. See [`Self::remap_view`].
+    pub fn remap_rgba_view(
+        &mut self,
+        view: PixelView<'_>,
+        pulse: Option<&dyn Pulse>,
+    ) -> Result<Vec<u8>> {
+        require_rgba(&view)?;
+        let stop = pulse.unwrap_or(&NoPulse);
+        let (w, h) = (view.width() as usize, view.height() as usize);
+        self.validate_common(w * h, w, h, stop).at()?;
+        self.remap_rgba_packed(&samples(&view, stop)?, w, h, stop)
+            .at()
+    }
+
     /// Remap the next sRGB RGB8 or straight RGBA8 view. A failed frame
     /// leaves the previous reference intact.
     pub fn remap_view(
