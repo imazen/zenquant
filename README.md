@@ -55,6 +55,9 @@ sRGB RGB8 or straight sRGB RGBA8. For animations use `build_palette_views`,
 are borrowed. Palette and scene scans skip padding directly. A strided
 frame needs one tight copy for single-image quantization or remapping.
 Pass `Some(&how_far::StopOnly::borrowed(stop))` to cancel with a stop token.
+Encoders that always supply RGBA8 can use `quantize_rgba_view`,
+`build_palette_rgba_views` and `TemporalRemapper::remap_rgba_view` to keep
+unused RGB kernels out of the binary.
 
 - **Transparency and animation.** Use `quantize_rgba` for per-entry alpha or GIF transparency. Use `build_palette_rgba` with `QuantizeResult::temporal_remapper` for shimmer-free frame remapping, and `SceneDetector` / `detect_scene_cuts_rgba` to split palettes at scene cuts.
 - **Quality and resource limits.** Pick `OptimizeFor::Balanced` (default) or `OptimizeFor::Quality` with `with_optimize_for`, set an estimated quality floor with `with_min_ssim2`, and cap input size with `with_max_pixels` (default 120 million pixels).

@@ -458,6 +458,7 @@ pub fn detect_scene_cuts_rgba_with_stop(
 }
 
 /// Return scene start indices using the same lookahead as [`SceneDetector::push_view`].
+/// RGB8 and straight RGBA8 frames may be mixed. Both use visible sRGB samples.
 pub fn detect_scene_cuts_views(
     frames: &[PixelView<'_>],
     pulse: Option<&dyn Pulse>,
