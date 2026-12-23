@@ -434,7 +434,13 @@ fn diffuse_err_4ch(
 /// Pixels near edges (high contrast to neighbors) get reduced dither strength
 /// to prevent error diffusion from bleeding across color boundaries. Smooth
 /// areas keep full dither strength for clean gradient rendering.
-fn compute_dither_map(lab_buf: &[[f32; 3]], width: usize, height: usize) -> Vec<f32> {
+fn compute_dither_map(
+    lab_buf: &[OKLab],
+    width: usize,
+    height: usize,
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<f32>> {
+    let mut poll = RowPoll::new(width, stop);
     let len = width * height;
     let mut map = vec![1.0f32; len];
 
@@ -448,10 +454,10 @@ fn compute_dither_map(lab_buf: &[[f32; 3]], width: usize, height: usize) -> Vec<
     const ATTEN: f32 = 1.0 - MIN_RATIO;
 
     #[inline(always)]
-    fn dist_sq3(a: [f32; 3], b: [f32; 3]) -> f32 {
-        let dl = a[0] - b[0];
-        let da = a[1] - b[1];
-        let db = a[2] - b[2];
+    fn dist_sq3(a: OKLab, b: OKLab) -> f32 {
+        let dl = a.l - b.l;
+        let da = a.a - b.a;
+        let db = a.b - b.b;
         dl * dl + da * da + db * db
     }
 
@@ -468,6 +474,7 @@ fn compute_dither_map(lab_buf: &[[f32; 3]], width: usize, height: usize) -> Vec<
     // Interior rows (1..height-1) and columns (1..width-1): branch-free 4-neighbor pass.
     if height >= 3 && width >= 3 {
         for y in 1..height - 1 {
+            poll.check(y - 1, stop)?;
             let row = y * width;
             let prev_row = &lab_buf[row - width..row];
             let cur_row = &lab_buf[row..row + width];
@@ -522,6 +529,7 @@ fn compute_dither_map(lab_buf: &[[f32; 3]], width: usize, height: usize) -> Vec<
         }
     } else {
         for y in 0..height {
+            poll.check(y, stop)?;
             for x in 0..width {
                 let idx = y * width + x;
                 let c = lab_buf[idx];
@@ -543,7 +551,7 @@ fn compute_dither_map(lab_buf: &[[f32; 3]], width: usize, height: usize) -> Vec<
         }
     }
 
-    map
+    Ok(map)
 }
 
 /// Compute one row of the edge-aware dither map directly from `&[OKLab]` into
@@ -820,7 +828,7 @@ pub fn dither_image(
     let labs: &[OKLab] = if let Some(labs) = precomputed_labs {
         labs
     } else {
-        owned_labs = crate::simd::batch_srgb_to_oklab_vec(pixels);
+        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
         &owned_labs
     };
 
@@ -1429,7 +1437,7 @@ pub fn dither_image_rgba(
     let labs: &[OKLab] = if let Some(labs) = precomputed_labs {
         labs
     } else {
-        owned_labs = crate::simd::batch_srgb_rgba_to_oklab_vec(pixels);
+        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
         &owned_labs
     };
 
@@ -1757,7 +1765,7 @@ pub fn dither_image_rgba_alpha(
     let labs: &[OKLab] = if let Some(labs) = precomputed_labs {
         labs
     } else {
-        owned_labs = crate::simd::batch_srgb_rgba_to_oklab_vec(pixels);
+        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
         &owned_labs
     };
 
@@ -2668,7 +2676,7 @@ fn dither_image_rgba_alpha_ordered(
     let labs: &[OKLab] = if let Some(labs) = params.precomputed_labs {
         labs
     } else {
-        owned_labs = crate::simd::batch_srgb_rgba_to_oklab_vec(pixels);
+        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
         &owned_labs
     };
 
@@ -2866,16 +2874,14 @@ fn dither_image_blue_noise(
     let run_bias = run_priority.bias();
 
     // Convert to OKLab for dither map computation (read-only after this)
-    let mut lab_buf = vec![[0.0f32; 3]; pixels.len()];
-    if let Some(labs) = precomputed_labs {
-        for (dst, src) in lab_buf.iter_mut().zip(labs.iter()) {
-            *dst = [src.l, src.a, src.b];
-        }
+    let owned_labs;
+    let labs = if let Some(labs) = precomputed_labs {
+        labs
     } else {
-        crate::simd::batch_srgb_to_oklab(pixels, &mut lab_buf);
-    }
-
-    let dither_map = compute_dither_map(&lab_buf, width, height);
+        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
+        &owned_labs
+    };
+    let dither_map = compute_dither_map(labs, width, height, stop).at()?;
     let mut indices = vec![0u8; pixels.len()];
 
     // Noise scales: L has wider perceptual range than a,b
@@ -2963,20 +2969,14 @@ fn dither_image_rgba_blue_noise(
     let transparent_idx = transparent_index.unwrap_or(0);
     let run_bias = run_priority.bias();
 
-    let mut lab_buf = vec![[0.0f32; 3]; pixels.len()];
-    if let Some(labs) = precomputed_labs {
-        for (dst, src) in lab_buf.iter_mut().zip(labs.iter()) {
-            *dst = [src.l, src.a, src.b];
-        }
+    let owned_labs;
+    let labs = if let Some(labs) = precomputed_labs {
+        labs
     } else {
-        let rgb_pixels: Vec<rgb::RGB<u8>> = pixels
-            .iter()
-            .map(|p| rgb::RGB::new(p.r, p.g, p.b))
-            .collect();
-        crate::simd::batch_srgb_to_oklab(&rgb_pixels, &mut lab_buf);
-    }
-
-    let dither_map = compute_dither_map(&lab_buf, width, height);
+        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
+        &owned_labs
+    };
+    let dither_map = compute_dither_map(labs, width, height, stop).at()?;
     let mut indices = vec![0u8; pixels.len()];
 
     let noise_l = dither_strength * 0.15;
@@ -3063,7 +3063,7 @@ fn dither_image_rgba_alpha_blue_noise(
     let labs: &[OKLab] = if let Some(labs) = params.precomputed_labs {
         labs
     } else {
-        owned_labs = crate::simd::batch_srgb_rgba_to_oklab_vec(pixels);
+        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
         &owned_labs
     };
 
@@ -3405,7 +3405,7 @@ pub(crate) fn simple_remap_rgba_alpha(
     transparent_idx: u8,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
-    let labs = crate::simd::batch_srgb_rgba_to_oklab_vec(pixels);
+    let labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
     let pal_alpha = crate::simd::PaletteSimdAlpha::from_palette(palette);
     archmage::attuned!(
         simple_remap_rgba_alpha_tier(pixels, &labs, &pal_alpha, transparent_idx, stop),

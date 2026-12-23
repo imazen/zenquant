@@ -13,30 +13,6 @@ use crate::oklab::{OKLab, OKLabA};
 /// k-means assignment passes — same cadence as `CANCEL_STRIDE` in `joint.rs`.
 const CANCEL_STRIDE: usize = 8192;
 
-/// Batch sRGB→OKLab conversion split into ~1M-pixel chunks so `stop` is
-/// consulted between them — a single-shot SIMD pass over multi-megapixel
-/// inputs otherwise goes ~50ms+ without a poll. Elementwise, so chunking is
-/// exact. Propagates cancellation before starting the next chunk.
-fn batch_oklab_with_stop(
-    pixels: &[rgb::RGB<u8>],
-    stop: &dyn enough::Stop,
-) -> crate::Result<Vec<OKLab>> {
-    const CHUNK: usize = 1 << 20;
-    if !stop.may_stop() {
-        return Ok(crate::simd::batch_srgb_to_oklab_vec(pixels));
-    }
-    if pixels.len() <= CHUNK {
-        crate::error::check_stop(stop)?;
-        return Ok(crate::simd::batch_srgb_to_oklab_vec(pixels));
-    }
-    let mut labs = Vec::with_capacity(pixels.len());
-    for chunk in pixels.chunks(CHUNK) {
-        crate::error::check_stop(stop)?;
-        labs.extend_from_slice(&crate::simd::batch_srgb_to_oklab_vec(chunk));
-    }
-    Ok(labs)
-}
-
 // Old median cut kept for comparison tests only.
 #[cfg(test)]
 /// A box of color entries for median cut subdivision.
@@ -985,7 +961,8 @@ pub fn refine_against_pixels(
     max_samples: usize,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<OKLab>> {
-    let labs = batch_oklab_with_stop(pixels, stop).at()?;
+    crate::error::check_stop(stop)?;
+    let labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
     refine_against_pixels_from_labs(
         centroids,
         pixels,
@@ -1389,15 +1366,17 @@ pub fn refine_against_pixels_rgba(
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<OKLab>> {
     // Batch-convert RGB channels, then zero out transparent pixels.
-    // The conversion helper polls before processing the RGB buffer.
-    let rgb_pixels: Vec<rgb::RGB<u8>> = pixels
-        .iter()
-        .map(|p| rgb::RGB::new(p.r, p.g, p.b))
-        .collect();
-    let mut labs = batch_oklab_with_stop(&rgb_pixels, stop).at()?;
-    for (lab, pixel) in labs.iter_mut().zip(pixels.iter()) {
-        if pixel.a == 0 {
-            *lab = OKLab::new(0.0, 0.0, 0.0);
+    crate::error::check_stop(stop)?;
+    let mut labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
+    for (labs, pixels) in labs
+        .chunks_mut(CANCEL_STRIDE)
+        .zip(pixels.chunks(CANCEL_STRIDE))
+    {
+        crate::error::check_stop(stop)?;
+        for (lab, pixel) in labs.iter_mut().zip(pixels) {
+            if pixel.a == 0 {
+                *lab = OKLab::new(0.0, 0.0, 0.0);
+            }
         }
     }
     crate::error::check_stop(stop)?;
@@ -2337,11 +2316,8 @@ pub fn refine_against_pixels_alpha(
     if centroids.is_empty() {
         return Ok(centroids);
     }
-    let rgb_pixels: Vec<rgb::RGB<u8>> = pixels
-        .iter()
-        .map(|p| rgb::RGB::new(p.r, p.g, p.b))
-        .collect();
-    let labs = batch_oklab_with_stop(&rgb_pixels, stop).at()?;
+    crate::error::check_stop(stop)?;
+    let labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
     refine_against_pixels_alpha_from_labs(
         centroids,
         pixels,

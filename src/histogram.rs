@@ -94,7 +94,7 @@ pub fn build_histogram_with_stop(
         return Ok(result);
     }
 
-    let labs: Vec<OKLab> = crate::simd::batch_srgb_to_oklab_vec(pixels);
+    let labs: Vec<OKLab> = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
 
     let bits = if pixels.len() <= 500_000 { 6 } else { 5 };
     build_hist_at_depth(&labs, weights, bits, stop).at()
@@ -211,7 +211,7 @@ fn build_histogram_dedup_rgb(
         .collect();
     let unique_weights: Vec<f32> = weight_map.into_values().collect();
 
-    let labs = crate::simd::batch_srgb_to_oklab_vec(&unique_pixels);
+    let labs = crate::simd::batch_oklab_with_stop(&unique_pixels, stop).at()?;
     let bits = if pixels.len() <= 500_000 { 6 } else { 5 };
     build_hist_at_depth(&labs, &unique_weights, bits, stop)
         .at()
