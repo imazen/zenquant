@@ -711,7 +711,7 @@ macro_rules! quantize_body {
         dispatch_call!($mode, $observer, masking, use_masking, kmeans_iters);
 
         // Compute OKLab once — shared across masking, histogram, k-means, dither, viterbi, joint
-        let labs = simd::batch_srgb_to_oklab_vec($pixels);
+        let labs = simd::batch_oklab_with_stop($pixels, $stop).at()?;
 
         // 1. Compute AQ masking weights (skip for fast mode — uniform weights)
         let weights = if use_masking {
@@ -1006,7 +1006,7 @@ macro_rules! quantize_rgba_body {
         dispatch_call!($mode, $observer, masking, use_masking, kmeans_iters);
 
         // Compute OKLab once from RGB channels — shared across masking, histogram, dither, viterbi, joint, k-means
-        let labs = simd::batch_srgb_rgba_to_oklab_vec($pixels);
+        let labs = simd::batch_oklab_with_stop($pixels, $stop).at()?;
 
         let weights = if use_masking {
             masking::compute_masking_weights_from_labs_with_stop(&labs, $width, $height, $stop).at().at_str("compute RGBA masking weights")?
@@ -1888,7 +1888,7 @@ pub fn build_palette_with_stop(
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
 ) -> Result<QuantizeResult> {
-    validate_palette_frames(frames, config)
+    let total = validate_palette_frames(frames, config)
         .at()
         .at_str("validate shared palette frames")?;
 
@@ -1920,17 +1920,24 @@ pub fn build_palette_with_stop(
 
     // Build merged histogram from all frames
     let mut merged_hist: Vec<(oklab::OKLab, f32)> = Vec::new();
-    let mut all_pixels: Vec<rgb::RGB<u8>> = Vec::new();
-    let mut all_labs: Vec<oklab::OKLab> = Vec::new();
-    let mut all_weights: Vec<f32> = Vec::new();
+    let retained = if kmeans_iters > 0 { total } else { 0 };
+    let mut all_pixels = Vec::with_capacity(if quality_first { 0 } else { retained });
+    let mut all_labs = Vec::with_capacity(if quality_first { retained } else { 0 });
+    let mut all_weights = Vec::with_capacity(retained);
 
     for frame in frames {
         check_stop(stop)?;
-        let pixels: Vec<rgb::RGB<u8>> = frame.pixels().collect();
+        if quality_first || kmeans_iters == 0 {
+            all_pixels.clear();
+            all_pixels.reserve(frame.width() * frame.height());
+        }
+        let start = all_pixels.len();
+        append_frame(&mut all_pixels, frame, stop).at()?;
+        let pixels = &all_pixels[start..];
         let w = frame.width();
         let h = frame.height();
 
-        let labs = simd::batch_srgb_to_oklab_vec(&pixels);
+        let labs = simd::batch_oklab_with_stop(pixels, stop).at()?;
         let weights = if use_masking {
             let aq =
                 masking::compute_masking_weights_from_labs_with_stop(&labs, w, h, stop).at()?;
@@ -1950,11 +1957,9 @@ pub fn build_palette_with_stop(
 
         if kmeans_iters > 0 {
             if quality_first {
-                all_labs.extend_from_slice(&labs);
-            } else {
-                all_pixels.extend_from_slice(&pixels);
+                append_samples(&mut all_labs, &labs, stop).at()?;
             }
-            all_weights.extend_from_slice(&weights);
+            append_samples(&mut all_weights, &weights, stop).at()?;
         }
     }
 
@@ -1995,7 +2000,12 @@ pub fn build_palette_with_stop(
     };
     pal.build_nn_cache();
 
-    // Poll after building the palette cache.
+    // Releasing the combined buffers can take longer than a conversion batch.
+    check_stop(stop)?;
+    drop(all_labs);
+    check_stop(stop)?;
+    drop(all_pixels);
+    drop(all_weights);
     check_stop(stop)?;
 
     Ok(QuantizeResult {
@@ -2045,7 +2055,7 @@ pub fn build_palette_rgba_with_stop(
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
 ) -> Result<QuantizeResult> {
-    validate_palette_frames(frames, config)
+    let total = validate_palette_frames(frames, config)
         .at()
         .at_str("validate shared palette frames")?;
 
@@ -2106,18 +2116,20 @@ pub fn build_palette_rgba_with_stop(
     let quality_first =
         config.optimize_for == OptimizeFor::Quality && config.target_ssim2.is_none();
 
-    let mut all_pixels: Vec<rgb::RGBA<u8>> = Vec::new();
-    let mut all_labs: Vec<oklab::OKLab> = Vec::new();
-    let mut all_weights: Vec<f32> = Vec::new();
+    let mut all_pixels = Vec::with_capacity(total);
+    let mut all_labs = Vec::with_capacity(total);
+    let mut all_weights = Vec::with_capacity(total);
 
     // Collect pixels and weights from all frames (masking is per-frame/spatial)
     for frame in frames {
         check_stop(stop)?;
-        let pixels: Vec<rgb::RGBA<u8>> = frame.pixels().collect();
+        let start = all_pixels.len();
+        append_frame(&mut all_pixels, frame, stop).at()?;
+        let pixels = &all_pixels[start..];
         let w = frame.width();
         let h = frame.height();
 
-        let labs = simd::batch_srgb_rgba_to_oklab_vec(&pixels);
+        let labs = simd::batch_oklab_with_stop(pixels, stop).at()?;
         let weights = if use_masking {
             let aq =
                 masking::compute_masking_weights_from_labs_with_stop(&labs, w, h, stop).at()?;
@@ -2130,9 +2142,8 @@ pub fn build_palette_rgba_with_stop(
             vec![1.0f32; pixels.len()]
         };
 
-        all_pixels.extend_from_slice(&pixels);
-        all_labs.extend_from_slice(&labs);
-        all_weights.extend_from_slice(&weights);
+        append_samples(&mut all_labs, &labs, stop).at()?;
+        append_samples(&mut all_weights, &weights, stop).at()?;
     }
 
     let pal = if tuning.alpha_mode == AlphaMode::Full {
@@ -2239,7 +2250,12 @@ pub fn build_palette_rgba_with_stop(
         p
     };
 
-    // Poll after building the palette cache.
+    // Releasing the combined buffers can take longer than a conversion batch.
+    check_stop(stop)?;
+    drop(all_labs);
+    check_stop(stop)?;
+    drop(all_pixels);
+    drop(all_weights);
     check_stop(stop)?;
 
     Ok(QuantizeResult {
@@ -2249,7 +2265,40 @@ pub fn build_palette_rgba_with_stop(
     })
 }
 
-fn validate_palette_frames<T>(frames: &[ImgRef<'_, T>], config: &QuantizeConfig) -> Result<()> {
+// Reserve the validated total once. Growing these buffers between frames
+// can otherwise copy the entire animation without a cancellation check.
+fn append_samples<T: Copy>(dst: &mut Vec<T>, samples: &[T], stop: &dyn enough::Stop) -> Result<()> {
+    if let Some(stop) = stop.live() {
+        for chunk in samples.chunks(CANCEL_STRIDE) {
+            check_stop(stop)?;
+            dst.extend_from_slice(chunk);
+        }
+    } else {
+        dst.extend_from_slice(samples);
+    }
+    Ok(())
+}
+
+fn append_frame<T: Copy>(
+    dst: &mut Vec<T>,
+    frame: &ImgRef<'_, T>,
+    stop: &dyn enough::Stop,
+) -> Result<()> {
+    let count = frame.width() * frame.height();
+    if frame.stride() == frame.width() {
+        return append_samples(dst, &frame.buf()[..count], stop).at();
+    }
+
+    // Skip row padding even when a batch spans many short rows.
+    let mut pixels = frame.pixels();
+    for start in (0..count).step_by(CANCEL_STRIDE) {
+        check_stop(stop)?;
+        dst.extend(pixels.by_ref().take((count - start).min(CANCEL_STRIDE)));
+    }
+    Ok(())
+}
+
+fn validate_palette_frames<T>(frames: &[ImgRef<'_, T>], config: &QuantizeConfig) -> Result<usize> {
     if frames.is_empty() {
         return Err(at!(QuantizeError::ZeroDimension));
     }
@@ -2296,7 +2345,7 @@ fn validate_palette_frames<T>(frames: &[ImgRef<'_, T>], config: &QuantizeConfig)
             }));
         }
     }
-    Ok(())
+    Ok(total_pixels)
 }
 
 /// Internal: remap RGB pixels against an existing palette.
@@ -2369,7 +2418,7 @@ fn remap_rgb_impl(
     };
 
     // Compute OKLab once — shared across masking, dither, viterbi
-    let labs = simd::batch_srgb_to_oklab_vec(pixels);
+    let labs = simd::batch_oklab_with_stop(pixels, stop).at()?;
 
     let need_weights = !(quality_first
         && !needs_metric
@@ -2531,7 +2580,7 @@ fn remap_rgba_impl(
     };
 
     // Compute OKLab once from RGB channels — shared across masking, dither, viterbi
-    let labs = simd::batch_srgb_rgba_to_oklab_vec(pixels);
+    let labs = simd::batch_oklab_with_stop(pixels, stop).at()?;
 
     let need_weights = !(quality_first
         && !needs_metric
@@ -2921,6 +2970,114 @@ mod with_stop_entry_point_tests {
             ),
             "remap_rgba_with_stop must report cancellation"
         );
+    }
+
+    #[test]
+    fn shared_palettes_ignore_padding_across_conversion_batches() {
+        let (w, h) = (127, 71);
+        let packed = gradient_rgb(w, h);
+        let mut padded = Vec::new();
+        for row in packed.chunks_exact(w) {
+            padded.extend_from_slice(row);
+            padded.push(RGB::new(0, 255, 0));
+        }
+        padded.pop(); // No trailing padding after the final row.
+        let dense = ImgRef::new(&packed, w, h);
+        let strided = ImgRef::new_stride(&padded, w, h, w + 1);
+        let small = ImgRef::new(&packed[..2], 2, 1);
+        for target in [OptimizeFor::Balanced, OptimizeFor::Quality] {
+            let cfg = QuantizeConfig::new(OutputFormat::Png)
+                .with_max_colors(16)
+                .with_optimize_for(target);
+            let expected = build_palette(&[dense, small], &cfg).unwrap();
+            let actual =
+                build_palette_with_stop(&[strided, small], &cfg, &CountingStop::new()).unwrap();
+            assert_eq!(actual.palette_rgba(), expected.palette_rgba());
+        }
+    }
+
+    #[test]
+    fn batched_conversion_preserves_rgb_and_rgba_bits_across_tails() {
+        let rgb = gradient_rgb(257, 65);
+        let rgba: Vec<_> = rgb
+            .iter()
+            .enumerate()
+            .map(|(i, p)| rgb::RGBA::new(p.r, p.g, p.b, i as u8))
+            .collect();
+        let bits = |lab: &oklab::OKLab| [lab.l, lab.a, lab.b].map(f32::to_bits);
+        for n in [
+            CANCEL_STRIDE,
+            CANCEL_STRIDE + 1,
+            2 * CANCEL_STRIDE,
+            rgb.len(),
+        ] {
+            let expected = simd::batch_srgb_to_oklab_vec(&rgb[..n]);
+            let stop = CountingStop::new();
+            let rgb_labs = simd::batch_oklab_with_stop(&rgb[..n], &stop).unwrap();
+            let rgba_labs = simd::batch_oklab_with_stop(&rgba[..n], &stop).unwrap();
+            for labs in [rgb_labs, rgba_labs] {
+                assert!(labs.iter().map(bits).eq(expected.iter().map(bits)));
+            }
+            if n > CANCEL_STRIDE {
+                assert!(stop.polls() >= 2 * (n.div_ceil(CANCEL_STRIDE) - 1));
+            }
+        }
+    }
+
+    #[test]
+    fn timeout_inside_conversion_reaches_callers_and_preserves_temporal_state() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct ConversionTimeout(AtomicUsize);
+        impl enough::Stop for ConversionTimeout {
+            #[track_caller]
+            fn check(&self) -> core::result::Result<(), enough::StopReason> {
+                if core::panic::Location::caller().file().ends_with("simd.rs")
+                    && self.0.fetch_add(1, Ordering::Relaxed) == 1
+                {
+                    return Err(enough::StopReason::TimedOut);
+                }
+                Ok(())
+            }
+        }
+
+        fn times_out<T>(f: impl FnOnce(&dyn enough::Stop) -> Result<T>) {
+            let stop = ConversionTimeout::default();
+            let err = f(&stop).err().expect("must poll during conversion");
+            assert!(matches!(
+                err.error(),
+                QuantizeError::Cancelled(enough::StopReason::TimedOut)
+            ));
+            let origin = err.frames().next().unwrap().location().unwrap();
+            assert!(origin.file().ends_with("simd.rs"), "{origin}");
+            assert_eq!(stop.0.load(Ordering::Relaxed), 2);
+        }
+
+        let (w, h) = (257, 65);
+        let rgb = gradient_rgb(w, h);
+        let rgba = gradient_rgba(w, h);
+        let cfg = QuantizeConfig::new(OutputFormat::Png).with_max_colors(16);
+        times_out(|s| quantize_with_stop(&rgb, w, h, &cfg, s));
+        times_out(|s| quantize_rgba_with_stop(&rgba, w, h, &cfg, s));
+        times_out(|s| build_palette_with_stop(&[ImgRef::new(&rgb, w, h)], &cfg, s));
+        times_out(|s| build_palette_rgba_with_stop(&[ImgRef::new(&rgba, w, h)], &cfg, s));
+
+        let shared = build_palette(&[ImgRef::new(&rgb, w, h)], &cfg).unwrap();
+        times_out(|s| shared.remap_with_stop(&rgb, w, h, &cfg, s));
+        times_out(|s| shared.remap_rgba_with_stop(&rgba, w, h, &cfg, s));
+        let mut temporal = shared.temporal_remapper(&cfg);
+        let first = temporal.remap(&rgb, w, h).unwrap();
+        let mut changed = rgb.clone();
+        changed.reverse();
+        times_out(|s| temporal.remap_with_stop(&changed, w, h, s));
+        assert_eq!(first, temporal.remap(&rgb, w, h).unwrap());
+        let mut temporal = shared.temporal_remapper(&cfg);
+        let first = temporal.remap_rgba(&rgba, w, h).unwrap();
+        let mut changed = rgba.clone();
+        changed.reverse();
+        times_out(|s| temporal.remap_rgba_with_stop(&changed, w, h, s));
+        assert_eq!(first, temporal.remap_rgba(&rgba, w, h).unwrap());
     }
 
     #[test]
