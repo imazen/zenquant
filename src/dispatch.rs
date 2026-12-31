@@ -69,6 +69,12 @@ pub(crate) trait Sink: Default {
     #[cfg(feature = "joint")]
     fn joint(&mut self, _: f32) {}
 }
+
+/// Zero-sized no-op observer used by non-dispatch quantization calls.
+#[derive(Default)]
+pub(crate) struct NoopSink;
+impl Sink for NoopSink {}
+
 #[derive(Default)]
 pub(crate) struct Capture(Option<EffectiveDispatch>);
 impl Sink for Capture {
