@@ -21,7 +21,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::joint_predict::{Predictor, PredictorSnapshot};
-use crate::oklab::{OKLab, OKLabA};
+use crate::oklab::OKLab;
 use crate::palette::Palette;
 use crate::remap::palette_has_partial_alpha;
 
@@ -173,6 +173,71 @@ struct Candidates {
     counts: Vec<u8>,
 }
 
+#[allow(clippy::too_many_arguments)]
+#[archmage::attune(_*_t)]
+fn build_candidates_rgba_alpha_tier(
+    token: Token,
+    pixel_oklab: &[OKLab],
+    rgba: &[rgb::RGBA<u8>],
+    weights: &[f32],
+    pal_alpha: &crate::simd::PaletteSimdAlpha,
+    initial_indices: &[u8],
+    base_tol_sq: f32,
+    indices: &mut [[u8; MAX_CANDIDATES]],
+    counts: &mut [u8],
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
+    const CANCEL_STRIDE: usize = 8192;
+    let n = pixel_oklab.len();
+    let mut best_idx = [0u8; MAX_CANDIDATES];
+    let mut best_dists = [f32::INFINITY; MAX_CANDIDATES];
+
+    for start in (0..n).step_by(CANCEL_STRIDE) {
+        crate::error::check_stop(stop)?;
+        for i in start..start.saturating_add(CANCEL_STRIDE).min(n) {
+            let seed = initial_indices[i];
+            indices[i][0] = seed;
+
+            let pa_u8 = rgba[i].a;
+            if pa_u8 == 0 {
+                counts[i] = 1;
+                continue;
+            }
+
+            let w = weights[i].max(0.01);
+            let tol_sq = base_tol_sq / (w * w);
+            let pa = pa_u8 as f32 / 255.0;
+            let require_opaque = pa_u8 == 255;
+
+            let mut count = crate::simd::k_nearest_alpha_simd(
+                token,
+                pal_alpha,
+                pixel_oklab[i],
+                pa,
+                require_opaque,
+                tol_sq,
+                &mut best_idx,
+                &mut best_dists,
+            );
+            indices[i][..count].copy_from_slice(&best_idx[..count]);
+
+            if count == 0 {
+                indices[i][0] = seed;
+                count = 1;
+            } else if !indices[i][..count].contains(&seed) {
+                if count < MAX_CANDIDATES {
+                    indices[i][count] = seed;
+                    count += 1;
+                } else {
+                    indices[i][MAX_CANDIDATES - 1] = seed;
+                }
+            }
+            counts[i] = count as u8;
+        }
+    }
+    Ok(())
+}
+
 /// Build per-pixel candidate sets.
 ///
 /// For each pixel, finds palette entries within OKLab distance threshold.
@@ -194,10 +259,26 @@ fn build_candidates(
     let mut counts = vec![1u8; n];
 
     let base_tol_sq = base_tolerance * base_tolerance;
-    let use_alpha_4d = pixels_rgba.is_some() && palette_has_partial_alpha(palette);
-    let entries_oklab = palette.entries_oklab();
-    let entries_rgba = palette.entries_rgba();
-    let pal_len = entries_oklab.len().min(256);
+    if let Some(rgba) = pixels_rgba
+        && palette_has_partial_alpha(palette)
+    {
+        let pal_alpha = crate::simd::PaletteSimdAlpha::from_palette(palette);
+        archmage::attuned!(
+            build_candidates_rgba_alpha_tier(
+                pixel_oklab,
+                rgba,
+                weights,
+                &pal_alpha,
+                initial_indices,
+                base_tol_sq,
+                &mut indices,
+                &mut counts,
+                stop
+            ),
+            [_v3, _neon, _wasm128, _scalar]
+        )?;
+        return Ok(Candidates { indices, counts });
+    }
 
     // Cooperative cancellation granularity for this single O(n) pass. Checked
     // every CANCEL_STRIDE pixels rather than per pixel so the atomic load does
@@ -214,69 +295,14 @@ fn build_candidates(
             let tol_sq = base_tol_sq / (w * w);
 
             let mut count = 0usize;
-            if let Some(rgba) = pixels_rgba
-                && use_alpha_4d
-            {
-                let pa_u8 = rgba[i].a;
-                if pa_u8 == 0 {
-                    counts[i] = 1;
-                    continue;
-                }
-                let pa = pa_u8 as f32 * (1.0 / 255.0);
-                let pixel_laba = pixel_oklab[i].with_alpha(pa);
-                let require_opaque = pa_u8 == 255;
+            let mut buf = [0u8; MAX_CANDIDATES];
+            let found = palette.k_nearest_seeded(pixel_oklab[i], seed, &mut buf);
 
-                let mut best_dists = [f32::INFINITY; MAX_CANDIDATES];
-                let mut best_idx = [0u8; MAX_CANDIDATES];
-                for idx in 0..pal_len {
-                    let ea_u8 = entries_rgba[idx][3];
-                    if ea_u8 == 0 || (require_opaque && ea_u8 < 255) {
-                        continue;
-                    }
-                    let ea = ea_u8 as f32 * (1.0 / 255.0);
-                    let da = pa - ea;
-                    let cutoff = if count == MAX_CANDIDATES {
-                        best_dists[MAX_CANDIDATES - 1].min(tol_sq)
-                    } else {
-                        tol_sq
-                    };
-                    if da * da > cutoff {
-                        continue;
-                    }
-                    let dist = pixel_laba.distance_sq(OKLabA {
-                        lab: entries_oklab[idx],
-                        alpha: ea,
-                    });
-                    if dist > cutoff {
-                        continue;
-                    }
-                    let pos = if count < MAX_CANDIDATES {
-                        let p = count;
-                        count += 1;
-                        p
-                    } else {
-                        MAX_CANDIDATES - 1
-                    };
-                    let mut insert = pos;
-                    while insert > 0 && dist < best_dists[insert - 1] {
-                        best_dists[insert] = best_dists[insert - 1];
-                        best_idx[insert] = best_idx[insert - 1];
-                        insert -= 1;
-                    }
-                    best_dists[insert] = dist;
-                    best_idx[insert] = idx as u8;
-                }
-                indices[i][..count].copy_from_slice(&best_idx[..count]);
-            } else {
-                let mut buf = [0u8; MAX_CANDIDATES];
-                let found = palette.k_nearest_seeded(pixel_oklab[i], seed, &mut buf);
-
-                for &cand in &buf[..found] {
-                    let dist = palette.distance_sq(pixel_oklab[i], cand);
-                    if dist <= tol_sq && count < MAX_CANDIDATES {
-                        indices[i][count] = cand;
-                        count += 1;
-                    }
+            for &cand in &buf[..found] {
+                let dist = palette.distance_sq(pixel_oklab[i], cand);
+                if dist <= tol_sq && count < MAX_CANDIDATES {
+                    indices[i][count] = cand;
+                    count += 1;
                 }
             }
 

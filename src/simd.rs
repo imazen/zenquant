@@ -1135,6 +1135,11 @@ impl PaletteSimdAlpha {
         }
         Self::from_entries(items, 0)
     }
+
+    #[inline(always)]
+    pub(crate) fn has_opaque_entries(&self) -> bool {
+        !self.opaque_chunks.is_empty()
+    }
 }
 
 /// Update `(best_d, best_idx)` from a chunk's 8 lane distances preserving
@@ -1481,6 +1486,393 @@ pub(crate) fn nearest_alpha_simd<T: F32x8Convert>(
     best_idx
 }
 
+/// Exact SIMD 4D OKLabA nearest-neighbor search with opaque-pixel preservation.
+///
+/// When `require_opaque` is true (`pixel.a == 255`) and the palette has at
+/// least one opaque entry, searches only `opaque_chunks` so an opaque pixel
+/// never turns semi-transparent and skips `semi_chunks` entirely.
+#[inline(always)]
+pub(crate) fn nearest_alpha_for_pixel_simd<T: F32x8Convert>(
+    token: T,
+    pal: &PaletteSimdAlpha,
+    color: OKLab,
+    alpha: f32,
+    require_opaque: bool,
+) -> u8 {
+    if require_opaque && !pal.opaque_chunks.is_empty() {
+        let ql = f32x8::splat_t(token, color.l);
+        let qa = f32x8::splat_t(token, color.a);
+        let qb = f32x8::splat_t(token, color.b);
+        let mut best_d = f32::INFINITY;
+        let mut best_idx = pal.start as u8;
+        search_opaque_slabs(
+            token,
+            pal,
+            color,
+            1.0,
+            ql,
+            qa,
+            qb,
+            &mut best_d,
+            &mut best_idx,
+        );
+        return best_idx;
+    }
+    nearest_alpha_simd(token, pal, color, alpha)
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn insert_topk_from_dist8<T: F32x8Convert>(
+    token: T,
+    dist: f32x8<T>,
+    orig_idx: &[u8; 8],
+    max_dist_sq: f32,
+    k: usize,
+    out_idx: &mut [u8],
+    out_dist: &mut [f32],
+    found: &mut usize,
+) -> f32 {
+    let mut cutoff = if *found == k {
+        out_dist[k - 1].min(max_dist_sq)
+    } else {
+        max_dist_sq
+    };
+    let mut mask = dist
+        .simd_le(f32x8::splat_t(token, cutoff))
+        .bitcast_to_i32()
+        .bitmask();
+    if mask == 0 {
+        return cutoff;
+    }
+    let arr = dist.to_array();
+    while mask != 0 {
+        let lane = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let d = arr[lane];
+        let idx = orig_idx[lane];
+        if *found == k {
+            let worst_d = out_dist[k - 1];
+            if d > worst_d || (d == worst_d && idx >= out_idx[k - 1]) {
+                continue;
+            }
+        }
+        let pos = if *found < k {
+            let p = *found;
+            *found += 1;
+            p
+        } else {
+            k - 1
+        };
+        let mut insert = pos;
+        while insert > 0
+            && (d < out_dist[insert - 1]
+                || (d == out_dist[insert - 1] && idx < out_idx[insert - 1]))
+        {
+            out_dist[insert] = out_dist[insert - 1];
+            out_idx[insert] = out_idx[insert - 1];
+            insert -= 1;
+        }
+        out_dist[insert] = d;
+        out_idx[insert] = idx;
+        if *found == k {
+            cutoff = out_dist[k - 1].min(max_dist_sq);
+        }
+    }
+    cutoff
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn search_opaque_slabs_topk<T: F32x8Convert>(
+    token: T,
+    pal: &PaletteSimdAlpha,
+    color: OKLab,
+    alpha: f32,
+    ql: f32x8<T>,
+    qa: f32x8<T>,
+    qb: f32x8<T>,
+    max_dist_sq: f32,
+    k: usize,
+    out_idx: &mut [u8],
+    out_dist: &mut [f32],
+    found: &mut usize,
+) {
+    let n = pal.opaque_chunks.len();
+    if n == 0 {
+        return;
+    }
+    let dal = alpha - 1.0;
+    let alpha_term = dal * dal;
+    let mut cutoff = if *found == k {
+        out_dist[k - 1].min(max_dist_sq)
+    } else {
+        max_dist_sq
+    };
+    if alpha_term > cutoff {
+        return;
+    }
+    let avg = (alpha + 1.0) * 0.5;
+    let avg_v = f32x8::splat_t(token, avg);
+    let alpha_term_v = f32x8::splat_t(token, alpha_term);
+
+    let l_bin = ((color.l.clamp(0.0, 1.0) * 255.0) + 0.5) as usize;
+    let c0 = pal.opaque_l_to_chunk[l_bin.min(255)] as usize;
+
+    let eval = |c: &OpaqueSlabChunk| -> f32x8<T> {
+        let dl = ql - f32x8::load_t(token, &c.l);
+        let da = qa - f32x8::load_t(token, &c.a);
+        let db = qb - f32x8::load_t(token, &c.b);
+        (dl * dl + da * da + db * db) * avg_v + alpha_term_v
+    };
+
+    let c_init = &pal.opaque_chunks[c0];
+    cutoff = insert_topk_from_dist8(
+        token,
+        eval(c_init),
+        &c_init.orig_idx,
+        max_dist_sq,
+        k,
+        out_idx,
+        out_dist,
+        found,
+    );
+
+    let mut lo = c0;
+    let mut hi = c0 + 1;
+    let mut lo_active = lo > 0;
+    let mut hi_active = hi < n;
+    while lo_active || hi_active {
+        if lo_active {
+            lo -= 1;
+            let c = &pal.opaque_chunks[lo];
+            let gap = color.l - c.max_l;
+            if gap > 0.0 && (gap * gap) * avg + alpha_term > cutoff {
+                lo_active = false;
+            } else {
+                cutoff = insert_topk_from_dist8(
+                    token,
+                    eval(c),
+                    &c.orig_idx,
+                    max_dist_sq,
+                    k,
+                    out_idx,
+                    out_dist,
+                    found,
+                );
+                lo_active = lo > 0;
+            }
+        }
+        if hi_active {
+            let c = &pal.opaque_chunks[hi];
+            let gap = c.min_l - color.l;
+            if gap > 0.0 && (gap * gap) * avg + alpha_term > cutoff {
+                hi_active = false;
+            } else {
+                cutoff = insert_topk_from_dist8(
+                    token,
+                    eval(c),
+                    &c.orig_idx,
+                    max_dist_sq,
+                    k,
+                    out_idx,
+                    out_dist,
+                    found,
+                );
+                hi += 1;
+                hi_active = hi < n;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn search_semi_slabs_topk<T: F32x8Convert>(
+    token: T,
+    pal: &PaletteSimdAlpha,
+    alpha: f32,
+    ql: f32x8<T>,
+    qa: f32x8<T>,
+    qb: f32x8<T>,
+    qal: f32x8<T>,
+    half: f32x8<T>,
+    max_dist_sq: f32,
+    k: usize,
+    out_idx: &mut [u8],
+    out_dist: &mut [f32],
+    found: &mut usize,
+) {
+    let n = pal.semi_chunks.len();
+    if n == 0 {
+        return;
+    }
+    let mut cutoff = if *found == k {
+        out_dist[k - 1].min(max_dist_sq)
+    } else {
+        max_dist_sq
+    };
+    let bin = ((alpha.clamp(0.0, 1.0) * 255.0) + 0.5) as usize;
+    let c0 = pal.semi_alpha_to_chunk[bin.min(255)] as usize;
+    let first = &pal.semi_chunks[c0];
+    let first_gap = if alpha > first.max_alpha {
+        alpha - first.max_alpha
+    } else if alpha < first.min_alpha {
+        first.min_alpha - alpha
+    } else {
+        0.0
+    };
+    if first_gap > 0.0 && first_gap * first_gap > cutoff {
+        return;
+    }
+
+    let eval = |c: &AlphaSlabChunk| -> f32x8<T> {
+        let dl = ql - f32x8::load_t(token, &c.l);
+        let da = qa - f32x8::load_t(token, &c.a);
+        let db = qb - f32x8::load_t(token, &c.b);
+        let cal = f32x8::load_t(token, &c.alpha);
+        let dal = qal - cal;
+        (dl * dl + da * da + db * db) * ((qal + cal) * half) + dal * dal
+    };
+
+    cutoff = insert_topk_from_dist8(
+        token,
+        eval(first),
+        &first.orig_idx,
+        max_dist_sq,
+        k,
+        out_idx,
+        out_dist,
+        found,
+    );
+
+    let mut lo = c0;
+    let mut hi = c0 + 1;
+    let mut lo_active = lo > 0;
+    let mut hi_active = hi < n;
+    while lo_active || hi_active {
+        if lo_active {
+            lo -= 1;
+            let c = &pal.semi_chunks[lo];
+            let gap = alpha - c.max_alpha;
+            if gap > 0.0 && gap * gap > cutoff {
+                lo_active = false;
+            } else {
+                cutoff = insert_topk_from_dist8(
+                    token,
+                    eval(c),
+                    &c.orig_idx,
+                    max_dist_sq,
+                    k,
+                    out_idx,
+                    out_dist,
+                    found,
+                );
+                lo_active = lo > 0;
+            }
+        }
+        if hi_active {
+            let c = &pal.semi_chunks[hi];
+            let gap = c.min_alpha - alpha;
+            if gap > 0.0 && gap * gap > cutoff {
+                hi_active = false;
+            } else {
+                cutoff = insert_topk_from_dist8(
+                    token,
+                    eval(c),
+                    &c.orig_idx,
+                    max_dist_sq,
+                    k,
+                    out_idx,
+                    out_dist,
+                    found,
+                );
+                hi += 1;
+                hi_active = hi < n;
+            }
+        }
+    }
+}
+
+/// Exact SIMD 4D OKLabA K-nearest search within `max_dist_sq`, sorted by
+/// ascending distance (breaking ties by lowest palette index).
+///
+/// When `require_opaque` is true, only `opaque_chunks` are searched so opaque
+/// pixels never adopt semi-transparent palette entries.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn k_nearest_alpha_simd<T: F32x8Convert>(
+    token: T,
+    pal: &PaletteSimdAlpha,
+    color: OKLab,
+    alpha: f32,
+    require_opaque: bool,
+    max_dist_sq: f32,
+    out_idx: &mut [u8],
+    out_dist: &mut [f32],
+) -> usize {
+    let k = out_idx.len().min(out_dist.len());
+    if k == 0 {
+        return 0;
+    }
+
+    let ql = f32x8::splat_t(token, color.l);
+    let qa = f32x8::splat_t(token, color.a);
+    let qb = f32x8::splat_t(token, color.b);
+    let mut found = 0usize;
+
+    if require_opaque {
+        search_opaque_slabs_topk(
+            token,
+            pal,
+            color,
+            1.0,
+            ql,
+            qa,
+            qb,
+            max_dist_sq,
+            k,
+            out_idx,
+            out_dist,
+            &mut found,
+        );
+        return found;
+    }
+
+    let qal = f32x8::splat_t(token, alpha);
+    let half = f32x8::splat_t(token, 0.5);
+    search_semi_slabs_topk(
+        token,
+        pal,
+        alpha,
+        ql,
+        qa,
+        qb,
+        qal,
+        half,
+        max_dist_sq,
+        k,
+        out_idx,
+        out_dist,
+        &mut found,
+    );
+    search_opaque_slabs_topk(
+        token,
+        pal,
+        color,
+        alpha,
+        ql,
+        qa,
+        qb,
+        max_dist_sq,
+        k,
+        out_idx,
+        out_dist,
+        &mut found,
+    );
+    found
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
@@ -1800,6 +2192,87 @@ mod tests {
                 [_v3, _neon, _wasm128, _scalar]
             );
             assert_eq!(got, expected, "uniform alpha mismatch at q={q}");
+        }
+    }
+
+    #[test]
+    fn k_nearest_alpha_simd_matches_bruteforce() {
+        let mut entries = Vec::new();
+        for i in 0..96usize {
+            let r = ((i * 37) % 256) as u8;
+            let g = ((i * 73) % 256) as u8;
+            let b = ((i * 109) % 256) as u8;
+            let a = if i % 3 == 0 {
+                255
+            } else {
+                ((i * 19) % 240 + 8) as u8
+            };
+            entries.push(oklab::srgb_to_oklab(r, g, b).with_alpha(a as f32 / 255.0));
+        }
+        let palette = Palette::from_centroids_alpha(entries, true, PaletteSortStrategy::Luminance);
+        let simd_pal = PaletteSimdAlpha::from_palette(&palette);
+        let entries_lab = palette.entries_oklab();
+        let entries_rgba = palette.entries_rgba();
+
+        #[archmage::attune(_*_t)]
+        fn topk_tier(
+            token: Token,
+            pal: &PaletteSimdAlpha,
+            lab: OKLab,
+            alpha: f32,
+            req_opaque: bool,
+            max_d: f32,
+        ) -> (usize, [u8; 6], [f32; 6]) {
+            let mut idx = [0u8; 6];
+            let mut dist = [f32::INFINITY; 6];
+            let n = k_nearest_alpha_simd(
+                token, pal, lab, alpha, req_opaque, max_d, &mut idx, &mut dist,
+            );
+            (n, idx, dist)
+        }
+
+        for q in 0..48usize {
+            let lab = oklab::srgb_to_oklab(
+                ((q * 41) % 256) as u8,
+                ((q * 83) % 256) as u8,
+                ((q * 131) % 256) as u8,
+            );
+            for (pa_u8, req_opaque) in [(255u8, true), (((q * 17) % 240 + 8) as u8, false)] {
+                let pa = pa_u8 as f32 / 255.0;
+                let max_d = if q % 2 == 0 { 0.08 } else { f32::INFINITY };
+                let (n, got_idx, got_dist) = archmage::attuned!(
+                    topk_tier(&simd_pal, lab, pa, req_opaque, max_d),
+                    [_v3, _neon, _wasm128, _scalar]
+                );
+
+                let mut expected: Vec<(f32, u8)> = entries_lab
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .filter_map(|(i, &el)| {
+                        let ea_u8 = entries_rgba[i][3];
+                        if ea_u8 == 0 || (req_opaque && ea_u8 < 255) {
+                            return None;
+                        }
+                        let ea = ea_u8 as f32 / 255.0;
+                        let d = lab.with_alpha(pa).distance_sq(el.with_alpha(ea));
+                        (d <= max_d).then_some((d, i as u8))
+                    })
+                    .collect();
+                expected.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                expected.truncate(6);
+
+                assert_eq!(n, expected.len(), "count mismatch q={q} pa={pa_u8}");
+                for j in 0..n {
+                    assert_eq!(got_idx[j], expected[j].1, "idx mismatch q={q} j={j}");
+                    assert!(
+                        (got_dist[j] - expected[j].0).abs() <= 1e-6,
+                        "dist mismatch q={q} j={j}: {} vs {}",
+                        got_dist[j],
+                        expected[j].0
+                    );
+                }
+            }
         }
     }
 }

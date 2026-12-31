@@ -113,7 +113,7 @@ impl Palette {
         };
 
         let (neighbors, neighbor_counts, half_min_sep_sq, nbr_blocks) =
-            Self::compute_neighbors(&entries_oklab);
+            Self::compute_neighbors(&entries_oklab, transparent_index);
 
         let mut pal = Self {
             entries_srgb,
@@ -194,7 +194,7 @@ impl Palette {
         };
 
         let (neighbors, neighbor_counts, half_min_sep_sq, nbr_blocks) =
-            Self::compute_neighbors(&entries_oklab);
+            Self::compute_neighbors(&entries_oklab, transparent_index);
 
         let mut pal = Self {
             entries_srgb,
@@ -344,7 +344,10 @@ impl Palette {
 
     /// Compute K=16 nearest neighbors for each palette entry and pack them into
     /// pre-gathered SoA [`NbrBlock`]s for branch-free 2×`f32x8` SIMD lookup.
-    fn compute_neighbors(entries: &[OKLab]) -> (Vec<[u8; 16]>, Vec<u8>, Vec<f32>, Vec<NbrBlock>) {
+    fn compute_neighbors(
+        entries: &[OKLab],
+        transparent_index: Option<u8>,
+    ) -> (Vec<[u8; 16]>, Vec<u8>, Vec<f32>, Vec<NbrBlock>) {
         let n = entries.len();
         let mut neighbors = vec![[0u8; 16]; n];
         let mut counts = vec![0u8; n];
@@ -357,7 +360,7 @@ impl Palette {
             let mut len = 0usize;
             let ei = entries[i];
             for (j, &ej) in entries.iter().enumerate() {
-                if j != i {
+                if j != i && Some(j as u8) != transparent_index {
                     dists[len] = (j as u8, ei.distance_sq(ej));
                     len += 1;
                 }
@@ -771,7 +774,7 @@ pub(crate) fn reorder_by_frequency(palette: &Palette, indices: &mut [u8]) -> Pal
     }
 
     let (neighbors, neighbor_counts, half_min_sep_sq, nbr_blocks) =
-        Palette::compute_neighbors(&new_oklab);
+        Palette::compute_neighbors(&new_oklab, transparent_idx);
 
     let mut pal = Palette {
         entries_srgb: new_srgb,
@@ -904,6 +907,34 @@ mod tests {
             (first_lab.l - 0.5).abs() < 0.05,
             "expected nearest to L=0.5, got L={}",
             first_lab.l
+        );
+    }
+
+    #[test]
+    fn compute_neighbors_excludes_transparent_index_for_dark_entries() {
+        let centroids = vec![
+            crate::oklab::srgb_to_oklab(0, 0, 0),
+            crate::oklab::srgb_to_oklab(4, 4, 4),
+            crate::oklab::srgb_to_oklab(12, 12, 12),
+            crate::oklab::srgb_to_oklab(200, 200, 200),
+        ];
+        let pal = Palette::from_centroids(centroids, true);
+        assert_eq!(pal.transparent_index(), Some(0));
+        for (i, blk) in pal.nbr_blocks().iter().enumerate().skip(1) {
+            let count = blk.count as usize;
+            assert!(
+                !blk.idx[..count].contains(&0),
+                "opaque entry {i} must not include transparent index 0 in nbr_blocks"
+            );
+        }
+        // Seeded k-nearest for opaque black must never propose transparent index 0.
+        let mut out = [0u8; 4];
+        let found = pal.k_nearest_seeded(crate::oklab::srgb_to_oklab(2, 2, 2), 1, &mut out);
+        assert!(found > 0);
+        assert!(
+            !out[..found].contains(&0),
+            "k_nearest_seeded proposed transparent index 0: {:?}",
+            &out[..found]
         );
     }
 }

@@ -2,9 +2,9 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::oklab::OKLab;
 #[cfg(test)]
 use crate::oklab::srgb_to_oklab;
-use crate::oklab::{OKLab, OKLabA};
 use crate::palette::Palette;
 
 /// True when the palette contains at least one semi-transparent entry
@@ -22,8 +22,8 @@ pub(crate) fn palette_has_partial_alpha(palette: &Palette) -> bool {
 #[inline]
 pub(crate) fn rgba_entry_distance_sq(lab: OKLab, pixel_a: u8, palette: &Palette, idx: u8) -> f32 {
     let i = idx as usize;
-    let pa = pixel_a as f32 * (1.0 / 255.0);
-    let ea = palette.entries_rgba()[i][3] as f32 * (1.0 / 255.0);
+    let pa = pixel_a as f32 / 255.0;
+    let ea = palette.entries_rgba()[i][3] as f32 / 255.0;
     lab.with_alpha(pa)
         .distance_sq(palette.entries_oklab()[i].with_alpha(ea))
 }
@@ -256,15 +256,16 @@ fn viterbi_scanline_with_labs_simd<T: magetypes::simd::backends::F32x8Convert, P
 }
 
 /// Per-scanline Viterbi DP for RGBA images with partial-alpha palettes using
-/// 4D `OKLabA::distance_sq` and preserving exact opacity for `a == 255` pixels.
+/// SIMD 4D `OKLabA::distance_sq` slab search and preserving exact opacity for
+/// `a == 255` pixels.
 #[allow(clippy::too_many_arguments)]
-fn viterbi_scanline_rgba_alpha_with_labs(
+#[inline(always)]
+fn viterbi_scanline_rgba_alpha_with_labs_simd<T: magetypes::simd::backends::F32x8Convert>(
+    token: T,
     pixels: &[rgb::RGBA<u8>],
     labs: &[OKLab],
     weights: &[f32],
-    palette: &Palette,
-    entry_alphas: &[f32; 256],
-    entry_alpha_u8: &[u8; 256],
+    pal_alpha: &crate::simd::PaletteSimdAlpha,
     indices: &mut [u8],
     locked: Option<&[u8]>,
     lambda: f32,
@@ -281,8 +282,6 @@ fn viterbi_scanline_rgba_alpha_with_labs(
     let candidates = &mut bufs.candidates[..n];
     let cand_counts = &mut bufs.cand_counts[..n];
     let quality_costs = &mut bufs.quality_costs[..n];
-    let entries_oklab = palette.entries_oklab();
-    let pal_len = entries_oklab.len().min(256);
 
     let mut knn_idx = [0u8; 4];
     let mut knn_dist = [f32::INFINITY; 4];
@@ -314,50 +313,19 @@ fn viterbi_scanline_rgba_alpha_with_labs(
 
         let max_dist_sq = if w > 0.0 { budget / w } else { f32::INFINITY };
         let pa_u8 = pixels[x].a;
-        let pa = pa_u8 as f32 * (1.0 / 255.0);
-        let pixel_laba = labs[x].with_alpha(pa);
+        let pa = pa_u8 as f32 / 255.0;
         let require_opaque = pa_u8 == 255;
 
-        let mut found = 0usize;
-        for idx in 0..pal_len {
-            let ea_u8 = entry_alpha_u8[idx];
-            if ea_u8 == 0 || (require_opaque && ea_u8 < 255) {
-                continue;
-            }
-            let ea = entry_alphas[idx];
-            let da = pa - ea;
-            let alpha_sq = da * da;
-            let cutoff = if found == k {
-                knn_dist[k - 1].min(max_dist_sq)
-            } else {
-                max_dist_sq
-            };
-            if alpha_sq > cutoff {
-                continue;
-            }
-            let dist = pixel_laba.distance_sq(OKLabA {
-                lab: entries_oklab[idx],
-                alpha: ea,
-            });
-            if dist > cutoff {
-                continue;
-            }
-            let pos = if found < k {
-                let p = found;
-                found += 1;
-                p
-            } else {
-                k - 1
-            };
-            let mut insert = pos;
-            while insert > 0 && dist < knn_dist[insert - 1] {
-                knn_dist[insert] = knn_dist[insert - 1];
-                knn_idx[insert] = knn_idx[insert - 1];
-                insert -= 1;
-            }
-            knn_dist[insert] = dist;
-            knn_idx[insert] = idx as u8;
-        }
+        let found = crate::simd::k_nearest_alpha_simd(
+            token,
+            pal_alpha,
+            labs[x],
+            pa,
+            require_opaque,
+            max_dist_sq,
+            &mut knn_idx[..k],
+            &mut knn_dist[..k],
+        );
 
         let mut count = 0usize;
         let mut dith_pos = None;
@@ -552,15 +520,8 @@ fn viterbi_refine_rgba_tier(
 ) -> crate::Result<()> {
     const K: usize = 4;
     let transparent_idx = palette.transparent_index().unwrap_or(0);
-    let has_partial_alpha = palette_has_partial_alpha(palette);
-    let mut entry_alphas = [0.0f32; 256];
-    let mut entry_alpha_u8 = [0u8; 256];
-    if has_partial_alpha {
-        for (i, e) in palette.entries_rgba().iter().enumerate().take(256) {
-            entry_alpha_u8[i] = e[3];
-            entry_alphas[i] = e[3] as f32 * (1.0 / 255.0);
-        }
-    }
+    let pal_alpha = palette_has_partial_alpha(palette)
+        .then(|| crate::simd::PaletteSimdAlpha::from_palette(palette));
     let mut bufs = ViterbiBufs::new(width);
 
     for y in 0..height {
@@ -584,14 +545,13 @@ fn viterbi_refine_rgba_tier(
                         let seg_locked = locked.map(|m| &m[row_start + start..row_start + x]);
 
                         bufs.ensure_capacity(seg_len);
-                        if has_partial_alpha {
-                            viterbi_scanline_rgba_alpha_with_labs(
+                        if let Some(pal_alpha) = pal_alpha.as_ref() {
+                            viterbi_scanline_rgba_alpha_with_labs_simd(
+                                token,
                                 seg_pixels,
                                 seg_labs,
                                 seg_weights,
-                                palette,
-                                &entry_alphas,
-                                &entry_alpha_u8,
+                                pal_alpha,
                                 seg_indices,
                                 seg_locked,
                                 lambda,

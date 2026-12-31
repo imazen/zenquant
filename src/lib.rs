@@ -3493,10 +3493,31 @@ mod strided_palette_scan_tests {
             }
         }
 
+        let with_mode = |mut c: QuantizeConfig, m: dither::DitherMode| {
+            c.dither_mode = m;
+            c
+        };
         let configs = [
             QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Best),
             QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Balanced),
+            QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Fast),
             QuantizeConfig::new(OutputFormat::Png).with_target_ssim2(78.0),
+            QuantizeConfig::new(OutputFormat::Png).with_target_ssim2(55.0),
+            with_mode(
+                QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Best),
+                dither::DitherMode::BlueNoise,
+            ),
+            with_mode(
+                QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Best),
+                dither::DitherMode::Ordered,
+            ),
+            with_mode(
+                QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Best),
+                dither::DitherMode::None,
+            ),
+            QuantizeConfig::new(OutputFormat::Png)
+                .with_quality(Quality::Best)
+                .with_max_colors(16),
             #[cfg(feature = "joint")]
             QuantizeConfig::new(OutputFormat::PngJoint).with_quality(Quality::Best),
         ];
@@ -3524,6 +3545,55 @@ mod strided_palette_scan_tests {
                         "config #{ci} corrupted transparent pixel ({x},{y}) to alpha={a}"
                     );
                 }
+            }
+        }
+
+        // TemporalRemapper must also preserve opaque interior pixels across
+        // both default error diffusion and BlueNoise modes.
+        for mode in [dither::DitherMode::Adaptive, dither::DitherMode::BlueNoise] {
+            let cfg = with_mode(
+                QuantizeConfig::new(OutputFormat::Png)
+                    .with_quality(Quality::Best)
+                    .with_max_colors(32),
+                mode,
+            );
+            let frame = ImgRef::new(&pixels, w, h);
+            let shared = build_palette_rgba(&[frame], &cfg).unwrap();
+            let mut remapper = shared.temporal_remapper(&cfg);
+            let idxs = remapper.remap_rgba(&pixels, w, h).unwrap();
+            let pal = remapper.palette_rgba();
+            for y in 0..h {
+                for x in 24..w {
+                    let a = pal[idxs[y * w + x] as usize][3];
+                    assert_eq!(
+                        a, 255,
+                        "temporal {mode:?} corrupted opaque pixel ({x},{y}) to alpha={a}"
+                    );
+                }
+            }
+        }
+
+        // Binary-alpha dark pixels must never be mapped to transparent index 0.
+        let mut dark = vec![RGBA::new(0, 0, 0, 255); w * h];
+        for y in 0..h {
+            for x in 0..4 {
+                dark[y * w + x] = RGBA::new(0, 0, 0, 0);
+            }
+            for x in 4..w {
+                let v = ((x + y) % 16) as u8;
+                dark[y * w + x] = RGBA::new(v, v, v, 255);
+            }
+        }
+        let gif_cfg = QuantizeConfig::new(OutputFormat::Gif).with_quality(Quality::Best);
+        let gif_res = quantize_rgba(&dark, w, h, &gif_cfg).unwrap();
+        let gif_pal = gif_res.palette_rgba();
+        for y in 0..h {
+            for x in 4..w {
+                assert_eq!(
+                    gif_pal[gif_res.indices()[y * w + x] as usize][3],
+                    255,
+                    "binary-alpha dark pixel ({x},{y}) leaked to transparent"
+                );
             }
         }
     }
