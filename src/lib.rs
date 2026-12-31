@@ -67,6 +67,7 @@ macro_rules! dev_modules {
     };
 }
 pub(crate) mod blue_noise;
+pub(crate) mod color_space;
 dev_modules!(
     dither, histogram, masking, median_cut, metric, oklab, palette, remap
 );
@@ -686,7 +687,7 @@ macro_rules! dispatch_result {
     };
 }
 macro_rules! quantize_body {
-    ($mode:ident,$observer:ident,$pixels:ident,$width:ident,$height:ident,$config:ident,$stop:ident, [$($signature:tt)*]) => {
+    ($mode:ident,$observer:ident,$pixels:ident,$width:ident,$height:ident,$config:ident,$transform:ident,$stop:ident, [$($signature:tt)*]) => {
         $($signature)* {
         validate_inputs($pixels.len(), $width, $height, $config).at().at_str("validate input")?;
 
@@ -699,9 +700,13 @@ macro_rules! quantize_body {
         // Fast path: image already has ≤max_colors unique colors
         if let Some(exact_colors) = histogram::detect_exact_palette($pixels, max_colors, $stop).at().at_str("detect exact RGB palette")?
         {
-            let centroids = simd::batch_srgb_to_oklab_vec(&exact_colors);
-            let pal =
-                palette::Palette::from_centroids_sorted(centroids, false, tuning.sort_strategy);
+            let centroids = simd::batch_oklab_with_transform(&exact_colors, $transform);
+            let pal = palette::Palette::from_centroids_sorted_in(
+                centroids,
+                false,
+                tuning.sort_strategy,
+                $transform.clone(),
+            );
             let mut indices = dither::exact_remap_rgb($pixels, &pal, $stop).at().at_str("map exact RGB palette")?;
             let pal = if tuning.gif_frequency_reorder {
                 palette::reorder_by_frequency(&pal, &mut indices)
@@ -740,7 +745,7 @@ macro_rules! quantize_body {
         dispatch_call!($mode, $observer, masking, use_masking, kmeans_iters);
 
         // Compute OKLab once — shared across masking, histogram, k-means, dither, viterbi, joint
-        let labs = simd::batch_oklab_with_stop($pixels, $stop).at()?;
+        let labs = simd::batch_oklab_with_transform_and_stop($pixels, $transform, $stop).at()?;
 
         // 1. Compute AQ masking weights (skip for fast mode — uniform weights)
         let weights = if use_masking {
@@ -776,8 +781,12 @@ macro_rules! quantize_body {
                 .at_str("refine RGB palette")?;
             }
             check_stop($stop).at_str("after RGB palette refinement")?;
-            let mut pal =
-                palette::Palette::from_centroids_sorted(centroids, false, tuning.sort_strategy);
+            let mut pal = palette::Palette::from_centroids_sorted_in(
+                centroids,
+                false,
+                tuning.sort_strategy,
+                $transform.clone(),
+            );
             pal.build_nn_cache();
             pal
         } else {
@@ -793,13 +802,14 @@ macro_rules! quantize_body {
 
             // 3b. Pixel-level k-means refinement (skip for Fast — histogram refinement suffices).
             if kmeans_iters > 0 {
-                centroids = median_cut::refine_against_pixels_from_labs(
+                centroids = median_cut::refine_against_pixels_from_labs_in(
                     centroids,
                     $pixels,
                     &labs,
                     &weights,
                     kmeans_iters,
                     $config.kmeans_sample_cap,
+                    $transform,
                     $stop,
                 )
                 .at()
@@ -810,8 +820,12 @@ macro_rules! quantize_body {
             check_stop($stop).at_str("after RGB palette refinement")?;
 
             // 4. Build palette with format-specific sort
-            let mut pal =
-                palette::Palette::from_centroids_sorted(centroids, false, tuning.sort_strategy);
+            let mut pal = palette::Palette::from_centroids_sorted_in(
+                centroids,
+                false,
+                tuning.sort_strategy,
+                $transform.clone(),
+            );
             // Build sRGB nearest-neighbor cache — always pays for itself
             // (32K cells vs 262K+ $pixels, each saving 256 distance checks)
             pal.build_nn_cache();
@@ -946,7 +960,7 @@ macro_rules! quantize_body {
 }
 
 macro_rules! quantize_rgba_body {
-    ($mode:ident,$observer:ident,$pixels:ident,$width:ident,$height:ident,$config:ident,$stop:ident, [$($signature:tt)*]) => {
+    ($mode:ident,$observer:ident,$pixels:ident,$width:ident,$height:ident,$config:ident,$transform:ident,$stop:ident, [$($signature:tt)*]) => {
         $($signature)* {
         validate_inputs($pixels.len(), $width, $height, $config).at().at_str("validate input")?;
 
@@ -964,23 +978,25 @@ macro_rules! quantize_rgba_body {
                 .iter()
                 .map(|c| crate::packed::Rgb8::new(c.r, c.g, c.b))
                 .collect();
-            let centroids = simd::batch_srgb_to_oklab_vec(&rgb_colors);
+            let centroids = simd::batch_oklab_with_transform(&rgb_colors, $transform);
             let pal = if tuning.alpha_mode == AlphaMode::Full {
                 let centroids = centroids
                     .into_iter()
                     .zip(&exact_colors)
                     .map(|(lab, p)| lab.with_alpha(p.a as f32 / 255.0))
                     .collect();
-                palette::Palette::from_centroids_alpha(
+                palette::Palette::from_centroids_alpha_in(
                     centroids,
                     has_transparent,
                     tuning.sort_strategy,
+                    $transform.clone(),
                 )
             } else {
-                palette::Palette::from_centroids_sorted(
+                palette::Palette::from_centroids_sorted_in(
                     centroids,
                     has_transparent,
                     tuning.sort_strategy,
+                    $transform.clone(),
                 )
             };
             let transparent_idx = pal.transparent_index().unwrap_or(0);
@@ -1002,8 +1018,8 @@ macro_rules! quantize_rgba_body {
                 if tuning.alpha_mode == AlphaMode::Binary
                     && exact_colors.iter().any(|c| c.a != 255)
                 {
-                    Some(metric::compute_mpe_rgba_with_stop(
-                        $pixels, pal.entries_rgba(), &indices, $width, $height, None, $stop,
+                    Some(metric::compute_mpe_rgba_with_transform_and_stop(
+                        $pixels, pal.entries_rgba(), &indices, $width, $height, None, $transform, $stop,
                     ).at().at_str("measure binary alpha quality")?)
                 } else {
                     Some(metric::MpeResult::zero($width, $height))
@@ -1035,7 +1051,7 @@ macro_rules! quantize_rgba_body {
         dispatch_call!($mode, $observer, masking, use_masking, kmeans_iters);
 
         // Compute OKLab once from RGB channels — shared across masking, histogram, dither, viterbi, joint, k-means
-        let labs = simd::batch_oklab_with_stop($pixels, $stop).at()?;
+        let labs = simd::batch_oklab_with_transform_and_stop($pixels, $transform, $stop).at()?;
 
         let weights = if use_masking {
             masking::compute_masking_weights_from_labs_with_stop(&labs, $width, $height, $stop).at().at_str("compute RGBA masking weights")?
@@ -1078,10 +1094,11 @@ macro_rules! quantize_rgba_body {
                     .at_str("refine alpha palette")?;
                 }
                 check_stop($stop).at_str("after alpha palette refinement")?;
-                palette::Palette::from_centroids_alpha(
+                palette::Palette::from_centroids_alpha_in(
                     centroids,
                     has_transparent,
                     tuning.sort_strategy,
+                    $transform.clone(),
                 )
             } else {
                 let (hist, has_transparent) =
@@ -1115,10 +1132,11 @@ macro_rules! quantize_rgba_body {
                 // Phase boundary: decide cancellation after the k-means refine step.
                 check_stop($stop).at_str("after alpha palette refinement")?;
 
-                palette::Palette::from_centroids_alpha(
+                palette::Palette::from_centroids_alpha_in(
                     centroids,
                     has_transparent,
                     tuning.sort_strategy,
+                    $transform.clone(),
                 )
             };
 
@@ -1218,10 +1236,11 @@ macro_rules! quantize_rgba_body {
                     .at_str("refine RGBA palette")?;
                 }
                 check_stop($stop).at_str("after RGBA palette refinement")?;
-                let mut pal = palette::Palette::from_centroids_sorted(
+                let mut pal = palette::Palette::from_centroids_sorted_in(
                     centroids,
                     has_transparent,
                     tuning.sort_strategy,
+                    $transform.clone(),
                 );
                 pal.build_nn_cache();
                 pal
@@ -1243,13 +1262,14 @@ macro_rules! quantize_rgba_body {
                         .at_str("seed and refine palette")?;
 
                 if kmeans_iters > 0 {
-                    centroids = median_cut::refine_against_pixels_rgba_from_labs(
+                    centroids = median_cut::refine_against_pixels_rgba_from_labs_in(
                         centroids,
                         $pixels,
                         &labs,
                         &weights,
                         kmeans_iters,
                         $config.kmeans_sample_cap,
+                        $transform,
                         $stop,
                     )
                     .at()
@@ -1259,10 +1279,11 @@ macro_rules! quantize_rgba_body {
                 // Phase boundary: decide cancellation after the k-means refine step.
                 check_stop($stop).at_str("after RGBA palette refinement")?;
 
-                let mut pal = palette::Palette::from_centroids_sorted(
+                let mut pal = palette::Palette::from_centroids_sorted_in(
                     centroids,
                     has_transparent,
                     tuning.sort_strategy,
+                    $transform.clone(),
                 );
                 pal.build_nn_cache();
                 pal
@@ -1334,8 +1355,8 @@ macro_rules! quantize_rgba_body {
         };
 
         let measure = |indices: &[u8]| {
-            metric::compute_mpe_rgba_with_stop(
-                $pixels, pal.entries_rgba(), indices, $width, $height, None, $stop,
+            metric::compute_mpe_rgba_with_transform_and_stop(
+                $pixels, pal.entries_rgba(), indices, $width, $height, None, $transform, $stop,
             )
         };
         let mpe_result = if needs_metric {
@@ -1424,6 +1445,12 @@ impl QuantizeResult {
         self.palette.transparent_index()
     }
 
+    /// Canonical RGB color space (`AlphaMode::None`) of the encoded palette bytes.
+    #[must_use]
+    pub fn color_space(&self) -> zenpixels::ColorSpace {
+        self.palette.transform().color_space()
+    }
+
     /// Number of colors in the palette.
     #[must_use]
     pub fn palette_len(&self) -> usize {
@@ -1510,15 +1537,7 @@ impl QuantizeResult {
         height: usize,
         config: &QuantizeConfig,
     ) -> Result<QuantizeResult> {
-        remap_rgb_impl(
-            &self.palette,
-            pixels,
-            width,
-            height,
-            config,
-            None,
-            &enough::Unstoppable,
-        )
+        self.remap_with_stop(pixels, width, height, config, &enough::Unstoppable)
     }
 
     /// Same as [`remap`](Self::remap) but takes a [`stop`](enough::Stop) token,
@@ -1533,6 +1552,10 @@ impl QuantizeResult {
         config: &QuantizeConfig,
         stop: &dyn enough::Stop,
     ) -> Result<QuantizeResult> {
+        if !self.palette.transform().is_srgb() {
+            check_stop(stop)?;
+            return Err(at!(QuantizeError::UnsupportedPixelFormat));
+        }
         remap_rgb_impl(&self.palette, pixels, width, height, config, None, stop)
     }
 
@@ -1573,15 +1596,7 @@ impl QuantizeResult {
         height: usize,
         config: &QuantizeConfig,
     ) -> Result<QuantizeResult> {
-        remap_rgba_impl(
-            &self.palette,
-            pixels,
-            width,
-            height,
-            config,
-            None,
-            &enough::Unstoppable,
-        )
+        self.remap_rgba_with_stop(pixels, width, height, config, &enough::Unstoppable)
     }
 
     /// Same as [`remap_rgba`](Self::remap_rgba) but takes a
@@ -1596,6 +1611,10 @@ impl QuantizeResult {
         config: &QuantizeConfig,
         stop: &dyn enough::Stop,
     ) -> Result<QuantizeResult> {
+        if !self.palette.transform().is_srgb() {
+            check_stop(stop)?;
+            return Err(at!(QuantizeError::UnsupportedPixelFormat));
+        }
         remap_rgba_impl(&self.palette, pixels, width, height, config, None, stop)
     }
 
@@ -1630,6 +1649,9 @@ impl QuantizeResult {
         config: &QuantizeConfig,
         prev_indices: &[u8],
     ) -> Result<QuantizeResult> {
+        if !self.palette.transform().is_srgb() {
+            return Err(at!(QuantizeError::UnsupportedPixelFormat));
+        }
         remap_rgb_impl(
             &self.palette,
             pixels,
@@ -1653,6 +1675,9 @@ impl QuantizeResult {
         config: &QuantizeConfig,
         prev_indices: &[u8],
     ) -> Result<QuantizeResult> {
+        if !self.palette.transform().is_srgb() {
+            return Err(at!(QuantizeError::UnsupportedPixelFormat));
+        }
         remap_rgba_impl(
             &self.palette,
             pixels,
@@ -1779,15 +1804,23 @@ pub fn quantize_with_stop(
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
 ) -> Result<QuantizeResult> {
-    quantize_packed(pixels, width, height, config, stop)
+    quantize_packed(
+        pixels,
+        width,
+        height,
+        config,
+        &color_space::ColorTransform::srgb(),
+        stop,
+    )
 }
 
-quantize_body!(plain,unused,pixels,width,height,config,stop, [
+quantize_body!(plain,unused,pixels,width,height,config,transform,stop, [
 fn quantize_packed(
     pixels: &[crate::packed::Rgb8],
     width: usize,
     height: usize,
     config: &QuantizeConfig,
+    transform: &color_space::ColorTransform,
     stop: &dyn enough::Stop,
 ) -> Result<QuantizeResult>
 ]);
@@ -1807,15 +1840,24 @@ pub fn quantize_with_dispatch(
     stop: &dyn enough::Stop,
 ) -> core::result::Result<(QuantizeResult, EffectiveDispatch), DispatchError> {
     let mut report = dispatch::Capture::default();
-    let result = quantize_impl(pixels, width, height, config, stop, &mut report);
+    let result = quantize_impl(
+        pixels,
+        width,
+        height,
+        config,
+        &color_space::ColorTransform::srgb(),
+        stop,
+        &mut report,
+    );
     report.complete(result)
 }
-quantize_body!(capture,report,pixels,width,height,config,stop, [
+quantize_body!(capture,report,pixels,width,height,config,transform,stop, [
 fn quantize_impl<S: dispatch::Sink>(
     pixels: &[crate::packed::Rgb8],
     width: usize,
     height: usize,
     config: &QuantizeConfig,
+    transform: &color_space::ColorTransform,
     stop: &dyn enough::Stop,
     report: &mut S,
 ) -> Result<QuantizeResult>
@@ -1868,15 +1910,23 @@ pub fn quantize_rgba_with_stop(
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
 ) -> Result<QuantizeResult> {
-    quantize_rgba_packed(pixels, width, height, config, stop)
+    quantize_rgba_packed(
+        pixels,
+        width,
+        height,
+        config,
+        &color_space::ColorTransform::srgb(),
+        stop,
+    )
 }
 
-quantize_rgba_body!(plain,unused,pixels,width,height,config,stop, [
+quantize_rgba_body!(plain,unused,pixels,width,height,config,transform,stop, [
 fn quantize_rgba_packed(
     pixels: &[crate::packed::Rgba8],
     width: usize,
     height: usize,
     config: &QuantizeConfig,
+    transform: &color_space::ColorTransform,
     stop: &dyn enough::Stop,
 ) -> Result<QuantizeResult>
 ]);
@@ -1896,15 +1946,24 @@ pub fn quantize_rgba_with_dispatch(
     stop: &dyn enough::Stop,
 ) -> core::result::Result<(QuantizeResult, EffectiveDispatch), DispatchError> {
     let mut report = dispatch::Capture::default();
-    let result = quantize_rgba_impl(pixels, width, height, config, stop, &mut report);
+    let result = quantize_rgba_impl(
+        pixels,
+        width,
+        height,
+        config,
+        &color_space::ColorTransform::srgb(),
+        stop,
+        &mut report,
+    );
     report.complete(result)
 }
-quantize_rgba_body!(capture,report,pixels,width,height,config,stop, [
+quantize_rgba_body!(capture,report,pixels,width,height,config,transform,stop, [
 fn quantize_rgba_impl<S: dispatch::Sink>(
     pixels: &[crate::packed::Rgba8],
     width: usize,
     height: usize,
     config: &QuantizeConfig,
+    transform: &color_space::ColorTransform,
     stop: &dyn enough::Stop,
     report: &mut S,
 ) -> Result<QuantizeResult>
@@ -1952,12 +2011,13 @@ pub fn build_palette_with_stop(
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
 ) -> Result<QuantizeResult> {
-    build_palette_core(frames, config, stop)
+    build_palette_core(frames, config, &color_space::ColorTransform::srgb(), stop)
 }
 
 fn build_palette_core(
     frames: &[impl Raster<crate::packed::Rgb8>],
     config: &QuantizeConfig,
+    transform: &color_space::ColorTransform,
     stop: &dyn enough::Stop,
 ) -> Result<QuantizeResult> {
     let total = validate_palette_frames(frames, config)
@@ -1970,9 +2030,13 @@ fn build_palette_core(
     // Fast path: all frames combined have ≤max_colors unique colors
     let all_exact = detect_exact_palette_multi_rgb(frames, max_colors, stop).at()?;
     if let Some(exact_colors) = all_exact {
-        let centroids = simd::batch_srgb_to_oklab_vec(&exact_colors);
-        let mut pal =
-            palette::Palette::from_centroids_sorted(centroids, false, tuning.sort_strategy);
+        let centroids = simd::batch_oklab_with_transform(&exact_colors, transform);
+        let mut pal = palette::Palette::from_centroids_sorted_in(
+            centroids,
+            false,
+            tuning.sort_strategy,
+            transform.clone(),
+        );
         pal.build_nn_cache();
         return Ok(QuantizeResult {
             palette: pal,
@@ -1994,7 +2058,7 @@ fn build_palette_core(
     let mut merged_hist: Vec<(oklab::OKLab, f32)> = Vec::new();
     let retained = if kmeans_iters > 0 { total } else { 0 };
     let mut all_pixels = Vec::with_capacity(if quality_first { 0 } else { retained });
-    let mut all_labs = Vec::with_capacity(if quality_first { retained } else { 0 });
+    let mut all_labs = Vec::with_capacity(retained);
     let mut all_weights = Vec::with_capacity(retained);
 
     for frame in frames {
@@ -2009,7 +2073,7 @@ fn build_palette_core(
         let w = frame.width();
         let h = frame.height();
 
-        let labs = simd::batch_oklab_with_stop(pixels, stop).at()?;
+        let labs = simd::batch_oklab_with_transform_and_stop(pixels, transform, stop).at()?;
         let weights = if use_masking {
             let aq =
                 masking::compute_masking_weights_from_labs_with_stop(&labs, w, h, stop).at()?;
@@ -2028,9 +2092,7 @@ fn build_palette_core(
         merged_hist.extend_from_slice(&hist);
 
         if kmeans_iters > 0 {
-            if quality_first {
-                append_samples(&mut all_labs, &labs, stop).at()?;
-            }
+            append_samples(&mut all_labs, &labs, stop).at()?;
             append_samples(&mut all_weights, &weights, stop).at()?;
         }
     }
@@ -2049,26 +2111,38 @@ fn build_palette_core(
             )
             .at()?;
         }
-        palette::Palette::from_centroids_sorted(centroids, false, tuning.sort_strategy)
+        palette::Palette::from_centroids_sorted_in(
+            centroids,
+            false,
+            tuning.sort_strategy,
+            transform.clone(),
+        )
     } else {
         // Farthest-point seeding on merged histogram
         let mut centroids =
             median_cut::farthest_point_quantize(merged_hist, max_colors, stop).at()?;
 
-        // K-means refinement against all pixels (internally subsampled)
+        // K-means refinement against all pixels (reusing precomputed OKLab)
         if kmeans_iters > 0 {
-            centroids = median_cut::refine_against_pixels(
+            centroids = median_cut::refine_against_pixels_from_labs_in(
                 centroids,
                 &all_pixels,
+                &all_labs,
                 &all_weights,
                 kmeans_iters,
                 config.kmeans_sample_cap,
+                transform,
                 stop,
             )
             .at()?;
         }
 
-        palette::Palette::from_centroids_sorted(centroids, false, tuning.sort_strategy)
+        palette::Palette::from_centroids_sorted_in(
+            centroids,
+            false,
+            tuning.sort_strategy,
+            transform.clone(),
+        )
     };
     pal.build_nn_cache();
 
@@ -2129,12 +2203,13 @@ pub fn build_palette_rgba_with_stop(
     config: &QuantizeConfig,
     stop: &dyn enough::Stop,
 ) -> Result<QuantizeResult> {
-    build_palette_rgba_core(frames, config, stop)
+    build_palette_rgba_core(frames, config, &color_space::ColorTransform::srgb(), stop)
 }
 
 fn build_palette_rgba_core(
     frames: &[impl Raster<crate::packed::Rgba8>],
     config: &QuantizeConfig,
+    transform: &color_space::ColorTransform,
     stop: &dyn enough::Stop,
 ) -> Result<QuantizeResult> {
     let total = validate_palette_frames(frames, config)
@@ -2152,16 +2227,17 @@ fn build_palette_rgba_core(
                 .iter()
                 .map(|c| crate::packed::Rgb8::new(c.r, c.g, c.b))
                 .collect();
-            let labs = simd::batch_srgb_to_oklab_vec(&rgb_colors);
+            let labs = simd::batch_oklab_with_transform(&rgb_colors, transform);
             let centroids: Vec<oklab::OKLabA> = labs
                 .into_iter()
                 .zip(exact_colors.iter())
                 .map(|(lab, c)| lab.with_alpha(c.a as f32 / 255.0))
                 .collect();
-            let mut pal = palette::Palette::from_centroids_alpha(
+            let mut pal = palette::Palette::from_centroids_alpha_in(
                 centroids,
                 has_transparent,
                 tuning.sort_strategy,
+                transform.clone(),
             );
             pal.build_nn_cache();
             return Ok(QuantizeResult {
@@ -2174,11 +2250,12 @@ fn build_palette_rgba_core(
                 .iter()
                 .map(|c| crate::packed::Rgb8::new(c.r, c.g, c.b))
                 .collect();
-            let centroids = simd::batch_srgb_to_oklab_vec(&rgb_colors);
-            let mut pal = palette::Palette::from_centroids_sorted(
+            let centroids = simd::batch_oklab_with_transform(&rgb_colors, transform);
+            let mut pal = palette::Palette::from_centroids_sorted_in(
                 centroids,
                 has_transparent,
                 tuning.sort_strategy,
+                transform.clone(),
             );
             pal.build_nn_cache();
             return Ok(QuantizeResult {
@@ -2211,7 +2288,7 @@ fn build_palette_rgba_core(
         let w = frame.width();
         let h = frame.height();
 
-        let labs = simd::batch_oklab_with_stop(pixels, stop).at()?;
+        let labs = simd::batch_oklab_with_transform_and_stop(pixels, transform, stop).at()?;
         let weights = if use_masking {
             let aq =
                 masking::compute_masking_weights_from_labs_with_stop(&labs, w, h, stop).at()?;
@@ -2262,10 +2339,11 @@ fn build_palette_rgba_core(
             }
         }
 
-        let mut p = palette::Palette::from_centroids_alpha(
+        let mut p = palette::Palette::from_centroids_alpha_in(
             centroids,
             has_transparent,
             tuning.sort_strategy,
+            transform.clone(),
         );
         p.build_nn_cache();
         p
@@ -2300,32 +2378,35 @@ fn build_palette_rgba_core(
                 )
                 .at()?;
             }
-            palette::Palette::from_centroids_sorted(
+            palette::Palette::from_centroids_sorted_in(
                 centroids,
                 has_transparent,
                 tuning.sort_strategy,
+                transform.clone(),
             )
         } else {
             let mut centroids =
                 median_cut::farthest_point_quantize(merged_hist, opaque_colors, stop).at()?;
 
             if kmeans_iters > 0 {
-                centroids = median_cut::refine_against_pixels_rgba_from_labs(
+                centroids = median_cut::refine_against_pixels_rgba_from_labs_in(
                     centroids,
                     &all_pixels,
                     &all_labs,
                     &all_weights,
                     kmeans_iters,
                     config.kmeans_sample_cap,
+                    transform,
                     stop,
                 )
                 .at()?;
             }
 
-            palette::Palette::from_centroids_sorted(
+            palette::Palette::from_centroids_sorted_in(
                 centroids,
                 has_transparent,
                 tuning.sort_strategy,
+                transform.clone(),
             )
         };
         p.build_nn_cache();
@@ -2489,7 +2570,7 @@ fn remap_rgb_impl(
     };
 
     // Compute OKLab once — shared across masking, dither, viterbi
-    let labs = simd::batch_oklab_with_stop(pixels, stop).at()?;
+    let labs = simd::batch_oklab_with_transform_and_stop(pixels, pal.transform(), stop).at()?;
 
     let need_weights = !(quality_first
         && !needs_metric
@@ -2549,16 +2630,50 @@ fn remap_rgb_impl(
 
     // Compute MPE quality metric if requested
     let mpe_result = if needs_metric {
-        let w = if use_masking {
-            Some(&weights[..])
-        } else {
-            None
-        };
-        Some(
-            metric::compute_mpe_with_stop(pixels, pal.entries(), &indices, width, height, w, stop)
+        #[cfg(feature = "color-spaces")]
+        let non_srgb = !pal.transform().is_srgb();
+        #[cfg(not(feature = "color-spaces"))]
+        let non_srgb = false;
+
+        if non_srgb {
+            let mpe_weights;
+            let w_slice: &[f32] = if use_masking {
+                &weights
+            } else {
+                mpe_weights = masking::compute_masking_weights_from_labs_with_stop(
+                    &labs, width, height, stop,
+                )
+                .at()?;
+                &mpe_weights
+            };
+            Some(
+                metric::compute_rgb_from_labs(
+                    &labs,
+                    pal.entries_oklab(),
+                    &indices,
+                    width,
+                    height,
+                    w_slice,
+                    stop,
+                )
                 .at()
                 .at_str("measure RGB remap quality")?,
-        )
+            )
+        } else {
+            Some(
+                metric::compute_mpe_with_stop(
+                    pixels,
+                    pal.entries(),
+                    &indices,
+                    width,
+                    height,
+                    if use_masking { Some(&weights) } else { None },
+                    stop,
+                )
+                .at()
+                .at_str("measure RGB remap quality")?,
+            )
+        }
     } else {
         None
     };
@@ -2651,7 +2766,7 @@ fn remap_rgba_impl(
     };
 
     // Compute OKLab once from RGB channels — shared across masking, dither, viterbi
-    let labs = simd::batch_oklab_with_stop(pixels, stop).at()?;
+    let labs = simd::batch_oklab_with_transform_and_stop(pixels, pal.transform(), stop).at()?;
 
     let need_weights = !(quality_first
         && !needs_metric
@@ -2721,13 +2836,14 @@ fn remap_rgba_impl(
     // Compute MPE quality metric if requested
     let mpe_result = if needs_metric {
         Some(
-            metric::compute_mpe_rgba_with_stop(
+            metric::compute_mpe_rgba_with_transform_and_stop(
                 pixels,
                 pal.entries_rgba(),
                 &indices,
                 width,
                 height,
                 None,
+                pal.transform(),
                 stop,
             )
             .at()

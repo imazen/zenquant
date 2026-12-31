@@ -22,6 +22,14 @@ const OKLAB_ROOT: CbrtfOptions = CbrtfOptions::new()
     .assume_in_bounds()
     .caller();
 
+#[cfg(feature = "color-spaces")]
+const OKLAB_ROOT_GENERAL: CbrtfOptions = CbrtfOptions::new()
+    .domain(magemath::cbrtf::CbrtfDomain::Bounded)
+    .midp()
+    .admit_subnormals()
+    .assume_in_bounds()
+    .caller();
+
 #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
 fn relaxed_madd_fuses(token: archmage::Wasm128Token) -> bool {
     use archmage::{SimdToken, Wasm128RelaxedToken};
@@ -110,17 +118,13 @@ impl LabSlot for OKLab {
 ///
 /// Uses batches of eight lanes, including the padded tail, with one rounding
 /// per multiply-add on every backend.
+#[cfg(any(test, all(feature = "_dev", feature = "rgb-interop")))]
 pub(crate) fn batch_srgb_to_oklab(pixels: &[crate::packed::Rgb8], out: &mut [[f32; 3]]) {
     assert_eq!(pixels.len(), out.len());
     incant!(
         batch_srgb_to_oklab_dispatch(pixels, out),
         [v3, neon, wasm128, scalar]
     );
-}
-
-/// Batch conversion for the fast dither path shares the same OKLab kernel.
-pub(crate) fn batch_srgb_to_oklab_fast(pixels: &[crate::packed::Rgb8], out: &mut [[f32; 3]]) {
-    batch_srgb_to_oklab(pixels, out);
 }
 
 /// Convert a slice of sRGB pixels directly to a `Vec<OKLab>` without an
@@ -160,14 +164,219 @@ pub(crate) fn batch_oklab_with_stop<P: SrgbPixel>(
     Ok(labs)
 }
 
-/// Convert a slice of sRGB RGBA pixels to `[L, a, b]` triples without an
-/// intermediate `Vec<RGB<u8>>`.
-pub(crate) fn batch_srgb_rgba_to_oklab(pixels: &[crate::packed::Rgba8], out: &mut [[f32; 3]]) {
-    assert_eq!(pixels.len(), out.len());
+/// Convert RGB/RGBA pixels to OKLab using the given [`ColorTransform`], polling
+/// `stop` every `CANCEL_STRIDE` pixels.
+pub(crate) fn batch_oklab_with_transform_and_stop<P: SrgbPixel>(
+    pixels: &[P],
+    transform: &crate::color_space::ColorTransform,
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<OKLab>> {
+    #[cfg(feature = "color-spaces")]
+    if let Some((lut, m1)) = transform.custom_forward() {
+        use crate::CANCEL_STRIDE;
+        if pixels.len() <= CANCEL_STRIDE || stop.live().is_none() {
+            let mut out = vec![OKLab::new(0.0, 0.0, 0.0); pixels.len()];
+            incant!(
+                batch_custom_to_oklab_dispatch(pixels, lut, m1, &mut out),
+                [v3, neon, wasm128, scalar]
+            );
+            return Ok(out);
+        }
+        let mut labs = Vec::with_capacity(pixels.len());
+        for chunk in pixels.chunks(CANCEL_STRIDE) {
+            crate::error::check_stop(stop)?;
+            let start = labs.len();
+            labs.resize(start + chunk.len(), OKLab::new(0.0, 0.0, 0.0));
+            let out = &mut labs[start..];
+            incant!(
+                batch_custom_to_oklab_dispatch(chunk, lut, m1, out),
+                [v3, neon, wasm128, scalar]
+            );
+        }
+        return Ok(labs);
+    }
+    let _ = transform;
+    batch_oklab_with_stop(pixels, stop)
+}
+
+/// Uninterrupted batch conversion with a [`ColorTransform`] (for 4096-entry caches).
+pub(crate) fn batch_oklab_with_transform<P: SrgbPixel>(
+    pixels: &[P],
+    transform: &crate::color_space::ColorTransform,
+) -> Vec<OKLab> {
+    #[cfg(feature = "color-spaces")]
+    if let Some((lut, m1)) = transform.custom_forward() {
+        let mut out = vec![OKLab::new(0.0, 0.0, 0.0); pixels.len()];
+        incant!(
+            batch_custom_to_oklab_dispatch(pixels, lut, m1, &mut out),
+            [v3, neon, wasm128, scalar]
+        );
+        return out;
+    }
+    let _ = transform;
+    batch_srgb_to_oklab_vec(pixels)
+}
+
+/// Convert a slice of RGB or RGBA pixels into `[L, a, b]` triples using a [`ColorTransform`].
+pub(crate) fn batch_oklab_with_transform_slice<P: SrgbPixel>(
+    pixels: &[P],
+    transform: &crate::color_space::ColorTransform,
+    out: &mut [[f32; 3]],
+) {
+    debug_assert_eq!(pixels.len(), out.len());
+    #[cfg(feature = "color-spaces")]
+    if let Some((lut, m1)) = transform.custom_forward() {
+        incant!(
+            batch_custom_to_oklab_dispatch(pixels, lut, m1, out),
+            [v3, neon, wasm128, scalar]
+        );
+        return;
+    }
+    let _ = transform;
     incant!(
         batch_srgb_to_oklab_dispatch(pixels, out),
         [v3, neon, wasm128, scalar]
     );
+}
+
+#[cfg(all(feature = "color-spaces", target_arch = "x86_64"))]
+#[archmage::arcane]
+fn batch_custom_to_oklab_dispatch_v3<P: SrgbPixel, O: LabSlot>(
+    token: archmage::X64V3Token,
+    pixels: &[P],
+    lut: &[f32; 256],
+    m1: &[[f32; 3]; 3],
+    out: &mut [O],
+) {
+    batch_custom_to_oklab_generic::<_, P, O, false>(token, pixels, lut, m1, out);
+}
+
+#[cfg(all(feature = "color-spaces", target_arch = "aarch64"))]
+#[archmage::arcane]
+fn batch_custom_to_oklab_dispatch_neon<P: SrgbPixel, O: LabSlot>(
+    token: archmage::NeonToken,
+    pixels: &[P],
+    lut: &[f32; 256],
+    m1: &[[f32; 3]; 3],
+    out: &mut [O],
+) {
+    batch_custom_to_oklab_generic::<_, P, O, false>(token, pixels, lut, m1, out);
+}
+
+#[cfg(all(feature = "color-spaces", target_arch = "wasm32"))]
+#[archmage::arcane]
+fn batch_custom_to_oklab_dispatch_wasm128<P: SrgbPixel, O: LabSlot>(
+    token: archmage::Wasm128Token,
+    pixels: &[P],
+    lut: &[f32; 256],
+    m1: &[[f32; 3]; 3],
+    out: &mut [O],
+) {
+    #[cfg(target_feature = "relaxed-simd")]
+    {
+        if relaxed_madd_fuses(token) {
+            batch_custom_to_oklab_generic::<_, P, O, true>(token, pixels, lut, m1, out);
+        } else {
+            batch_custom_to_oklab_dispatch_scalar(archmage::ScalarToken, pixels, lut, m1, out);
+        }
+    }
+    #[cfg(not(target_feature = "relaxed-simd"))]
+    batch_custom_to_oklab_generic::<_, P, O, false>(token, pixels, lut, m1, out);
+}
+
+#[cfg(feature = "color-spaces")]
+fn batch_custom_to_oklab_dispatch_scalar<P: SrgbPixel, O: LabSlot>(
+    token: archmage::ScalarToken,
+    pixels: &[P],
+    lut: &[f32; 256],
+    m1: &[[f32; 3]; 3],
+    out: &mut [O],
+) {
+    batch_custom_to_oklab_generic::<_, P, O, false>(token, pixels, lut, m1, out);
+}
+
+#[cfg(feature = "color-spaces")]
+#[inline(always)]
+#[allow(clippy::excessive_precision)]
+fn batch_custom_to_oklab_generic<
+    T: F32x8Convert,
+    P: SrgbPixel,
+    O: LabSlot,
+    const RELAXED_FUSES: bool,
+>(
+    token: T,
+    pixels: &[P],
+    lut: &[f32; 256],
+    m1: &[[f32; 3]; 3],
+    out: &mut [O],
+) {
+    let dot = |x, y, z, a, b, c| {
+        fused_madd::<_, RELAXED_FUSES>(
+            f32x8::splat_t(token, a),
+            x,
+            fused_madd::<_, RELAXED_FUSES>(
+                f32x8::splat_t(token, b),
+                y,
+                f32x8::splat_t(token, c) * z,
+            ),
+        )
+    };
+    let cube_root = |value: f32x8<T>| {
+        #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+        if RELAXED_FUSES {
+            return value.cbrt::<{ OKLAB_ROOT_GENERAL.backend_dependent().bits() }>();
+        }
+        value.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>()
+    };
+    let m2 = zenpixels_convert::oklab::OKLAB_FROM_LMS_CBRT.rows();
+
+    let eval8 = |lin_r: [f32; 8], lin_g: [f32; 8], lin_b: [f32; 8]| {
+        let r = f32x8::from_array_t(token, lin_r);
+        let g = f32x8::from_array_t(token, lin_g);
+        let b = f32x8::from_array_t(token, lin_b);
+        let l = cube_root(dot(r, g, b, m1[0][0], m1[0][1], m1[0][2]));
+        let m = cube_root(dot(r, g, b, m1[1][0], m1[1][1], m1[1][2]));
+        let s = cube_root(dot(r, g, b, m1[2][0], m1[2][1], m1[2][2]));
+        let ok_l = dot(l, m, s, m2[0][0], m2[0][1], m2[0][2]);
+        let ok_a = dot(l, m, s, m2[1][0], m2[1][1], m2[1][2]);
+        let ok_b = dot(l, m, s, m2[2][0], m2[2][1], m2[2][2]);
+        (ok_l.to_array(), ok_a.to_array(), ok_b.to_array())
+    };
+
+    let chunks = pixels.len() / 8;
+    let remainder = pixels.len() % 8;
+    for c in 0..chunks {
+        let base = c * 8;
+        let mut lin_r = [0.0f32; 8];
+        let mut lin_g = [0.0f32; 8];
+        let mut lin_b = [0.0f32; 8];
+        for i in 0..8 {
+            let (r, g, b) = pixels[base + i].rgb();
+            lin_r[i] = lut[r as usize];
+            lin_g[i] = lut[g as usize];
+            lin_b[i] = lut[b as usize];
+        }
+        let (l_out, a_out, b_out) = eval8(lin_r, lin_g, lin_b);
+        for i in 0..8 {
+            out[base + i] = O::from_lab(l_out[i], a_out[i], b_out[i]);
+        }
+    }
+    if remainder > 0 {
+        let base = chunks * 8;
+        let mut lin_r = [0.0f32; 8];
+        let mut lin_g = [0.0f32; 8];
+        let mut lin_b = [0.0f32; 8];
+        for i in 0..remainder {
+            let (r, g, b) = pixels[base + i].rgb();
+            lin_r[i] = lut[r as usize];
+            lin_g[i] = lut[g as usize];
+            lin_b[i] = lut[b as usize];
+        }
+        let (l_out, a_out, b_out) = eval8(lin_r, lin_g, lin_b);
+        for i in 0..remainder {
+            out[base + i] = O::from_lab(l_out[i], a_out[i], b_out[i]);
+        }
+    }
 }
 
 // --- Platform-specific entry points ---

@@ -525,6 +525,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "garb"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ce29d5e0ef3d0073d8925ac410f010313e7a402436b0cbbf7e42eec95f751c1"
+dependencies = [
+ "archmage",
+]
+
+[[package]]
 name = "gif"
 version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1819,7 +1828,7 @@ checksum = "95ee7e85b931bb9930b5ba8e65c240127813410e4af5eeb285f8a651152d674e"
 dependencies = [
  "bytemuck",
  "enough",
- "garb",
+ "garb 0.2.8",
  "gif",
  "linear-srgb 0.6.12",
  "quantizr",
@@ -1828,6 +1837,16 @@ dependencies = [
  "whereat",
  "zenpixels 0.2.16",
  "zenquant 0.1.3",
+]
+
+[[package]]
+name = "zenhash"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7bea930ffe448288370027407f7e996a9c478c7101b6b802f7c72bc5761b2902"
+dependencies = [
+ "archmage",
+ "whereat",
 ]
 
 [[package]]
@@ -1850,6 +1869,7 @@ checksum = "5f655a3e7017a7ea205a3cf821c94273d81b5297b41c7ebfb7541e29aa800f6e"
 dependencies = [
  "bytemuck",
  "whereat",
+ "zenhash",
 ]
 
 [[package]]
@@ -1860,7 +1880,7 @@ checksum = "cf516a64a98f08fa2aa19e86f1389e49894f750441044d65369687cf88a1b8dd"
 dependencies = [
  "archmage",
  "bytemuck",
- "garb",
+ "garb 0.2.8",
  "libm",
  "linear-srgb 0.6.12",
  "lz4_flex",
@@ -1870,6 +1890,26 @@ dependencies = [
  "rgb",
  "whereat",
  "zenpixels 0.2.16",
+]
+
+[[package]]
+name = "zenpixels-convert"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9826ecf998abea685c9a6a7d75eb25d23704bbc54ea6ca7745c7239569ece06f"
+dependencies = [
+ "archmage",
+ "bytemuck",
+ "enough",
+ "garb 0.3.0",
+ "how-far",
+ "libm",
+ "linear-srgb 0.7.1",
+ "magemath",
+ "magetypes",
+ "once_cell",
+ "whereat",
+ "zenpixels 0.6.0",
 ]
 
 [[package]]
@@ -1892,7 +1932,7 @@ dependencies = [
  "zencodec",
  "zenflate",
  "zenpixels 0.2.16",
- "zenpixels-convert",
+ "zenpixels-convert 0.2.16",
 ]
 
 [[package]]
@@ -1943,6 +1983,7 @@ dependencies = [
  "zenbench",
  "zengif",
  "zenpixels 0.6.0",
+ "zenpixels-convert 0.6.2",
  "zenpng",
  "zensim",
  "zenwebp",
@@ -1974,7 +2015,7 @@ dependencies = [
  "bytemuck",
  "byteorder-lite",
  "enough",
- "garb",
+ "garb 0.2.8",
  "hashbrown 0.16.1",
  "libm",
  "linear-srgb 0.6.12",

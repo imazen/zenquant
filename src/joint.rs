@@ -178,7 +178,7 @@ struct Candidates {
 fn build_candidates_rgba_alpha_tier(
     token: Token,
     pixel_oklab: &[OKLab],
-    rgba: &[rgb::RGBA<u8>],
+    rgba: &[crate::packed::Rgba8],
     weights: &[f32],
     pal_alpha: &crate::simd::PaletteSimdAlpha,
     initial_indices: &[u8],
@@ -247,7 +247,7 @@ fn build_candidates_rgba_alpha_tier(
 /// Returns a cancellation error if the stop fires during candidate construction.
 fn build_candidates(
     pixel_oklab: &[OKLab],
-    pixels_rgba: Option<&[rgb::RGBA<u8>]>,
+    pixels_rgba: Option<&[crate::packed::Rgba8]>,
     weights: &[f32],
     palette: &Palette,
     initial_indices: &[u8],
@@ -765,7 +765,7 @@ pub(crate) fn optimize_rgb_with_labs(
 /// Joint deflate+quantization optimization for RGBA with pre-computed OKLab.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn optimize_rgba_with_labs(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     pixel_oklab: &[OKLab],
     width: usize,
     height: usize,
@@ -804,7 +804,7 @@ pub(crate) fn optimize_rgba_with_labs(
 #[allow(clippy::too_many_arguments)]
 fn optimize_inner(
     pixel_oklab: &[OKLab],
-    pixels_rgba: Option<&[rgb::RGBA<u8>]>,
+    pixels_rgba: Option<&[crate::packed::Rgba8]>,
     width: usize,
     height: usize,
     weights: &[f32],

@@ -184,6 +184,17 @@ impl TemporalRemapper {
         self.palette.transparent_index()
     }
 
+    /// Canonical RGB color space (`AlphaMode::None`) of the shared palette bytes.
+    #[must_use]
+    pub fn color_space(&self) -> zenpixels::ColorSpace {
+        self.palette.transform().color_space()
+    }
+
+    #[inline]
+    pub(crate) fn palette_transform(&self) -> &crate::color_space::ColorTransform {
+        self.palette.transform()
+    }
+
     /// Remap the next RGB frame against the shared palette with temporal locking.
     #[cfg(feature = "rgb-interop")]
     pub fn remap(
@@ -206,6 +217,10 @@ impl TemporalRemapper {
         height: usize,
         stop: &dyn enough::Stop,
     ) -> Result<Vec<u8>> {
+        if !self.palette.transform().is_srgb() {
+            check_stop(stop)?;
+            return Err(at!(QuantizeError::UnsupportedPixelFormat));
+        }
         self.remap_packed(pixels, width, height, stop)
     }
 
@@ -226,7 +241,9 @@ impl TemporalRemapper {
             return Err(at!(QuantizeError::NoVisibleColors));
         }
 
-        let labs = simd::batch_oklab_with_stop(pixels, stop).at()?;
+        let labs =
+            simd::batch_oklab_with_transform_and_stop(pixels, self.palette.transform(), stop)
+                .at()?;
         check_stop(stop)?;
 
         let use_masking = matches!(
@@ -353,6 +370,10 @@ impl TemporalRemapper {
         height: usize,
         stop: &dyn enough::Stop,
     ) -> Result<Vec<u8>> {
+        if !self.palette.transform().is_srgb() {
+            check_stop(stop)?;
+            return Err(at!(QuantizeError::UnsupportedPixelFormat));
+        }
         self.remap_rgba_packed(pixels, width, height, stop)
     }
 
@@ -381,7 +402,9 @@ impl TemporalRemapper {
             }
         }
 
-        let labs = simd::batch_oklab_with_stop(pixels, stop).at()?;
+        let labs =
+            simd::batch_oklab_with_transform_and_stop(pixels, self.palette.transform(), stop)
+                .at()?;
         check_stop(stop)?;
 
         let use_masking = matches!(

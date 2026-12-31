@@ -355,6 +355,7 @@ pub fn compute_mpe_rgba(
     .expect("Unstoppable cannot cancel")
 }
 
+#[cfg(any(test, feature = "rgb-interop"))]
 pub(crate) fn compute_mpe_rgba_with_stop(
     pixels: &[crate::packed::Rgba8],
     palette: &[[u8; 4]],
@@ -362,6 +363,29 @@ pub(crate) fn compute_mpe_rgba_with_stop(
     width: usize,
     height: usize,
     weights: Option<&[f32]>,
+    stop: &dyn enough::Stop,
+) -> crate::Result<MpeResult> {
+    compute_mpe_rgba_with_transform_and_stop(
+        pixels,
+        palette,
+        indices,
+        width,
+        height,
+        weights,
+        &crate::color_space::ColorTransform::srgb(),
+        stop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_mpe_rgba_with_transform_and_stop(
+    pixels: &[crate::packed::Rgba8],
+    palette: &[[u8; 4]],
+    indices: &[u8],
+    width: usize,
+    height: usize,
+    weights: Option<&[f32]>,
+    transform: &crate::color_space::ColorTransform,
     stop: &dyn enough::Stop,
 ) -> crate::Result<MpeResult> {
     let expected = match width.checked_mul(height) {
@@ -393,10 +417,10 @@ pub(crate) fn compute_mpe_rgba_with_stop(
 
         // Composite both original and quantized against checkerboard
         let bg = checkerboard_color(x, y);
-        let orig = composite_over_bg(pixel.r, pixel.g, pixel.b, pixel.a, bg);
+        let orig = composite_over_bg(pixel.r, pixel.g, pixel.b, pixel.a, bg, transform);
         let pi = (idx as usize).min(pal_last);
         let p = palette[pi];
-        let quant = composite_over_bg(p[0], p[1], p[2], p[3], bg);
+        let quant = composite_over_bg(p[0], p[1], p[2], p[3], bg, transform);
 
         let w = weights.map_or(default_weight, |ws| ws[i]);
         acc.accumulate(i, orig, quant, w);
@@ -426,7 +450,14 @@ fn checkerboard_color(x: usize, y: usize) -> u8 {
 ///
 /// Returns the composited color in OKLab space.
 #[inline]
-fn composite_over_bg(r: u8, g: u8, b: u8, a: u8, bg: u8) -> OKLab {
+fn composite_over_bg(
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+    bg: u8,
+    transform: &crate::color_space::ColorTransform,
+) -> OKLab {
     let alpha = a as f32 / 255.0;
     let inv_alpha = 1.0 - alpha;
     let bg_f = bg as f32;
@@ -441,7 +472,7 @@ fn composite_over_bg(r: u8, g: u8, b: u8, a: u8, bg: u8) -> OKLab {
         .round()
         .clamp(0.0, 255.0) as u8;
 
-    srgb_to_oklab(cr, cg, cb)
+    transform.rgb8_to_oklab(cr, cg, cb)
 }
 
 /// Minkowski-8 pooling: `(mean(x⁸))^(1/8)`.

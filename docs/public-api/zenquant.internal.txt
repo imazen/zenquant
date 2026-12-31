@@ -12,28 +12,29 @@
 #   pub modules                                19
 #   pub types (struct/enum/trait/alias)        24
 #   pub consts/statics                          3
-#   free functions                             77
+#   free functions                             75
 #   inherent methods                           65
 #   struct fields                              56
 #   enum variants                              34
 #   re-exports                                  2
 #   trait roster entries (type × trait)        59
-#   auto-trait-complete types                  11
+#   auto-trait-complete types                   6
+#   auto-trait exceptions                       5
 #
 # per-module pub lines:
 #   (root)                           29
-#   _dev                             95
+#   _dev                             94
 #   _internals                       25
 #   dither                           26
 #   histogram                        15
 #   masking                           6
-#   median_cut                        9
+#   median_cut                        8
 #   metric                           17
 #   oklab                            17
 #   palette                          27
 #   remap                            14
 
-## items (226 lines)
+## items (225 lines)
 
 pub const fn oklab::OKLab::new(f32, f32, f32) -> Self
 pub const fn oklab::OKLab::with_alpha(self, f32) -> oklab::OKLabA
@@ -83,7 +84,6 @@ pub fn masking::compute_masking_weights_rgba_with_stop(&[rgb::RGBA8], usize, usi
 pub fn masking::compute_masking_weights_with_stop(&[rgb::RGB8], usize, usize, &dyn enough::Stop) -> error::Result<alloc::vec::Vec<f32>> [also: _dev::masking]
 pub fn median_cut::farthest_point_quantize(alloc::vec::Vec<(oklab::OKLab, f32)>, usize, &dyn enough::Stop) -> error::Result<alloc::vec::Vec<oklab::OKLab>> [also: _dev::median_cut]
 pub fn median_cut::farthest_point_seed(&[(oklab::OKLab, f32)], usize, &dyn enough::Stop) -> error::Result<alloc::vec::Vec<oklab::OKLab>> [also: _dev::median_cut]
-pub fn median_cut::refine_against_pixels(alloc::vec::Vec<oklab::OKLab>, &[rgb::RGB8], &[f32], usize, usize, &dyn enough::Stop) -> error::Result<alloc::vec::Vec<oklab::OKLab>> [also: _dev::median_cut]
 pub fn median_cut::refine_against_pixels_alpha(alloc::vec::Vec<oklab::OKLabA>, &[rgb::RGBA8], &[f32], usize, usize, &dyn enough::Stop) -> error::Result<alloc::vec::Vec<oklab::OKLabA>> [also: _dev::median_cut]
 pub fn median_cut::refine_against_pixels_from_labs(alloc::vec::Vec<oklab::OKLab>, &[rgb::RGB8], &[oklab::OKLab], &[f32], usize, usize, &dyn enough::Stop) -> error::Result<alloc::vec::Vec<oklab::OKLab>> [also: _dev::median_cut]
 pub fn median_cut::refine_against_pixels_rgba(alloc::vec::Vec<oklab::OKLab>, &[rgb::RGBA8], &[f32], usize, usize, &dyn enough::Stop) -> error::Result<alloc::vec::Vec<oklab::OKLab>> [also: _dev::median_cut]
@@ -281,4 +281,9 @@ remap::RunPriority: Clone, Copy, Debug, Forget, Move, PartialEq, TrivialClone
 
 ## auto traits
 
-11 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+6 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+_dev::kernels::Pal: !Freeze !Send !Sync !Unpin !UnwindSafe
+dither::DitherParams<'a>: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+metric::MpeAccumulator: !Freeze !Send !Sync !Unpin !UnwindSafe
+metric::MpeResult: !Freeze !Send !Sync !Unpin !UnwindSafe
+palette::Palette: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe

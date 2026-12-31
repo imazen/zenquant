@@ -262,7 +262,7 @@ fn viterbi_scanline_with_labs_simd<T: magetypes::simd::backends::F32x8Convert, P
 #[inline(always)]
 fn viterbi_scanline_rgba_alpha_with_labs_simd<T: magetypes::simd::backends::F32x8Convert>(
     token: T,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     weights: &[f32],
     pal_alpha: &crate::simd::PaletteSimdAlpha,
@@ -933,9 +933,9 @@ mod tests {
         let width = 8;
         // Row: 2 semi-transparent pixels followed by 6 opaque pixels whose RGB
         // matches the semi-transparent entry closer than the opaque entry.
-        let mut pixels = vec![rgb::RGBA::new(121, 121, 121, 255); width];
-        pixels[0] = rgb::RGBA::new(120, 120, 120, 128);
-        pixels[1] = rgb::RGBA::new(120, 120, 120, 128);
+        let mut pixels = vec![crate::packed::Rgba8::new(121, 121, 121, 255); width];
+        pixels[0] = crate::packed::Rgba8::new(120, 120, 120, 128);
+        pixels[1] = crate::packed::Rgba8::new(120, 120, 120, 128);
         let labs: Vec<OKLab> = pixels
             .iter()
             .map(|p| srgb_to_oklab(p.r, p.g, p.b))
@@ -1015,9 +1015,9 @@ mod tests {
             .expect("opaque entry") as u8;
 
         let pixels = vec![
-            rgb::RGBA::new(180, 90, 40, 255),
-            rgb::RGBA::new(180, 90, 40, 64),
-            rgb::RGBA::new(180, 90, 40, 255),
+            crate::packed::Rgba8::new(180, 90, 40, 255),
+            crate::packed::Rgba8::new(180, 90, 40, 64),
+            crate::packed::Rgba8::new(180, 90, 40, 255),
         ];
         let labs: Vec<OKLab> = pixels
             .iter()

@@ -78,6 +78,10 @@ fn active_rows_match_dense_input_and_legacy_adapters() {
                 &still,
                 &quantize_rgba_view(strided(), &config, None).unwrap(),
             );
+            same(
+                &mapped,
+                &pal.remap_rgba_view(strided(), &config, None).unwrap(),
+            );
             let rgba = build_palette_rgba_views(&[strided(), dense()], &config, None).unwrap();
             same(&pal, &rgba);
             assert_eq!(
@@ -89,6 +93,12 @@ fn active_rows_match_dense_input_and_legacy_adapters() {
         } else {
             assert!(matches!(
                 quantize_rgba_view(dense(), &config, None)
+                    .unwrap_err()
+                    .error(),
+                QuantizeError::UnsupportedPixelFormat
+            ));
+            assert!(matches!(
+                pal.remap_rgba_view(dense(), &config, None)
                     .unwrap_err()
                     .error(),
                 QuantizeError::UnsupportedPixelFormat
@@ -145,9 +155,27 @@ fn rejects_misinterpreted_pixels_and_stops_before_committing() {
     let data = fixture(true, 1);
     let v = || frame(&data, true, 1);
     let config = QuantizeConfig::new(OutputFormat::Gif);
-    let p3 = PixelView::from_bytes(&[0; 4], 1, 1, PixelFormat::RGBA8_DISPLAY_P3).unwrap();
+    #[cfg(not(feature = "color-spaces"))]
+    {
+        let p3 = PixelView::from_bytes(&[0; 4], 1, 1, PixelFormat::RGBA8_DISPLAY_P3).unwrap();
+        assert!(matches!(
+            quantize_view(p3, &config, None).unwrap_err().error(),
+            QuantizeError::UnsupportedPixelFormat
+        ));
+    }
+    let pq = PixelView::from_bytes(
+        &[0; 3],
+        1,
+        1,
+        PixelFormat::new(
+            zenquant::zenpixels::SampleLayout::RGB8,
+            zenquant::zenpixels::ColorSpace::BT2100_PQ,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     assert!(matches!(
-        quantize_view(p3, &config, None).unwrap_err().error(),
+        quantize_view(pq, &config, None).unwrap_err().error(),
         QuantizeError::UnsupportedPixelFormat
     ));
     let rgb = PixelView::from_bytes(&[0; 3], 1, 1, PixelFormat::RGB8_SRGB).unwrap();
@@ -169,9 +197,11 @@ fn rejects_misinterpreted_pixels_and_stops_before_committing() {
     timeout(build_palette_views(&[v()], &config, pulse));
     let pal = build_palette_views(&[v()], &config, None).unwrap();
     timeout(pal.remap_view(v(), &config, pulse));
+    timeout(pal.remap_rgba_view(v(), &config, pulse));
     let mut temporal = pal.temporal_remapper(&config);
     let indices = temporal.remap_view(v(), None).unwrap();
     timeout(temporal.remap_view(v(), pulse));
+    timeout(temporal.remap_rgba_view(v(), pulse));
     assert_eq!(indices, temporal.remap_view(v(), None).unwrap());
 }
 
@@ -238,4 +268,229 @@ fn scene_detection_ignores_padding_and_retries_cancelled_frames() {
         })
         .collect();
     assert_eq!(cuts, detect_scene_cuts_views(&mixed, None).unwrap());
+}
+
+#[cfg(feature = "color-spaces")]
+#[test]
+fn non_srgb_color_spaces_quantize_remap_and_enforce_matching_spaces() {
+    use zenquant::zenpixels::{
+        AlphaMode, ColorSpace, CustomPrimaries, Gamma, Primaries, SampleLayout, SignalRange,
+        Transfer,
+    };
+
+    let (w, h) = (48usize, 32usize);
+    let mut rgb_bytes = Vec::with_capacity(w * h * 3);
+    let mut rgba_bytes = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let r = (x * 255 / (w - 1)) as u8;
+            let g = (y * 255 / (h - 1)) as u8;
+            let b = (((x + y) * 19) % 256) as u8;
+            let a = if x < 4 && y < 4 {
+                0
+            } else if x < 12 {
+                128
+            } else {
+                255
+            };
+            rgb_bytes.extend_from_slice(&[r, g, b]);
+            rgba_bytes.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+
+    let p3_rgb = || {
+        PixelView::from_bytes(&rgb_bytes, w as u32, h as u32, PixelFormat::RGB8_DISPLAY_P3).unwrap()
+    };
+    let p3_rgba = || {
+        PixelView::from_bytes(
+            &rgba_bytes,
+            w as u32,
+            h as u32,
+            PixelFormat::RGBA8_DISPLAY_P3,
+        )
+        .unwrap()
+    };
+    let srgb_rgb =
+        || PixelView::from_bytes(&rgb_bytes, w as u32, h as u32, PixelFormat::RGB8_SRGB).unwrap();
+    let srgb_rgba =
+        || PixelView::from_bytes(&rgba_bytes, w as u32, h as u32, PixelFormat::RGBA8_SRGB).unwrap();
+
+    // Exact-palette P3 keeps exact bytes and preserves Display P3 color space tag.
+    let exact_bytes = [255u8, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
+    let exact_view =
+        PixelView::from_bytes(&exact_bytes, 4, 1, PixelFormat::RGB8_DISPLAY_P3).unwrap();
+    let exact_cfg = QuantizeConfig::new(OutputFormat::Png).with_max_colors(16);
+    let exact_res = quantize_view(exact_view, &exact_cfg, None).unwrap();
+    assert_eq!(exact_res.color_space(), ColorSpace::DISPLAY_P3);
+    assert_eq!(exact_res.palette().len(), 4);
+    for (i, chunk) in exact_bytes.as_chunks::<3>().0.iter().enumerate() {
+        assert_eq!(&exact_res.palette()[exact_res.indices()[i] as usize], chunk);
+    }
+
+    // Exercise all major quality/dither/optimize paths in Display P3 (RGB & RGBA).
+    let configs = [
+        QuantizeConfig::new(OutputFormat::Png)
+            .with_max_colors(16)
+            .with_quality(Quality::Best)
+            .with_compute_quality_metric(true),
+        QuantizeConfig::new(OutputFormat::Png)
+            .with_max_colors(16)
+            .with_quality(Quality::Balanced)
+            .with_compute_quality_metric(true),
+        QuantizeConfig::new(OutputFormat::Png)
+            .with_max_colors(16)
+            .with_quality(Quality::Fast)
+            .with_compute_quality_metric(true),
+        QuantizeConfig::new(OutputFormat::Png)
+            .with_max_colors(16)
+            .with_optimize_for(OptimizeFor::Quality)
+            .with_compute_quality_metric(true),
+        QuantizeConfig::new(OutputFormat::Gif)
+            .with_max_colors(16)
+            .with_compute_quality_metric(true),
+        #[cfg(feature = "joint")]
+        QuantizeConfig::new(OutputFormat::PngJoint)
+            .with_max_colors(16)
+            .with_compute_quality_metric(true),
+    ];
+
+    for cfg in &configs {
+        let res_rgb = quantize_view(p3_rgb(), cfg, None).unwrap();
+        assert_eq!(res_rgb.color_space(), ColorSpace::DISPLAY_P3);
+        assert!(res_rgb.mpe_score().is_some_and(f32::is_finite));
+
+        let res_rgba = quantize_rgba_view(p3_rgba(), cfg, None).unwrap();
+        assert_eq!(res_rgba.color_space(), ColorSpace::DISPLAY_P3);
+        assert!(res_rgba.mpe_score().is_some_and(f32::is_finite));
+        assert!(res_rgba.transparent_index().is_some());
+    }
+
+    // Display P3 quantization uses Display P3 OKLab, not sRGB OKLab.
+    let cfg = QuantizeConfig::new(OutputFormat::Png).with_max_colors(12);
+    let p3_res = quantize_view(p3_rgb(), &cfg, None).unwrap();
+    let srgb_res = quantize_view(srgb_rgb(), &cfg, None).unwrap();
+    assert_eq!(srgb_res.color_space(), ColorSpace::SRGB);
+    assert_ne!(
+        p3_res.palette(),
+        srgb_res.palette(),
+        "Display P3 and sRGB should produce distinct OKLab-clustered palettes on wide-gamut gradients"
+    );
+
+    // Multi-frame shared palette + remap_view + remap_rgba_view + TemporalRemapper in Display P3.
+    let shared_rgb = build_palette_views(&[p3_rgb(), p3_rgb()], &cfg, None).unwrap();
+    assert_eq!(shared_rgb.color_space(), ColorSpace::DISPLAY_P3);
+    let remapped_rgb = shared_rgb
+        .remap_view(
+            p3_rgb(),
+            &cfg.clone().with_compute_quality_metric(true),
+            None,
+        )
+        .unwrap();
+    assert_eq!(remapped_rgb.color_space(), ColorSpace::DISPLAY_P3);
+    assert!(remapped_rgb.mpe_score().is_some_and(f32::is_finite));
+
+    let mut temp_rgb = shared_rgb.temporal_remapper(&cfg);
+    assert_eq!(temp_rgb.color_space(), ColorSpace::DISPLAY_P3);
+    let f0 = temp_rgb.remap_view(p3_rgb(), None).unwrap();
+    let f1 = temp_rgb.remap_view(p3_rgb(), None).unwrap();
+    assert_eq!(f0, f1);
+
+    let shared_rgba = build_palette_rgba_views(&[p3_rgba(), p3_rgba()], &cfg, None).unwrap();
+    assert_eq!(shared_rgba.color_space(), ColorSpace::DISPLAY_P3);
+    let remapped_rgba = shared_rgba.remap_rgba_view(p3_rgba(), &cfg, None).unwrap();
+    assert_eq!(remapped_rgba.color_space(), ColorSpace::DISPLAY_P3);
+    let mut temp_rgba = shared_rgba.temporal_remapper(&cfg);
+    assert_eq!(temp_rgba.color_space(), ColorSpace::DISPLAY_P3);
+    let fa0 = temp_rgba.remap_rgba_view(p3_rgba(), None).unwrap();
+    let fa1 = temp_rgba.remap_rgba_view(p3_rgba(), None).unwrap();
+    assert_eq!(fa0, fa1);
+
+    // Color-space mismatch rejection across all entry points.
+    assert!(matches!(
+        build_palette_views(&[p3_rgb(), srgb_rgb()], &cfg, None)
+            .unwrap_err()
+            .error(),
+        QuantizeError::UnsupportedPixelFormat
+    ));
+    assert!(matches!(
+        build_palette_rgba_views(&[p3_rgba(), srgb_rgba()], &cfg, None)
+            .unwrap_err()
+            .error(),
+        QuantizeError::UnsupportedPixelFormat
+    ));
+    assert!(matches!(
+        shared_rgb
+            .remap_view(srgb_rgb(), &cfg, None)
+            .unwrap_err()
+            .error(),
+        QuantizeError::UnsupportedPixelFormat
+    ));
+    assert!(matches!(
+        shared_rgba
+            .remap_rgba_view(srgb_rgba(), &cfg, None)
+            .unwrap_err()
+            .error(),
+        QuantizeError::UnsupportedPixelFormat
+    ));
+    assert!(matches!(
+        temp_rgb.remap_view(srgb_rgb(), None).unwrap_err().error(),
+        QuantizeError::UnsupportedPixelFormat
+    ));
+    assert!(matches!(
+        temp_rgba
+            .remap_rgba_view(srgb_rgba(), None)
+            .unwrap_err()
+            .error(),
+        QuantizeError::UnsupportedPixelFormat
+    ));
+
+    #[cfg(feature = "rgb-interop")]
+    {
+        let rgb_slice: &[RGB<u8>] = bytemuck::cast_slice(&rgb_bytes);
+        let rgba_slice: &[RGBA<u8>] = bytemuck::cast_slice(&rgba_bytes);
+        assert!(matches!(
+            shared_rgb.remap(rgb_slice, w, h, &cfg).unwrap_err().error(),
+            QuantizeError::UnsupportedPixelFormat
+        ));
+        assert!(matches!(
+            shared_rgba
+                .remap_rgba(rgba_slice, w, h, &cfg)
+                .unwrap_err()
+                .error(),
+            QuantizeError::UnsupportedPixelFormat
+        ));
+        assert!(matches!(
+            temp_rgb.remap(rgb_slice, w, h).unwrap_err().error(),
+            QuantizeError::UnsupportedPixelFormat
+        ));
+        assert!(matches!(
+            temp_rgba.remap_rgba(rgba_slice, w, h).unwrap_err().error(),
+            QuantizeError::UnsupportedPixelFormat
+        ));
+    }
+
+    // BT.2020, AdobeRGB (Gamma 2.2), Linear sRGB, and custom PNG gAMA+cHRM spaces.
+    let custom_primaries =
+        CustomPrimaries::new((0.64, 0.33), (0.21, 0.71), (0.15, 0.06), (0.3127, 0.3290)).unwrap();
+    let custom_cs = ColorSpace::rgb_custom(
+        custom_primaries,
+        Transfer::Gamma(Gamma::new(2.2).unwrap()),
+        SignalRange::Full,
+        AlphaMode::None,
+        None,
+    );
+    let adobe_cs = ColorSpace::SRGB
+        .with_primaries(Primaries::AdobeRgb)
+        .with_transfer(Transfer::Gamma(Gamma::new(2.2).unwrap()));
+    let bt2020_sdr = ColorSpace::SRGB
+        .with_primaries(Primaries::Bt2020)
+        .with_transfer(Transfer::Bt709);
+    for cs in [bt2020_sdr, ColorSpace::LINEAR_SRGB, adobe_cs, custom_cs] {
+        let fmt = PixelFormat::new(SampleLayout::RGB8, cs.clone()).unwrap();
+        let view = PixelView::from_bytes(&rgb_bytes, w as u32, h as u32, fmt).unwrap();
+        let res = quantize_view(view, &cfg, None).unwrap();
+        assert_eq!(res.color_space(), cs);
+        assert_eq!(res.indices().len(), w * h);
+        assert!(!res.palette().is_empty());
+    }
 }

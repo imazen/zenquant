@@ -7,7 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-candidate = { package = "zenquant", path = "../..", default-features = false }
+candidate = { package = "zenquant", path = "../..", default-features = false, features = ["rgb-interop"] }
 rgb = "0.8.53"
 enough = "0.4.4"
 

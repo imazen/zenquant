@@ -953,6 +953,7 @@ pub fn wu_quantize_alpha(
 /// 3. **Triangle-inequality skip**: pixels whose distance to their assigned centroid
 ///    is less than 1/4 of that centroid's distance to its nearest neighbor are
 ///    guaranteed to not change cluster and skip the search entirely.
+#[cfg(test)]
 pub fn refine_against_pixels(
     centroids: Vec<OKLab>,
     pixels: &[crate::packed::Rgb8],
@@ -1228,13 +1229,37 @@ fn refine_rgba_assign_tier(
 ///
 /// Same as [`refine_against_pixels`] but skips the sRGB→OKLab batch conversion.
 /// The `pixels` parameter is still needed for the sRGB NN cache lookup.
+#[cfg(any(test, feature = "_dev"))]
 pub fn refine_against_pixels_from_labs(
+    centroids: Vec<OKLab>,
+    pixels: &[crate::packed::Rgb8],
+    labs: &[OKLab],
+    weights: &[f32],
+    iterations: usize,
+    max_samples: usize,
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<OKLab>> {
+    refine_against_pixels_from_labs_in(
+        centroids,
+        pixels,
+        labs,
+        weights,
+        iterations,
+        max_samples,
+        &crate::color_space::ColorTransform::srgb(),
+        stop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn refine_against_pixels_from_labs_in(
     mut centroids: Vec<OKLab>,
     pixels: &[crate::packed::Rgb8],
     labs: &[OKLab],
     weights: &[f32],
     iterations: usize,
     max_samples: usize,
+    transform: &crate::color_space::ColorTransform,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<OKLab>> {
     let k = centroids.len();
@@ -1246,8 +1271,8 @@ pub fn refine_against_pixels_from_labs(
 
     crate::error::check_stop(stop)?;
 
-    // Pre-compute grid OKLab values once (4096 entries, avoids 4096 srgb_to_oklab per iteration)
-    let grid_labs = precompute_nn_grid();
+    // Pre-compute grid OKLab values once (4096 entries, avoids 4096 conversions per iteration)
+    let grid_labs = precompute_nn_grid(transform);
 
     // Persistent acceleration structures, reused across iterations
     let mut nn_cache = build_centroid_nn_cache(&centroids, &grid_labs);
@@ -1398,12 +1423,35 @@ pub fn refine_against_pixels_rgba(
 /// Transparent pixels in `labs` should already be zeroed by the caller.
 #[allow(clippy::too_many_arguments)]
 pub fn refine_against_pixels_rgba_from_labs(
+    centroids: Vec<OKLab>,
+    pixels: &[crate::packed::Rgba8],
+    labs: &[OKLab],
+    weights: &[f32],
+    iterations: usize,
+    max_samples: usize,
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<OKLab>> {
+    refine_against_pixels_rgba_from_labs_in(
+        centroids,
+        pixels,
+        labs,
+        weights,
+        iterations,
+        max_samples,
+        &crate::color_space::ColorTransform::srgb(),
+        stop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn refine_against_pixels_rgba_from_labs_in(
     mut centroids: Vec<OKLab>,
     pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     weights: &[f32],
     iterations: usize,
     max_samples: usize,
+    transform: &crate::color_space::ColorTransform,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<OKLab>> {
     let k = centroids.len();
@@ -1416,7 +1464,7 @@ pub fn refine_against_pixels_rgba_from_labs(
     crate::error::check_stop(stop)?;
 
     // Pre-compute grid OKLab values once (4096 entries)
-    let grid_labs = precompute_nn_grid();
+    let grid_labs = precompute_nn_grid(transform);
 
     // Persistent acceleration structures, reused across iterations
     let mut nn_cache = build_centroid_nn_cache(&centroids, &grid_labs);
@@ -1954,7 +2002,7 @@ fn find_nearest(centroids: &[OKLab], color: OKLab) -> usize {
 
 /// Pre-compute OKLab values for the 4-bit sRGB grid (16×16×16 = 4096 entries).
 /// Called once before the k-means loop to avoid recomputing cube roots every iteration.
-fn precompute_nn_grid() -> Vec<OKLab> {
+fn precompute_nn_grid(transform: &crate::color_space::ColorTransform) -> Vec<OKLab> {
     const BITS: usize = 4;
     const SIZE: usize = 1 << BITS;
     const TOTAL: usize = SIZE * SIZE * SIZE;
@@ -1971,7 +2019,7 @@ fn precompute_nn_grid() -> Vec<OKLab> {
             }
         }
     }
-    crate::simd::batch_srgb_to_oklab_vec(&grid_rgb)
+    crate::simd::batch_oklab_with_transform(&grid_rgb, transform)
 }
 
 /// Build a 4-bit sRGB→centroid cache (16×16×16 = 4KB) using SIMD brute-force.

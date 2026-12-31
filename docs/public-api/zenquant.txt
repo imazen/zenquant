@@ -6,26 +6,26 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenquant.txt 191 lines (supported surface) | zenquant.features.txt 0 added (features: imgref-interop,joint,rgb-interop,std) | zenquant.internal.txt 241 lines (156 hidden + 273 excluded-feature)
+# files: zenquant.txt 198 lines (supported surface) | zenquant.features.txt 3 added (features: color-spaces,imgref-interop,joint,rgb-interop,std) | zenquant.internal.txt 245 lines (155 hidden + 272 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 2
 #   pub types (struct/enum/trait/alias)        13
 #   free functions                             20
-#   inherent methods                           43
+#   inherent methods                           46
 #   struct fields                              60
 #   enum variants                              38
 #   re-exports                                  5
 #   trait roster entries (type × trait)        57
-#   auto-trait-complete types                   9
-#   auto-trait exceptions                       1
+#   auto-trait-complete types                   5
+#   auto-trait exceptions                       5
 #
 # per-module pub lines:
-#   (root)                          147
+#   (root)                          150
 #   error                            34
 
-## items (179 lines)
+## items (182 lines)
 
 pub mod zenquant
 pub use Img
@@ -152,6 +152,7 @@ pub fn QuantizeConfig::with_target_ssim2(self, f32) -> Self
 pub struct QuantizeResult
 pub fn QuantizeResult::alpha_table(&self) -> core::option::Option<alloc::vec::Vec<u8>>
 pub fn QuantizeResult::butteraugli_estimate(&self) -> core::option::Option<f32>
+pub fn QuantizeResult::color_space(&self) -> zenpixels::color::ColorSpace
 pub fn QuantizeResult::indices(&self) -> &[u8]
 pub fn QuantizeResult::mpe_result(&self) -> core::option::Option<&metric::MpeResult>
 pub fn QuantizeResult::mpe_score(&self) -> core::option::Option<f32>
@@ -165,6 +166,7 @@ pub fn QuantizeResult::remap_with_stop(&self, &[rgb::formats::rgb::Rgb<u8>], usi
 pub fn QuantizeResult::ssimulacra2_estimate(&self) -> core::option::Option<f32>
 pub fn QuantizeResult::temporal_remapper(&self, &QuantizeConfig) -> TemporalRemapper
 pub fn QuantizeResult::transparent_index(&self) -> core::option::Option<u8>
+pub fn QuantizeResult::remap_rgba_view(&self, zenpixels::pixel::view::PixelView<'_>, &QuantizeConfig, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<QuantizeResult>
 pub fn QuantizeResult::remap_view(&self, zenpixels::pixel::view::PixelView<'_>, &QuantizeConfig, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<QuantizeResult>
 pub struct SceneDetector
 pub fn SceneDetector::finish(&mut self) -> core::option::Option<usize>
@@ -174,6 +176,7 @@ pub fn SceneDetector::push_frame_rgba(&mut self, imgref::ImgRef<'_, rgb::formats
 pub fn SceneDetector::push_view(&mut self, zenpixels::pixel::view::PixelView<'_>, core::option::Option<&dyn how_far::pulse::Pulse>) -> error::Result<core::option::Option<usize>>
 pub fn SceneDetector::reset(&mut self)
 pub struct TemporalRemapper
+pub fn TemporalRemapper::color_space(&self) -> zenpixels::color::ColorSpace
 pub fn TemporalRemapper::palette(&self) -> &[[u8; 3]]
 pub fn TemporalRemapper::palette_rgba(&self) -> &[[u8; 4]]
 pub fn TemporalRemapper::remap(&mut self, &[rgb::formats::rgb::Rgb<u8>], usize, usize) -> error::Result<alloc::vec::Vec<u8>>
@@ -222,5 +225,9 @@ error::QuantizeError: Clone, Debug, Display, Error, Forget, Move
 
 ## auto traits
 
-9 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
-DispatchError: !RefUnwindSafe !UnwindSafe
+5 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+DispatchError: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+EffectiveDispatch: !Freeze !Send !Unpin !UnwindSafe
+QuantizeResult: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+TemporalRemapper: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
+error::QuantizeError: !Freeze !Send !Unpin !UnwindSafe
