@@ -19,16 +19,30 @@ pub enum PaletteSortStrategy {
 
 /// Pre-gathered SoA block of up to 16 nearest palette neighbors for one entry.
 ///
-/// Unused slots beyond `count` are padded with `f32::INFINITY` so 2×`f32x8`
-/// SIMD evaluations cover all 16 neighbors in parallel with zero branches.
+/// Cache-line-split 256-byte (`align(64)`) layout:
+/// - Bytes 0..128 (2 cache lines): nearest 8 neighbors (`l0/a0/b0/idx0`) plus
+///   `quarter_sep_8` (`dist_sq(entry, nbr[8]) * 0.249`). Whenever
+///   `dist_sq(query, entry) < quarter_sep_8`, no neighbor in `8..16` can
+///   strictly beat the seed by the triangle inequality, so bytes 128..256 are
+///   never touched.
+/// - Bytes 128..256 (2 cache lines): neighbors `8..16` (`l1/a1/b1/idx1`).
+///
+/// Unused slots beyond `count` are padded with `f32::INFINITY`.
 #[derive(Debug, Clone, Copy)]
-#[repr(C, align(32))]
+#[repr(C, align(64))]
 pub(crate) struct NbrBlock {
-    pub(crate) l: [[f32; 8]; 2],
-    pub(crate) a: [[f32; 8]; 2],
-    pub(crate) b: [[f32; 8]; 2],
-    pub(crate) idx: [u8; 16],
+    pub(crate) l0: [f32; 8],
+    pub(crate) a0: [f32; 8],
+    pub(crate) b0: [f32; 8],
+    pub(crate) idx0: [u8; 8],
+    pub(crate) quarter_sep_8: f32,
     pub(crate) count: u8,
+    pub(crate) _pad0: [u8; 19],
+    pub(crate) l1: [f32; 8],
+    pub(crate) a1: [f32; 8],
+    pub(crate) b1: [f32; 8],
+    pub(crate) idx1: [u8; 8],
+    pub(crate) _pad1: [u8; 24],
 }
 
 /// A quantized color palette with OKLab-space acceleration.
@@ -436,21 +450,41 @@ impl Palette {
             } else {
                 f32::INFINITY
             });
+            let quarter_sep_8 = if count > 8 {
+                slice[8].1 * 0.249
+            } else {
+                f32::INFINITY
+            };
             let mut blk = NbrBlock {
-                l: [[f32::INFINITY; 8]; 2],
-                a: [[f32::INFINITY; 8]; 2],
-                b: [[f32::INFINITY; 8]; 2],
-                idx: [0u8; 16],
+                l0: [f32::INFINITY; 8],
+                a0: [f32::INFINITY; 8],
+                b0: [f32::INFINITY; 8],
+                idx0: [0u8; 8],
+                quarter_sep_8,
                 count: count as u8,
+                _pad0: [0u8; 19],
+                l1: [f32::INFINITY; 8],
+                a1: [f32::INFINITY; 8],
+                b1: [f32::INFINITY; 8],
+                idx1: [0u8; 8],
+                _pad1: [0u8; 24],
             };
             for k in 0..count {
                 let ni = slice[k].0;
                 neighbors[i][k] = ni;
-                blk.idx[k] = ni;
                 let e = entries[ni as usize];
-                blk.l[k >> 3][k & 7] = e.l;
-                blk.a[k >> 3][k & 7] = e.a;
-                blk.b[k >> 3][k & 7] = e.b;
+                if k < 8 {
+                    blk.idx0[k] = ni;
+                    blk.l0[k] = e.l;
+                    blk.a0[k] = e.a;
+                    blk.b0[k] = e.b;
+                } else {
+                    let j = k - 8;
+                    blk.idx1[j] = ni;
+                    blk.l1[j] = e.l;
+                    blk.a1[j] = e.a;
+                    blk.b1[j] = e.b;
+                }
             }
             counts[i] = count as u8;
             blocks.push(blk);
@@ -607,44 +641,14 @@ impl Palette {
     /// grid cell center to its nearest palette index. Only used as a seed
     /// for neighbor-refined searches, so lower resolution is fine.
     pub fn build_nn_cache(&mut self) {
-        const BITS: usize = 4;
-        const SIZE: usize = 1 << BITS; // 16
-        const TOTAL: usize = SIZE * SIZE * SIZE; // 4096
-        let shift = 8 - BITS; // 4
+        const TOTAL: usize = 4096;
 
-        // Batch-convert all 4096 grid cell centers to OKLab
-        let grid_pixels: Vec<crate::packed::Rgb8> = (0..TOTAL)
-            .map(|idx| {
-                let ri = idx / (SIZE * SIZE);
-                let gi = (idx / SIZE) % SIZE;
-                let bi = idx % SIZE;
-                let r = ((ri << shift) | (1 << (shift - 1))) as u8;
-                let g = ((gi << shift) | (1 << (shift - 1))) as u8;
-                let b = ((bi << shift) | (1 << (shift - 1))) as u8;
-                crate::packed::Rgb8::new(r, g, b)
-            })
-            .collect();
-        let grid_labs = crate::simd::batch_oklab_with_transform(&grid_pixels, &self.transform);
-
+        let grid_labs = crate::simd::nn_grid_labs_for(&self.transform);
         let mut cache = alloc::boxed::Box::new([0u8; TOTAL]);
         self.simd_layout.nearest_batch(&grid_labs, &mut cache[..]);
         self.nn_cache = Some(cache);
 
-        // Build matching 4-bit (16x16x16 = 4KB) OKLab grid cache covering the
-        // gamut of this palette's color space.
-        let (a_min, b_min, inv_span) = self.oklab_bounds;
-        let step = 1.0 / inv_span;
-        let mut oklab_grid = Vec::with_capacity(TOTAL);
-        for li in 0..SIZE {
-            let l = li as f32 / 15.0;
-            for ai in 0..SIZE {
-                let a = a_min + (ai as f32) * step;
-                for bi in 0..SIZE {
-                    let b = b_min + (bi as f32) * step;
-                    oklab_grid.push(OKLab::new(l, a, b));
-                }
-            }
-        }
+        let oklab_grid = crate::simd::oklab_grid_labs_for(self.oklab_bounds);
         let mut oklab_cache = alloc::boxed::Box::new([0u8; TOTAL]);
         self.simd_layout
             .nearest_batch(&oklab_grid, &mut oklab_cache[..]);
@@ -980,8 +984,10 @@ mod tests {
         assert_eq!(pal.transparent_index(), Some(0));
         for (i, blk) in pal.nbr_blocks().iter().enumerate().skip(1) {
             let count = blk.count as usize;
+            let lo = count.min(8);
+            let hi = count.saturating_sub(8);
             assert!(
-                !blk.idx[..count].contains(&0),
+                !blk.idx0[..lo].contains(&0) && !blk.idx1[..hi].contains(&0),
                 "opaque entry {i} must not include transparent index 0 in nbr_blocks"
             );
         }

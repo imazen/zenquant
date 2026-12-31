@@ -238,6 +238,60 @@ fn build_candidates_rgba_alpha_tier(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+#[archmage::attune(_*_t)]
+fn build_candidates_rgb_tier(
+    token: Token,
+    pixel_oklab: &[OKLab],
+    weights: &[f32],
+    palette: &Palette,
+    initial_indices: &[u8],
+    base_tol_sq: f32,
+    indices: &mut [[u8; MAX_CANDIDATES]],
+    counts: &mut [u8],
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
+    const CANCEL_STRIDE: usize = 8192;
+    let n = pixel_oklab.len();
+    let mut buf = [0u8; MAX_CANDIDATES];
+
+    for start in (0..n).step_by(CANCEL_STRIDE) {
+        crate::error::check_stop(stop)?;
+        for i in start..start.saturating_add(CANCEL_STRIDE).min(n) {
+            let seed = initial_indices[i];
+            indices[i][0] = seed;
+
+            let w = weights[i].max(0.01);
+            let tol_sq = base_tol_sq / (w * w);
+
+            let mut count = crate::simd::k_nearest_seeded_within_simd(
+                token,
+                palette,
+                pixel_oklab[i],
+                seed,
+                tol_sq,
+                &mut buf,
+            );
+            indices[i][..count].copy_from_slice(&buf[..count]);
+
+            if count == 0 {
+                indices[i][0] = seed;
+                count = 1;
+            } else if !indices[i][..count].contains(&seed) {
+                if count < MAX_CANDIDATES {
+                    indices[i][count] = seed;
+                    count += 1;
+                } else {
+                    indices[i][MAX_CANDIDATES - 1] = seed;
+                }
+            }
+
+            counts[i] = count as u8;
+        }
+    }
+    Ok(())
+}
+
 /// Build per-pixel candidate sets.
 ///
 /// For each pixel, finds palette entries within OKLab distance threshold.
@@ -280,50 +334,19 @@ fn build_candidates(
         return Ok(Candidates { indices, counts });
     }
 
-    // Cooperative cancellation granularity for this single O(n) pass. Checked
-    // every CANCEL_STRIDE pixels rather than per pixel so the atomic load does
-    // not sit in the hot loop.
-    const CANCEL_STRIDE: usize = 8192;
-
-    for start in (0..n).step_by(CANCEL_STRIDE) {
-        crate::error::check_stop(stop)?;
-        for i in start..start.saturating_add(CANCEL_STRIDE).min(n) {
-            let seed = initial_indices[i];
-            indices[i][0] = seed;
-
-            let w = weights[i].max(0.01);
-            let tol_sq = base_tol_sq / (w * w);
-
-            let mut count = 0usize;
-            let mut buf = [0u8; MAX_CANDIDATES];
-            let found = palette.k_nearest_seeded(pixel_oklab[i], seed, &mut buf);
-
-            for &cand in &buf[..found] {
-                let dist = palette.distance_sq(pixel_oklab[i], cand);
-                if dist <= tol_sq && count < MAX_CANDIDATES {
-                    indices[i][count] = cand;
-                    count += 1;
-                }
-            }
-
-            if count == 0 {
-                indices[i][0] = seed;
-                count = 1;
-            } else {
-                let has_seed = indices[i][..count].contains(&seed);
-                if !has_seed {
-                    if count < MAX_CANDIDATES {
-                        indices[i][count] = seed;
-                        count += 1;
-                    } else {
-                        indices[i][MAX_CANDIDATES - 1] = seed;
-                    }
-                }
-            }
-
-            counts[i] = count as u8;
-        }
-    }
+    archmage::attuned!(
+        build_candidates_rgb_tier(
+            pixel_oklab,
+            weights,
+            palette,
+            initial_indices,
+            base_tol_sq,
+            &mut indices,
+            &mut counts,
+            stop
+        ),
+        [_v3, _neon, _wasm128, _scalar]
+    )?;
 
     Ok(Candidates { indices, counts })
 }
@@ -343,7 +366,8 @@ fn sym_dist(b: u8) -> u16 {
 /// Filters with left-dependency (Sub=1, Average=3, Paeth=4) use full DP:
 /// state = candidate chosen at previous pixel, cost = sym_dist of filtered byte.
 /// Filters without left-dependency (None=0, Up=2) pick per-pixel minimum.
-fn dp_row_optimize(
+#[allow(clippy::too_many_arguments)]
+fn dp_row_optimize_into(
     width: usize,
     filter: u8,
     candidates: &Candidates,
@@ -351,12 +375,37 @@ fn dp_row_optimize(
     above_packed: &[u8],
     bit_depth: u8,
     row_bytes: usize,
-) -> Vec<u8> {
-    let mut result_indices = vec![0u8; width];
-
+    backptrs: &mut [[u8; MAX_CANDIDATES]],
+    result_indices: &mut [u8],
+) {
     // For filters without left-dependency, each pixel is independent
     #[allow(clippy::needless_range_loop)]
     if filter == 0 || filter == 2 {
+        if bit_depth == 8 {
+            let has_above = !above_packed.is_empty();
+            for x in 0..width {
+                let pixel_idx = row_start + x;
+                let n_cands = candidates.counts[pixel_idx] as usize;
+                let cands = &candidates.indices[pixel_idx];
+                let above = if has_above { above_packed[x] } else { 0 };
+                let mut best_c = 0usize;
+                let mut best_cost = u16::MAX;
+                for c in 0..n_cands {
+                    let filtered = if filter == 0 {
+                        cands[c]
+                    } else {
+                        cands[c].wrapping_sub(above)
+                    };
+                    let cost = sym_dist(filtered);
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_c = c;
+                    }
+                }
+                result_indices[x] = cands[best_c];
+            }
+            return;
+        }
         let mut packed_row = vec![0u8; row_bytes];
         for x in 0..width {
             let pixel_idx = row_start + x;
@@ -367,11 +416,7 @@ fn dp_row_optimize(
             for c in 0..n_cands {
                 let cand_idx = candidates.indices[pixel_idx][c];
                 let packed_byte = pack_candidate(bit_depth, &packed_row, x, cand_idx);
-                let byte_pos = if bit_depth == 8 {
-                    x
-                } else {
-                    x / (8 / bit_depth as usize)
-                };
+                let byte_pos = x / (8 / bit_depth as usize);
                 let above = if !above_packed.is_empty() {
                     above_packed[byte_pos]
                 } else {
@@ -389,20 +434,46 @@ fn dp_row_optimize(
             result_indices[x] = chosen;
             write_packed(bit_depth, &mut packed_row, x, chosen);
         }
-        return result_indices;
+        return;
     }
 
     // ── DP for filters with left-dependency (Sub=1, Average=3, Paeth=4) ──
 
     if bit_depth == 8 {
-        dp_row_optimize_8bit(
-            width,
-            filter,
-            candidates,
-            row_start,
-            above_packed,
-            &mut result_indices,
-        );
+        match filter {
+            1 => dp_row_optimize_8bit_spec::<1>(
+                width,
+                candidates,
+                row_start,
+                above_packed,
+                backptrs,
+                result_indices,
+            ),
+            3 => dp_row_optimize_8bit_spec::<3>(
+                width,
+                candidates,
+                row_start,
+                above_packed,
+                backptrs,
+                result_indices,
+            ),
+            4 => dp_row_optimize_8bit_spec::<4>(
+                width,
+                candidates,
+                row_start,
+                above_packed,
+                backptrs,
+                result_indices,
+            ),
+            _ => dp_row_optimize_8bit_spec::<1>(
+                width,
+                candidates,
+                row_start,
+                above_packed,
+                backptrs,
+                result_indices,
+            ),
+        }
     } else {
         dp_row_optimize_subbyte(
             width,
@@ -412,11 +483,105 @@ fn dp_row_optimize(
             above_packed,
             bit_depth,
             row_bytes,
-            &mut result_indices,
+            result_indices,
         );
     }
+}
 
-    result_indices
+/// Filter-specialized DP for 8-bit depth with reused backpointer scratch.
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+fn dp_row_optimize_8bit_spec<const FILTER: u8>(
+    width: usize,
+    candidates: &Candidates,
+    row_start: usize,
+    above_packed: &[u8],
+    backptrs: &mut [[u8; MAX_CANDIDATES]],
+    result: &mut [u8],
+) {
+    let mut dp_prev = [u32::MAX; MAX_CANDIDATES];
+    let has_above = !above_packed.is_empty();
+    let row_cands = &candidates.indices[row_start..row_start + width];
+    let row_counts = &candidates.counts[row_start..row_start + width];
+
+    // Pixel 0: no left neighbor, so left=0, above_left=0
+    let above_0 = if has_above { above_packed[0] } else { 0 };
+    let n0 = row_counts[0] as usize;
+    let c0 = &row_cands[0];
+    for c in 0..n0 {
+        let filtered = compute_filtered_byte(FILTER, c0[c], 0, above_0, 0);
+        dp_prev[c] = sym_dist(filtered) as u32;
+    }
+
+    // Forward pass: pixels 1..width-1
+    for x in 1..width {
+        let n_cands = row_counts[x] as usize;
+        let n_prev = row_counts[x - 1] as usize;
+        let cur_cands = &row_cands[x];
+        let prev_cands = &row_cands[x - 1];
+        let above = if has_above { above_packed[x] } else { 0 };
+        let above_left = if has_above { above_packed[x - 1] } else { 0 };
+        let bp = &mut backptrs[x];
+
+        if n_cands == 1 && n_prev == 1 {
+            let raw = cur_cands[0];
+            let left = prev_cands[0];
+            let filtered = match FILTER {
+                1 => raw.wrapping_sub(left),
+                3 => raw.wrapping_sub(((left as u16 + above as u16) >> 1) as u8),
+                4 => raw.wrapping_sub(paeth_predictor(left, above, above_left)),
+                _ => raw,
+            };
+            dp_prev[0] += sym_dist(filtered) as u32;
+            bp[0] = 0;
+            continue;
+        }
+
+        let mut dp_cur = [u32::MAX; MAX_CANDIDATES];
+        for c in 0..n_cands {
+            let raw = cur_cands[c];
+            let mut best_cost = u32::MAX;
+            let mut best_prev = 0u8;
+
+            for pc in 0..n_prev {
+                let left = prev_cands[pc];
+                let filtered = match FILTER {
+                    1 => raw.wrapping_sub(left),
+                    3 => raw.wrapping_sub(((left as u16 + above as u16) >> 1) as u8),
+                    4 => raw.wrapping_sub(paeth_predictor(left, above, above_left)),
+                    _ => raw,
+                };
+                let cost = dp_prev[pc] + sym_dist(filtered) as u32;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_prev = pc as u8;
+                }
+            }
+
+            dp_cur[c] = best_cost;
+            bp[c] = best_prev;
+        }
+        dp_prev = dp_cur;
+    }
+
+    // Backward pass: find minimum-cost final candidate, trace back
+    let n_last = row_counts[width - 1] as usize;
+    let mut best_c = 0usize;
+    let mut best_cost = u32::MAX;
+    for c in 0..n_last {
+        if dp_prev[c] < best_cost {
+            best_cost = dp_prev[c];
+            best_c = c;
+        }
+    }
+
+    result[width - 1] = row_cands[width - 1][best_c];
+    let mut cur_c = best_c;
+    for x in (1..width).rev() {
+        let prev_c = backptrs[x][cur_c] as usize;
+        result[x - 1] = row_cands[x - 1][prev_c];
+        cur_c = prev_c;
+    }
 }
 
 /// Pack a candidate index into a byte value for the given pixel position.
@@ -449,100 +614,6 @@ fn write_packed(bit_depth: u8, packed_row: &mut [u8], x: usize, cand_idx: u8) {
     let mask = (1u8 << bit_depth) - 1;
     packed_row[byte_pos] &= !(mask << bit_offset);
     packed_row[byte_pos] |= (cand_idx & mask) << bit_offset;
-}
-
-/// DP for 8-bit depth (most common path). Each pixel = one byte, no packing.
-#[allow(clippy::needless_range_loop)]
-fn dp_row_optimize_8bit(
-    width: usize,
-    filter: u8,
-    candidates: &Candidates,
-    row_start: usize,
-    above_packed: &[u8],
-    result: &mut [u8],
-) {
-    // dp[c] = minimum cumulative cost choosing candidate c at the current pixel
-    // back[x][c] = which candidate was chosen at pixel x-1 to achieve dp[c]
-    let mut dp_cur = [u32::MAX; MAX_CANDIDATES];
-    let mut dp_prev = [0u32; MAX_CANDIDATES];
-    // Backpointers: for each pixel x and candidate c, store the prev candidate index
-    let mut backptrs: Vec<[u8; MAX_CANDIDATES]> = vec![[0; MAX_CANDIDATES]; width];
-
-    // Pixel 0: no left neighbor, so left=0, above_left=0
-    let above_0 = if !above_packed.is_empty() {
-        above_packed[0]
-    } else {
-        0
-    };
-    let n0 = candidates.counts[row_start] as usize;
-    for c in 0..n0 {
-        let raw = candidates.indices[row_start][c];
-        let filtered = compute_filtered_byte(filter, raw, 0, above_0, 0);
-        dp_prev[c] = sym_dist(filtered) as u32;
-    }
-
-    // Forward pass: pixels 1..width-1
-    for x in 1..width {
-        let pixel_idx = row_start + x;
-        let n_cands = candidates.counts[pixel_idx] as usize;
-        let n_prev = candidates.counts[pixel_idx - 1] as usize;
-        let above = if !above_packed.is_empty() {
-            above_packed[x]
-        } else {
-            0
-        };
-        let above_left = if x > 0 && !above_packed.is_empty() {
-            above_packed[x - 1]
-        } else {
-            0
-        };
-
-        for c in 0..n_cands {
-            let raw = candidates.indices[pixel_idx][c];
-            let mut best_cost = u32::MAX;
-            let mut best_prev = 0u8;
-
-            for pc in 0..n_prev {
-                if dp_prev[pc] == u32::MAX {
-                    continue;
-                }
-                let left = candidates.indices[pixel_idx - 1][pc];
-                let filtered = compute_filtered_byte(filter, raw, left, above, above_left);
-                let cost = dp_prev[pc] + sym_dist(filtered) as u32;
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_prev = pc as u8;
-                }
-            }
-
-            dp_cur[c] = best_cost;
-            backptrs[x][c] = best_prev;
-        }
-        dp_cur[n_cands..MAX_CANDIDATES].fill(u32::MAX);
-
-        dp_prev = dp_cur;
-        dp_cur = [u32::MAX; MAX_CANDIDATES];
-    }
-
-    // Backward pass: find minimum-cost final candidate, trace back
-    let last_idx = row_start + width - 1;
-    let n_last = candidates.counts[last_idx] as usize;
-    let mut best_c = 0usize;
-    let mut best_cost = u32::MAX;
-    for c in 0..n_last {
-        if dp_prev[c] < best_cost {
-            best_cost = dp_prev[c];
-            best_c = c;
-        }
-    }
-
-    result[width - 1] = candidates.indices[last_idx][best_c];
-    let mut cur_c = best_c;
-    for x in (1..width).rev() {
-        let prev_c = backptrs[x][cur_c] as usize;
-        result[x - 1] = candidates.indices[row_start + x - 1][prev_c];
-        cur_c = prev_c;
-    }
 }
 
 /// DP for sub-byte bit depths (<8). Only boundary pixels participate in DP;
@@ -848,27 +919,36 @@ fn optimize_inner(
     let mut optimized_indices = initial_indices.to_vec();
     let zero_row = vec![0u8; row_bytes];
 
-    // Working buffers
+    // Working buffers reused across all rows and filters (zero per-row allocations)
     let mut filtered_buf = vec![0u8; filtered_row_size];
+    let mut backptrs = vec![[0u8; MAX_CANDIDATES]; width];
+    let mut packed_init = vec![0u8; row_bytes];
+    let mut opt_row_buf = vec![0u8; width];
+    let mut packed_opt_buf = vec![0u8; row_bytes];
+    let mut best_opt_indices = vec![0u8; width];
+    let mut best_opt_packed = vec![0u8; row_bytes];
+    let mut best_init_indices = vec![0u8; width];
+    let mut best_init_packed = vec![0u8; row_bytes];
+    let mut best_opt_cur_indices = vec![0u8; width];
+    let mut best_opt_cur_packed = vec![0u8; row_bytes];
 
-    // The predictor tracks cumulative LZ77 state
+    // The predictor tracks cumulative LZ77 state.
     let mut predictor = Predictor::new();
+    // Single reusable 256 KB snapshot buffer so row-pair deferral does at most
+    // ONE memcpy per deferred pair and ZERO 256 KB heap allocs after first use.
+    let mut saved_snap: Option<PredictorSnapshot> = None;
 
     // Committed state: the packed row for the last committed row (used as "above")
     let mut committed_packed = vec![0u8; row_bytes];
     let mut committed_size: usize = 0;
 
-    // Pending row-pair lookahead state
+    // Pending row-pair lookahead state (predictor itself holds the `opt` branch;
+    // `saved_snap` holds the `init` branch, swapped in O(1) via Box pointer swap).
     struct Pending {
-        // Snapshot where previous row used INITIAL indices
-        snap_init: PredictorSnapshot,
         packed_init: Vec<u8>,
         size_init: usize,
-        // Snapshot where previous row used OPTIMIZED indices
-        snap_opt: PredictorSnapshot,
         packed_opt: Vec<u8>,
         size_opt: usize,
-        // Pending row info
         pending_y: usize,
         opt_indices: Vec<u8>,
     }
@@ -881,7 +961,7 @@ fn optimize_inner(
 
         // Compact predictor buffer to bound memory (keeps last 32KB window).
         // Skip when pending snapshots exist — they reference data that compact
-        // would trim, causing restore() to produce inconsistent state.
+        // would trim, causing swap_snapshot() to produce inconsistent state.
         if pending.is_none() {
             predictor.compact();
         }
@@ -890,8 +970,140 @@ fn optimize_inner(
 
         // Pack initial row
         let initial_row = &initial_indices[row_start..row_start + width];
-        let mut packed_init = vec![0u8; row_bytes];
         pack_row(initial_row, bit_depth, &mut packed_init);
+
+        if let Some(pend) = pending.take() {
+            // Resolve the pending row by evaluating current row under both paths
+            // using zero-clone `feed_row_trial` and O(1) pointer `swap_snapshot`.
+            // At entry: `predictor` holds the prev=opt branch and `saved_snap` holds prev=init.
+
+            // 1. Evaluate current row under prev=opt path (0 copies!).
+            let above_opt = &pend.packed_opt;
+            let top_opt = select_top_k_filters(&packed_init, above_opt);
+
+            let mut best_on_opt: Option<(usize, u8)> = None;
+            for &f in &top_opt {
+                let n = apply_filter_bpp1_into(f, &packed_init, above_opt, &mut filtered_buf);
+                let s = predictor.feed_row_trial(&filtered_buf[..n]);
+                if best_on_opt.is_none_or(|(bs, _)| s < bs) {
+                    best_on_opt = Some((s, f));
+                    best_opt_cur_indices.copy_from_slice(initial_row);
+                    best_opt_cur_packed.copy_from_slice(&packed_init);
+                }
+
+                dp_row_optimize_into(
+                    width,
+                    f,
+                    &candidates,
+                    row_start,
+                    above_opt,
+                    bit_depth,
+                    row_bytes,
+                    &mut backptrs,
+                    &mut opt_row_buf,
+                );
+                pack_row(&opt_row_buf, bit_depth, &mut packed_opt_buf);
+                if packed_opt_buf != packed_init {
+                    let n =
+                        apply_filter_bpp1_into(f, &packed_opt_buf, above_opt, &mut filtered_buf);
+                    let s = predictor.feed_row_trial(&filtered_buf[..n]);
+                    if best_on_opt.is_none_or(|(bs, _)| s < bs) {
+                        best_on_opt = Some((s, f));
+                        best_opt_cur_indices.copy_from_slice(&opt_row_buf);
+                        best_opt_cur_packed.copy_from_slice(&packed_opt_buf);
+                    }
+                }
+            }
+
+            // 2. O(1) pointer swap: predictor -> prev=init, saved_snap -> prev=opt (0 copies!).
+            let snap = saved_snap.as_mut().unwrap();
+            predictor.swap_snapshot(snap);
+            let above_init = &pend.packed_init;
+            let top_init = select_top_k_filters(&packed_init, above_init);
+
+            let mut best_on_init: Option<(usize, u8)> = None;
+            for &f in &top_init {
+                let n = apply_filter_bpp1_into(f, &packed_init, above_init, &mut filtered_buf);
+                let s = predictor.feed_row_trial(&filtered_buf[..n]);
+                if best_on_init.is_none_or(|(bs, _)| s < bs) {
+                    best_on_init = Some((s, f));
+                    best_init_indices.copy_from_slice(initial_row);
+                    best_init_packed.copy_from_slice(&packed_init);
+                }
+
+                dp_row_optimize_into(
+                    width,
+                    f,
+                    &candidates,
+                    row_start,
+                    above_init,
+                    bit_depth,
+                    row_bytes,
+                    &mut backptrs,
+                    &mut opt_row_buf,
+                );
+                pack_row(&opt_row_buf, bit_depth, &mut packed_opt_buf);
+                if packed_opt_buf != packed_init {
+                    let n =
+                        apply_filter_bpp1_into(f, &packed_opt_buf, above_init, &mut filtered_buf);
+                    let s = predictor.feed_row_trial(&filtered_buf[..n]);
+                    if best_on_init.is_none_or(|(bs, _)| s < bs) {
+                        best_on_init = Some((s, f));
+                        best_init_indices.copy_from_slice(&opt_row_buf);
+                        best_init_packed.copy_from_slice(&packed_opt_buf);
+                    }
+                }
+            }
+
+            // Compare: (prev=init total, prev=opt total) to decide both rows
+            let total_init = pend.size_init + best_on_init.map_or(usize::MAX, |b| b.0);
+            let total_opt = pend.size_opt + best_on_opt.map_or(usize::MAX, |b| b.0);
+
+            let prev_start = pend.pending_y * width;
+            if total_opt < total_init {
+                // Swap back to prev=opt in O(1) (0 copies!).
+                predictor.swap_snapshot(snap);
+                optimized_indices[prev_start..prev_start + width]
+                    .copy_from_slice(&pend.opt_indices);
+                committed_packed.copy_from_slice(&pend.packed_opt);
+
+                if let Some((size, cur_f)) = best_on_opt {
+                    if best_opt_cur_indices.as_slice() != initial_row {
+                        optimized_indices[row_start..row_start + width]
+                            .copy_from_slice(&best_opt_cur_indices);
+                    }
+                    let n = apply_filter_bpp1_into(
+                        cur_f,
+                        &best_opt_cur_packed,
+                        above_opt,
+                        &mut filtered_buf,
+                    );
+                    predictor.feed_row(&filtered_buf[..n]);
+                    committed_packed.copy_from_slice(&best_opt_cur_packed);
+                    committed_size = size;
+                }
+            } else {
+                // Predictor is ALREADY at prev=init (0 copies!).
+                committed_packed.copy_from_slice(&pend.packed_init);
+
+                if let Some((size, cur_f)) = best_on_init {
+                    if best_init_indices.as_slice() != initial_row {
+                        optimized_indices[row_start..row_start + width]
+                            .copy_from_slice(&best_init_indices);
+                    }
+                    let n = apply_filter_bpp1_into(
+                        cur_f,
+                        &best_init_packed,
+                        above_init,
+                        &mut filtered_buf,
+                    );
+                    predictor.feed_row(&filtered_buf[..n]);
+                    committed_packed.copy_from_slice(&best_init_packed);
+                    committed_size = size;
+                }
+            }
+            continue;
+        }
 
         // Determine the "above" row for filter context
         let above = if y > 0 {
@@ -903,36 +1115,18 @@ fn optimize_inner(
         // Top-K filter pre-selection
         let top_filters = select_top_k_filters(&packed_init, above);
 
-        // Evaluate all top-K filters with optimized indices
-        // Find the best (filter, indices, packed) combination
-        struct FilterResult {
-            filter: u8,
-            indices: Vec<u8>,
-            packed: Vec<u8>,
-            size: usize,
-        }
-
-        let snap_before = predictor.snapshot();
-        let mut best_init: Option<FilterResult> = None;
-        let mut best_opt: Option<FilterResult> = None;
+        let mut best_init: Option<(u8, usize)> = None;
+        let mut best_opt: Option<(u8, usize)> = None;
 
         for &f in &top_filters {
-            // Evaluate initial indices with this filter
-            predictor.restore(&snap_before);
             let n = apply_filter_bpp1_into(f, &packed_init, above, &mut filtered_buf);
-            let size_init = predictor.feed_row(&filtered_buf[..n]);
+            let size_init = predictor.feed_row_trial(&filtered_buf[..n]);
 
-            if best_init.as_ref().is_none_or(|b| size_init < b.size) {
-                best_init = Some(FilterResult {
-                    filter: f,
-                    indices: initial_row.to_vec(),
-                    packed: packed_init.clone(),
-                    size: size_init,
-                });
+            if best_init.is_none_or(|(_, bs)| size_init < bs) {
+                best_init = Some((f, size_init));
             }
 
-            // Evaluate optimized indices with this filter
-            let opt_row = dp_row_optimize(
+            dp_row_optimize_into(
                 width,
                 f,
                 &candidates,
@@ -940,192 +1134,67 @@ fn optimize_inner(
                 above,
                 bit_depth,
                 row_bytes,
+                &mut backptrs,
+                &mut opt_row_buf,
             );
-            let mut packed_opt = vec![0u8; row_bytes];
-            pack_row(&opt_row, bit_depth, &mut packed_opt);
+            pack_row(&opt_row_buf, bit_depth, &mut packed_opt_buf);
 
-            if packed_opt != packed_init {
-                predictor.restore(&snap_before);
-                let n = apply_filter_bpp1_into(f, &packed_opt, above, &mut filtered_buf);
-                let size_opt = predictor.feed_row(&filtered_buf[..n]);
+            if packed_opt_buf != packed_init {
+                let n = apply_filter_bpp1_into(f, &packed_opt_buf, above, &mut filtered_buf);
+                let size_opt = predictor.feed_row_trial(&filtered_buf[..n]);
 
-                if best_opt.as_ref().is_none_or(|b| size_opt < b.size) {
-                    best_opt = Some(FilterResult {
-                        filter: f,
-                        indices: opt_row,
-                        packed: packed_opt,
-                        size: size_opt,
-                    });
+                if best_opt.is_none_or(|(_, bs)| size_opt < bs) {
+                    best_opt = Some((f, size_opt));
+                    best_opt_indices.copy_from_slice(&opt_row_buf);
+                    best_opt_packed.copy_from_slice(&packed_opt_buf);
                 }
             }
         }
 
-        let bi = best_init.unwrap(); // always exists
-        let indices_differ = best_opt.as_ref().is_some_and(|bo| bo.packed != bi.packed);
+        let (bi_filter, bi_size) = best_init.unwrap();
+        let indices_differ = best_opt.is_some() && best_opt_packed != packed_init;
 
-        if let Some(pend) = pending.take() {
-            // Resolve the pending row by evaluating current row under both paths
-
-            // Current row under prev=initial path
-            predictor.restore_owned(pend.snap_init);
-            let above_init = &pend.packed_init;
-            let top_init = select_top_k_filters(&packed_init, above_init);
-
-            let mut best_on_init: Option<(usize, Vec<u8>, Vec<u8>, u8)> = None;
-            let snap_init_base = predictor.snapshot();
-
-            for &f in &top_init {
-                // Initial indices
-                predictor.restore(&snap_init_base);
-                let n = apply_filter_bpp1_into(f, &packed_init, above_init, &mut filtered_buf);
-                let s = predictor.feed_row(&filtered_buf[..n]);
-                if best_on_init.as_ref().is_none_or(|b| s < b.0) {
-                    best_on_init = Some((s, initial_row.to_vec(), packed_init.clone(), f));
-                }
-
-                // Optimized indices (re-optimize for this context)
-                let opt = dp_row_optimize(
-                    width,
-                    f,
-                    &candidates,
-                    row_start,
-                    above_init,
-                    bit_depth,
-                    row_bytes,
-                );
-                let mut po = vec![0u8; row_bytes];
-                pack_row(&opt, bit_depth, &mut po);
-                if po != packed_init {
-                    predictor.restore(&snap_init_base);
-                    let n = apply_filter_bpp1_into(f, &po, above_init, &mut filtered_buf);
-                    let s = predictor.feed_row(&filtered_buf[..n]);
-                    if best_on_init.as_ref().is_none_or(|b| s < b.0) {
-                        best_on_init = Some((s, opt, po, f));
-                    }
-                }
-            }
-
-            // Current row under prev=optimized path
-            predictor.restore_owned(pend.snap_opt);
-            let above_opt = &pend.packed_opt;
-            let top_opt = select_top_k_filters(&packed_init, above_opt);
-
-            let mut best_on_opt: Option<(usize, Vec<u8>, Vec<u8>, u8)> = None;
-            let snap_opt_base = predictor.snapshot();
-
-            for &f in &top_opt {
-                predictor.restore(&snap_opt_base);
-                let n = apply_filter_bpp1_into(f, &packed_init, above_opt, &mut filtered_buf);
-                let s = predictor.feed_row(&filtered_buf[..n]);
-                if best_on_opt.as_ref().is_none_or(|b| s < b.0) {
-                    best_on_opt = Some((s, initial_row.to_vec(), packed_init.clone(), f));
-                }
-
-                let opt = dp_row_optimize(
-                    width,
-                    f,
-                    &candidates,
-                    row_start,
-                    above_opt,
-                    bit_depth,
-                    row_bytes,
-                );
-                let mut po = vec![0u8; row_bytes];
-                pack_row(&opt, bit_depth, &mut po);
-                if po != packed_init {
-                    predictor.restore(&snap_opt_base);
-                    let n = apply_filter_bpp1_into(f, &po, above_opt, &mut filtered_buf);
-                    let s = predictor.feed_row(&filtered_buf[..n]);
-                    if best_on_opt.as_ref().is_none_or(|b| s < b.0) {
-                        best_on_opt = Some((s, opt, po, f));
-                    }
-                }
-            }
-
-            // Compare: (prev=init total, prev=opt total) to decide both rows
-            let total_init = pend.size_init + best_on_init.as_ref().map_or(usize::MAX, |b| b.0);
-            let total_opt = pend.size_opt + best_on_opt.as_ref().map_or(usize::MAX, |b| b.0);
-
-            let prev_start = pend.pending_y * width;
-            if total_opt < total_init {
-                // Use optimized for previous row
-                optimized_indices[prev_start..prev_start + width]
-                    .copy_from_slice(&pend.opt_indices);
-                committed_packed.copy_from_slice(&pend.packed_opt);
-
-                if let Some((size, ref cur_indices, ref cur_packed, cur_f)) = best_on_opt {
-                    if cur_indices != initial_row {
-                        optimized_indices[row_start..row_start + width]
-                            .copy_from_slice(cur_indices);
-                    }
-                    // Commit to predictor on the opt path
-                    predictor.restore_owned(snap_opt_base);
-                    let n = apply_filter_bpp1_into(cur_f, cur_packed, above_opt, &mut filtered_buf);
-                    predictor.feed_row(&filtered_buf[..n]);
-                    committed_packed.copy_from_slice(cur_packed);
-                    committed_size = size;
-                }
-            } else {
-                // Use initial for previous row (no change needed)
-                committed_packed.copy_from_slice(&pend.packed_init);
-
-                if let Some((size, ref cur_indices, ref cur_packed, cur_f)) = best_on_init {
-                    if cur_indices != initial_row {
-                        optimized_indices[row_start..row_start + width]
-                            .copy_from_slice(cur_indices);
-                    }
-                    predictor.restore_owned(snap_init_base);
-                    let n =
-                        apply_filter_bpp1_into(cur_f, cur_packed, above_init, &mut filtered_buf);
-                    predictor.feed_row(&filtered_buf[..n]);
-                    committed_packed.copy_from_slice(cur_packed);
-                    committed_size = size;
-                }
-            }
-        } else if indices_differ {
-            let bo = best_opt.unwrap();
+        if indices_differ {
+            let (bo_filter, bo_size) = best_opt.unwrap();
 
             // Check if optimization looks promising (2+ bytes smaller)
-            if bo.size + 2 < bi.size {
-                // Defer decision to next row via row-pair lookahead
+            if bo_size + 2 < bi_size {
+                // Defer decision to next row with ONE single memcpy (reusing
+                // `saved_snap`'s 256 KB Box allocation) + ONE O(1) swap:
+                // 1. Copy pre-row state into `saved_snap`
+                // 2. Feed `init` into `predictor`
+                // 3. Swap: `saved_snap` now holds `init`, `predictor` is back at pre-row
+                // 4. Feed `opt` into `predictor`
+                match saved_snap.as_mut() {
+                    Some(dst) => predictor.snapshot_into(dst),
+                    None => saved_snap = Some(predictor.snapshot()),
+                }
 
-                // Create snapshot for init path
-                predictor.restore(&snap_before);
-                let n = apply_filter_bpp1_into(bi.filter, &bi.packed, above, &mut filtered_buf);
+                let n = apply_filter_bpp1_into(bi_filter, &packed_init, above, &mut filtered_buf);
                 let size_init = predictor.feed_row(&filtered_buf[..n]);
-                let snap_init = predictor.snapshot();
 
-                // Create snapshot for opt path
-                predictor.restore(&snap_before);
-                let n = apply_filter_bpp1_into(bo.filter, &bo.packed, above, &mut filtered_buf);
+                predictor.swap_snapshot(saved_snap.as_mut().unwrap());
+
+                let n =
+                    apply_filter_bpp1_into(bo_filter, &best_opt_packed, above, &mut filtered_buf);
                 let size_opt = predictor.feed_row(&filtered_buf[..n]);
-                let snap_opt = predictor.snapshot();
 
                 pending = Some(Pending {
-                    snap_init,
-                    packed_init: bi.packed,
+                    packed_init: packed_init.clone(),
                     size_init,
-                    snap_opt,
-                    packed_opt: bo.packed,
+                    packed_opt: best_opt_packed.clone(),
                     size_opt,
                     pending_y: y,
-                    opt_indices: bo.indices,
+                    opt_indices: best_opt_indices.clone(),
                 });
                 continue; // Don't update committed yet
             }
-
-            // Not promising enough to defer — commit initial
-            predictor.restore(&snap_before);
-            let n = apply_filter_bpp1_into(bi.filter, &bi.packed, above, &mut filtered_buf);
-            committed_size = predictor.feed_row(&filtered_buf[..n]);
-            committed_packed.copy_from_slice(&bi.packed);
-        } else {
-            // No optimization possible — commit best initial
-            predictor.restore(&snap_before);
-            let n = apply_filter_bpp1_into(bi.filter, &bi.packed, above, &mut filtered_buf);
-            committed_size = predictor.feed_row(&filtered_buf[..n]);
-            committed_packed.copy_from_slice(&bi.packed);
         }
+
+        // Commit best initial (predictor is already at pre-row state — zero restore!)
+        let n = apply_filter_bpp1_into(bi_filter, &packed_init, above, &mut filtered_buf);
+        committed_size = predictor.feed_row(&filtered_buf[..n]);
+        committed_packed.copy_from_slice(&packed_init);
     }
 
     // Resolve any pending last row
