@@ -13,7 +13,7 @@
 #   pub types (struct/enum/trait/alias)        24
 #   pub consts/statics                          3
 #   free functions                             75
-#   inherent methods                           67
+#   inherent methods                           65
 #   struct fields                              56
 #   enum variants                              40
 #   re-exports                                  2
@@ -22,7 +22,7 @@
 #   auto-trait exceptions                       5
 #
 # per-module pub lines:
-#   (root)                           31
+#   (root)                           29
 #   _dev                             96
 #   _internals                       27
 #   dither                           28
@@ -34,7 +34,7 @@
 #   palette                          27
 #   remap                            14
 
-## items (233 lines)
+## items (231 lines)
 
 pub const fn oklab::OKLab::new(f32, f32, f32) -> Self
 pub const fn oklab::OKLab::with_alpha(self, f32) -> oklab::OKLabA
@@ -45,13 +45,11 @@ pub enum remap::RunPriority [also: _dev::remap, _internals]
 pub fn QuantizeConfig::_with_adaptive_dither(self) -> Self
 pub fn QuantizeConfig::_with_blue_noise_dither(self) -> Self
 pub fn QuantizeConfig::_with_dither_strength(self, f32) -> Self
-pub fn QuantizeConfig::_with_floyd_steinberg_ign_dither(self) -> Self
 pub fn QuantizeConfig::_with_joint_deflate_effort(self, u32) -> Self
 pub fn QuantizeConfig::_with_joint_tolerance(self, f32) -> Self
 pub fn QuantizeConfig::_with_linear_dither(self) -> Self
 pub fn QuantizeConfig::_with_no_dither(self) -> Self
 pub fn QuantizeConfig::_with_ordered_dither(self) -> Self
-pub fn QuantizeConfig::_with_ordered_ign_dither(self) -> Self
 pub fn QuantizeConfig::_with_run_priority_compression(self) -> Self
 pub fn QuantizeConfig::_with_run_priority_quality(self) -> Self
 pub fn QuantizeConfig::_with_sierra_lite_dither(self) -> Self

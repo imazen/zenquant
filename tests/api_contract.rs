@@ -505,6 +505,7 @@ fn dither_override_resolves_dispatch_and_works_across_paths() {
         (Dither::None, "None"),
         (Dither::OrderedIgn, "OrderedIgn"),
         (Dither::BlueNoise, "BlueNoise"),
+        (Dither::FloydSteinberg, "FloydSteinberg"),
         (Dither::FloydSteinbergIgn, "FloydSteinbergIgn"),
     ] {
         for opt in [OptimizeFor::Balanced, OptimizeFor::Quality] {
@@ -553,29 +554,11 @@ fn dither_override_resolves_dispatch_and_works_across_paths() {
         assert_eq!(t1, t2);
     }
 
-    // Hidden internal helpers match the public Dither variants.
-    for (cfg, expected_name) in [
-        (
-            QuantizeConfig::new(OutputFormat::Png)
-                .with_max_colors(24)
-                ._with_ordered_ign_dither(),
-            "OrderedIgn",
-        ),
-        (
-            QuantizeConfig::new(OutputFormat::Png)
-                .with_max_colors(24)
-                ._with_floyd_steinberg_ign_dither(),
-            "FloydSteinbergIgn",
-        ),
-    ] {
-        let (_, disp) = quantize_with_dispatch(&rgb, w, h, &cfg, &enough::Unstoppable).unwrap();
-        assert_eq!(disp.dither, expected_name);
-    }
-
     #[cfg(feature = "joint")]
     {
         for (dither, expected_name) in [
             (Dither::OrderedIgn, "OrderedIgn"),
+            (Dither::FloydSteinberg, "FloydSteinberg"),
             (Dither::FloydSteinbergIgn, "FloydSteinbergIgn"),
         ] {
             let cfg = QuantizeConfig::new(OutputFormat::PngMinSize)

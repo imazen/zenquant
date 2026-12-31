@@ -60,6 +60,7 @@ fn modes(c: QuantizeConfig, d: usize) -> QuantizeConfig {
         4 => c._with_linear_dither(),
         5 => c._with_ordered_dither(),
         6 => c.with_dither(crate::Dither::OrderedIgn),
+        7 => c.with_dither(crate::Dither::FloydSteinberg),
         _ => c.with_dither(crate::Dither::FloydSteinbergIgn),
     }
 }
@@ -80,7 +81,7 @@ fn report_observes_actual_kernel_parameters_across_full_dispatch_grid() {
         OutputFormat::WebpLossless,
     ] {
         for q in [Quality::Fast, Quality::Balanced, Quality::Best] {
-            for d in 0..8 {
+            for d in 0..9 {
                 for target in [None, Some(95.), Some(85.), Some(75.), Some(65.), Some(60.)] {
                     let mut c = modes(QuantizeConfig::new(f).with_quality(q).with_max_colors(4), d);
                     if let Some(t) = target {

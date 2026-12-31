@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenquant.txt 206 lines (supported surface) | zenquant.features.txt 3 added (features: color-spaces,imgref-interop,joint,rgb-interop,std) | zenquant.internal.txt 254 lines (162 hidden + 274 excluded-feature)
+# files: zenquant.txt 207 lines (supported surface) | zenquant.features.txt 3 added (features: color-spaces,imgref-interop,joint,rgb-interop,std) | zenquant.internal.txt 252 lines (160 hidden + 274 excluded-feature)
 
 ## summary
 #
@@ -15,17 +15,17 @@
 #   free functions                             20
 #   inherent methods                           47
 #   struct fields                              60
-#   enum variants                              43
+#   enum variants                              44
 #   re-exports                                  5
 #   trait roster entries (type × trait)        66
 #   auto-trait-complete types                   6
 #   auto-trait exceptions                       5
 #
 # per-module pub lines:
-#   (root)                          157
+#   (root)                          158
 #   error                            34
 
-## items (189 lines)
+## items (190 lines)
 
 pub mod zenquant
 pub use Img
@@ -69,6 +69,7 @@ pub error::QuantizeError::ZeroDimension
 #[non_exhaustive] pub enum Dither
 pub Dither::Auto
 pub Dither::BlueNoise
+pub Dither::FloydSteinberg
 pub Dither::FloydSteinbergIgn
 pub Dither::None
 pub Dither::OrderedIgn

@@ -288,6 +288,61 @@ pub(crate) fn ign_from_phase(u: u32) -> f32 {
     ((r >> 40) as u32) as f32 * (1.0 / 16_777_216.0) - 0.5
 }
 
+/// Incremental scanline stepper for fixed-point Interleaved Gradient Noise.
+///
+/// Steps `u` by `+IGN_KX` on forward scanlines and `-IGN_KX` on serpentine
+/// reverse scanlines without per-pixel multiplies.
+#[derive(Clone, Copy)]
+pub(crate) struct IgnRow {
+    u: u32,
+}
+
+impl IgnRow {
+    /// Initialize at the starting column of scanline `y` (`0` if `forward`, `width - 1` otherwise).
+    #[inline(always)]
+    pub(crate) fn new(y: usize, width: usize, forward: bool) -> Self {
+        let base = (y as u32).wrapping_mul(IGN_KY);
+        let u = if forward {
+            base
+        } else {
+            base.wrapping_add((width.saturating_sub(1) as u32).wrapping_mul(IGN_KX))
+        };
+        Self { u }
+    }
+
+    /// Advance phase by one column without evaluating `ign_from_phase` (for skipped pixels).
+    #[inline(always)]
+    pub(crate) fn advance(&mut self, forward: bool) {
+        self.u = if forward {
+            self.u.wrapping_add(IGN_KX)
+        } else {
+            self.u.wrapping_sub(IGN_KX)
+        };
+    }
+
+    /// Evaluate the current pixel's IGN threshold in `[-0.5, 0.5)` and advance to the next column.
+    #[inline(always)]
+    pub(crate) fn next(&mut self, forward: bool) -> f32 {
+        let v = ign_from_phase(self.u);
+        self.advance(forward);
+        v
+    }
+}
+
+/// Ulichney (1987) IGN-perturbed Floyd-Steinberg weights `(w_right, w_bl, w_b, w_br)`.
+///
+/// Sum is identically `16 / 16 = 1.0` for all `d in [-0.5, 0.5)`, and all four
+/// weights remain strictly positive.
+#[inline(always)]
+pub(crate) fn fs_ign_weights(d: f32) -> (f32, f32, f32, f32) {
+    (
+        (7.0 + d) * (1.0 / 16.0),
+        (3.0 - d) * (1.0 / 16.0),
+        (5.0 - d) * (1.0 / 16.0),
+        (1.0 + d) * (1.0 / 16.0),
+    )
+}
+
 /// Position-deterministic Interleaved Gradient Noise threshold in `[-0.5, 0.5)`.
 ///
 /// Equivalent to `fract(52.9829189 * fract(0.06711056 * x + 0.00583715 * y)) - 0.5`
@@ -391,5 +446,36 @@ mod tests {
         let std = (sum_sq / n as f64 - mean * mean).sqrt();
         assert!(mean.abs() < 0.02, "large-coord IGN mean {mean:.5}");
         assert!((std - 0.28868).abs() < 0.02, "large-coord IGN std {std:.5}");
+    }
+
+    #[test]
+    fn ign_row_matches_ign_threshold_with_forward_reverse_and_skips() {
+        for &(width, height) in &[(0usize, 0usize), (1, 1), (7, 5), (32, 19)] {
+            for y in 0..height {
+                let forward = y % 2 == 0;
+                let mut row = IgnRow::new(y, width, forward);
+                for x_step in 0..width {
+                    let x = if forward { x_step } else { width - 1 - x_step };
+                    if (x + y) % 3 == 0 {
+                        row.advance(forward);
+                    } else {
+                        let got = row.next(forward);
+                        let expected = ign_threshold(x, y);
+                        assert_eq!(
+                            got.to_bits(),
+                            expected.to_bits(),
+                            "IgnRow mismatch at ({x}, {y}) in {width}x{height}"
+                        );
+                    }
+                }
+            }
+        }
+        // Verify exact weight sum = 1.0 and positivity across the full range.
+        for i in 0..64 {
+            let d = ign_threshold(i, i * 3);
+            let (w_r, w_bl, w_b, w_br) = fs_ign_weights(d);
+            assert!(w_r > 0.0 && w_bl > 0.0 && w_b > 0.0 && w_br > 0.0);
+            assert!((w_r + w_bl + w_b + w_br - 1.0).abs() < 1e-6);
+        }
     }
 }

@@ -90,7 +90,7 @@ impl Sink for Capture {
                 (Quality::Balanced, _) => "balanced-compression",
                 (Quality::Fast, _) => "fast-compression",
             }),
-            dither: match c.dither_mode {
+            dither: match c.resolved_dither_mode() {
                 dither::DitherMode::None => "None",
                 dither::DitherMode::Adaptive => "Adaptive",
                 dither::DitherMode::SierraLite => "SierraLite",
