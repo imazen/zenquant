@@ -4,7 +4,8 @@ macro_rules! config {
         let f = match $fmt {
             0 => $k::OutputFormat::Png,
             1 => $k::OutputFormat::PngJoint,
-            _ => $k::OutputFormat::PngMinSize,
+            2 => $k::OutputFormat::PngMinSize,
+            _ => $k::OutputFormat::Gif,
         };
         let q = match $quality {
             0 => $k::Quality::Fast,
@@ -25,7 +26,11 @@ macro_rules! config {
             2 => c._with_sierra_lite_dither(),
             3 => c._with_blue_noise_dither(),
             4 => c._with_linear_dither(),
-            _ => c._with_ordered_dither(),
+            5 => c._with_ordered_dither(),
+            6 => c.with_dither($k::Dither::Auto),
+            7 => c.with_dither($k::Dither::OrderedIgn),
+            8 => c.with_dither($k::Dither::FloydSteinberg),
+            _ => c.with_dither($k::Dither::FloydSteinbergIgn),
         };
         if let Some(t) = $target {
             c.with_target_ssim2(t)
@@ -60,10 +65,10 @@ fn parity() {
         for kind in 0..3 {
             let p = image(w, h, kind);
             let rgb: Vec<_> = p.iter().map(|c| rgb::RGB::new(c.r, c.g, c.b)).collect();
-            for fmt in 0..3 {
+            for fmt in 0..4 {
                 for quality in 0..3 {
                     for opt in 0..2 {
-                        for dither in 0..6 {
+                        for dither in 0..10 {
                             for target in
                                 [None, Some(95.), Some(85.), Some(75.), Some(65.), Some(60.)]
                             {
@@ -117,7 +122,9 @@ fn parity() {
                                 assert_eq!(rgb_report.optimize_for, report.optimize_for);
                                 assert_eq!(
                                     report.joint_used,
-                                    cfg!(feature = "joint") && fmt != 0 && !report.exact_palette
+                                    cfg!(feature = "joint")
+                                        && matches!(fmt, 1 | 2)
+                                        && !report.exact_palette
                                 );
                                 if opt == 0 && quality == 0 && dither == 1 && target.is_none() {
                                     assert_eq!(report.dither, "Ordered");

@@ -6,6 +6,11 @@
 
 ### Added
 
+- Configurable dithering via `Dither` (`Auto`, `None`, `OrderedIgn`, `BlueNoise`, `FloydSteinberg`, `FloydSteinbergIgn`) and `QuantizeConfig::with_dither`: adds exact `no_std` fixed-point Interleaved Gradient Noise ordered dithering (`OrderedIgn`) and serpentine OKLab Floyd-Steinberg with IGN weight perturbation (`FloydSteinbergIgn`) across RGB, binary-alpha RGBA, full-alpha RGBA, and `TemporalRemapper`.
+
+### Fixed
+
+- Apply the `0.05` OKLab(A) incoming error-radius clamp consistently to binary-alpha and full-alpha RGBA `FloydSteinberg` / `FloydSteinbergIgn` paths (matching RGB and preventing error runaway across sparse alpha ramps while keeping `a == 255` opaque pixels pinned to `alpha = 1.0`).
 - Quantize sRGB RGB8 and straight RGBA8 zenpixels views, build shared palettes, remap frames (`remap_view` / `remap_rgba_view`) and detect scene cuts with one optional pulse. Packed views borrow the caller's pixels.
 - Opt-in `color-spaces` feature (backed by `zenpixels-convert`) for non-sRGB SDR parametric RGB views (Display P3, BT.2020, AdobeRGB, Linear RGB, and custom PNG `gAMA`/`cHRM`), quantizing in accurate OKLab while preserving native palette byte encoding and reporting `color_space()` on `QuantizeResult` and `TemporalRemapper`.
 

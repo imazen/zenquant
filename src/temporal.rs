@@ -27,7 +27,7 @@ use num_traits::Float;
 use whereat::{ResultAtExt, at};
 
 use crate::blue_noise;
-use crate::dither::DitherMode;
+use crate::dither::{DitherMode, clamp_fs_in_err_3ch, clamp_fs_in_err_4ch};
 use crate::error::{QuantizeError, Result, check_stop};
 use crate::masking;
 use crate::oklab::OKLab;
@@ -41,7 +41,6 @@ use crate::{Quality, QuantizeConfig, QuantizeTuning, resolve_config};
 pub(crate) const DEFAULT_TEMPORAL_TOLERANCE: f32 = 0.005;
 
 const POLL_PIXELS: usize = 8192;
-const MAX_FS_IN_ERR_SQ: f32 = 0.0025; // 0.05 OKLab radius
 
 // Only modify staging storage until the frame has passed its final stop check.
 // A retry must discard any partially staged reference left by cancellation.
@@ -252,7 +251,10 @@ impl TemporalRemapper {
         );
         let run_lambda = self.effective_run_lambda(use_masking);
         let need_weights = !(self.quality_first
-            && self.effective_config.dither_mode == DitherMode::FloydSteinberg
+            && matches!(
+                self.effective_config.resolved_dither_mode(),
+                DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn
+            )
             && run_lambda == 0.0);
         let weights = if need_weights {
             if use_masking {
@@ -288,7 +290,7 @@ impl TemporalRemapper {
                 &self.palette,
                 width,
                 height,
-                self.effective_config.dither_mode,
+                self.effective_config.resolved_dither_mode(),
                 self.effective_config.run_priority.bias(),
                 self.tuning.dither_strength,
                 prev_idx_slice,
@@ -413,7 +415,10 @@ impl TemporalRemapper {
         );
         let run_lambda = self.effective_run_lambda(use_masking);
         let need_weights = !(self.quality_first
-            && self.effective_config.dither_mode == DitherMode::FloydSteinberg
+            && matches!(
+                self.effective_config.resolved_dither_mode(),
+                DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn
+            )
             && run_lambda == 0.0);
         let weights = if need_weights {
             if use_masking {
@@ -463,7 +468,7 @@ impl TemporalRemapper {
                     pal_alpha,
                     width,
                     height,
-                    self.effective_config.dither_mode,
+                    self.effective_config.resolved_dither_mode(),
                     self.tuning.dither_strength,
                     prev_idx_slice,
                     tol,
@@ -485,7 +490,7 @@ impl TemporalRemapper {
                     &self.palette,
                     width,
                     height,
-                    self.effective_config.dither_mode,
+                    self.effective_config.resolved_dither_mode(),
                     self.effective_config.run_priority.bias(),
                     self.tuning.dither_strength,
                     prev_idx_slice,
@@ -613,8 +618,6 @@ fn temporal_dither_rgb_tier(
     indices: &mut [u8],
     stop: &dyn enough::Stop,
 ) -> Result<()> {
-    let entries = palette.entries_oklab();
-    let half_min_sep = palette.half_min_sep_sq();
     let poll_stride = (POLL_PIXELS / width.max(1)).max(1);
 
     if mode == DitherMode::None {
@@ -644,47 +647,177 @@ fn temporal_dither_rgb_tier(
         return Ok(());
     }
 
-    if mode == DitherMode::BlueNoise {
-        let noise_l = dither_strength * 0.15;
-        let noise_ab = dither_strength * 0.06;
-        for y in 0..height {
-            if y % poll_stride == 0 {
-                check_stop(stop)?;
-            }
-            let row = y * width;
-            for x in 0..width {
-                let i = row + x;
-                let orig = labs[i];
-                if let Some(prev) = prev_indices
-                    && orig.distance_sq(ref_lab[i]) <= tol_sq
-                {
-                    indices[i] = prev[i];
-                    locked_mask[i] = 1;
-                    continue;
-                }
-                let t = blue_noise::threshold(x, y);
-                let noisy = OKLab::new(
-                    (orig.l + t * noise_l).clamp(-0.05, 1.05),
-                    (orig.a + t * noise_ab).clamp(-0.55, 0.55),
-                    (orig.b + t * noise_ab).clamp(-0.55, 0.55),
-                );
-                let p = pixels[i];
-                let seed = palette.nearest_cached(p.r, p.g, p.b);
-                let (chosen, _) =
-                    simd::nearest_seeded_oklab_fallback_simd(token, palette, noisy, seed);
-                indices[i] = chosen;
-                ref_lab[i] = orig;
-                locked_mask[i] = 0;
-            }
+    if matches!(mode, DitherMode::BlueNoise | DitherMode::OrderedIgn) {
+        if mode == DitherMode::OrderedIgn {
+            return temporal_ordered_rgb::<_, true>(
+                token,
+                pixels,
+                labs,
+                palette,
+                width,
+                height,
+                dither_strength,
+                prev_indices,
+                tol_sq,
+                ref_lab,
+                locked_mask,
+                indices,
+                poll_stride,
+                stop,
+            );
         }
-        return Ok(());
+        return temporal_ordered_rgb::<_, false>(
+            token,
+            pixels,
+            labs,
+            palette,
+            width,
+            height,
+            dither_strength,
+            prev_indices,
+            tol_sq,
+            ref_lab,
+            locked_mask,
+            indices,
+            poll_stride,
+            stop,
+        );
     }
 
+    if mode == DitherMode::FloydSteinbergIgn {
+        temporal_diffuse_rgb::<_, true>(
+            token,
+            pixels,
+            labs,
+            weights,
+            palette,
+            width,
+            height,
+            mode,
+            run_bias,
+            dither_strength,
+            prev_indices,
+            tol_sq,
+            ref_lab,
+            locked_mask,
+            indices,
+            poll_stride,
+            stop,
+        )
+    } else {
+        temporal_diffuse_rgb::<_, false>(
+            token,
+            pixels,
+            labs,
+            weights,
+            palette,
+            width,
+            height,
+            mode,
+            run_bias,
+            dither_strength,
+            prev_indices,
+            tol_sq,
+            ref_lab,
+            locked_mask,
+            indices,
+            poll_stride,
+            stop,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn temporal_ordered_rgb<T: magetypes::simd::backends::F32x8Convert, const USE_IGN: bool>(
+    token: T,
+    pixels: &[crate::packed::Rgb8],
+    labs: &[OKLab],
+    palette: &Palette,
+    width: usize,
+    height: usize,
+    dither_strength: f32,
+    prev_indices: Option<&[u8]>,
+    tol_sq: f32,
+    ref_lab: &mut [OKLab],
+    locked_mask: &mut [u8],
+    indices: &mut [u8],
+    poll_stride: usize,
+    stop: &dyn enough::Stop,
+) -> Result<()> {
+    let noise_l = dither_strength * 0.15;
+    let noise_ab = dither_strength * 0.06;
+    for y in 0..height {
+        if y % poll_stride == 0 {
+            check_stop(stop)?;
+        }
+        let row = y * width;
+        let mut ign = blue_noise::IgnRow::new(y, width, true);
+        for x in 0..width {
+            let i = row + x;
+            let orig = labs[i];
+            if let Some(prev) = prev_indices
+                && orig.distance_sq(ref_lab[i]) <= tol_sq
+            {
+                if USE_IGN {
+                    ign.advance(true);
+                }
+                indices[i] = prev[i];
+                locked_mask[i] = 1;
+                continue;
+            }
+            let t = if USE_IGN {
+                ign.next(true)
+            } else {
+                blue_noise::threshold(x, y)
+            };
+            let noisy = OKLab::new(
+                (orig.l + t * noise_l).clamp(-0.05, 1.05),
+                (orig.a + t * noise_ab).clamp(-0.55, 0.55),
+                (orig.b + t * noise_ab).clamp(-0.55, 0.55),
+            );
+            let p = pixels[i];
+            let seed = palette.nearest_cached(p.r, p.g, p.b);
+            let (chosen, _) = simd::nearest_seeded_oklab_fallback_simd(token, palette, noisy, seed);
+            indices[i] = chosen;
+            ref_lab[i] = orig;
+            locked_mask[i] = 0;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn temporal_diffuse_rgb<T: magetypes::simd::backends::F32x8Convert, const IGN_JITTER: bool>(
+    token: T,
+    pixels: &[crate::packed::Rgb8],
+    labs: &[OKLab],
+    weights: &[f32],
+    palette: &Palette,
+    width: usize,
+    height: usize,
+    mode: DitherMode,
+    run_bias: f32,
+    dither_strength: f32,
+    prev_indices: Option<&[u8]>,
+    tol_sq: f32,
+    ref_lab: &mut [OKLab],
+    locked_mask: &mut [u8],
+    indices: &mut [u8],
+    poll_stride: usize,
+    stop: &dyn enough::Stop,
+) -> Result<()> {
+    let entries = palette.entries_oklab();
+    let half_min_sep = palette.half_min_sep_sq();
     let adaptive = matches!(
         mode,
         DitherMode::Adaptive | DitherMode::SierraLite | DitherMode::Linear | DitherMode::Ordered
     );
-    let is_fs_quality = mode == DitherMode::FloydSteinberg;
+    let is_fs_quality = matches!(
+        mode,
+        DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn
+    );
     let use_sierra = mode == DitherMode::SierraLite;
     let linear = mode == DitherMode::Linear;
     let use_fallback =
@@ -714,6 +847,7 @@ fn temporal_dither_rgb_tier(
         let mut nr_curr_a = 0.0f32;
         let mut nr_curr_b = 0.0f32;
         let mut prev_idx_run: Option<u8> = None;
+        let mut ign = blue_noise::IgnRow::new(y, width, forward);
 
         for step in 0..width {
             let x = if forward { step } else { width - 1 - step };
@@ -734,22 +868,18 @@ fn temporal_dither_rgb_tier(
             } else {
                 let ce = cur_err[x];
                 let w_in = if adaptive { weights[i] } else { 1.0 };
-                let mut in_l = (ce[0] + carry_l) * w_in;
-                let mut in_a = (ce[1] + carry_a) * w_in;
-                let mut in_b = (ce[2] + carry_b) * w_in;
-                if is_fs_quality {
-                    let m2 = in_l * in_l + in_a * in_a + in_b * in_b;
-                    if m2 > MAX_FS_IN_ERR_SQ {
-                        let s = (MAX_FS_IN_ERR_SQ / m2).sqrt();
-                        in_l *= s;
-                        in_a *= s;
-                        in_b *= s;
-                    }
-                }
-                let cur_l = (orig.l + in_l).clamp(-0.05, 1.05);
-                let cur_a = (orig.a + in_a).clamp(-0.55, 0.55);
-                let cur_b = (orig.b + in_b).clamp(-0.55, 0.55);
-                let current = OKLab::new(cur_l, cur_a, cur_b);
+                let in_l = (ce[0] + carry_l) * w_in;
+                let in_a = (ce[1] + carry_a) * w_in;
+                let in_b = (ce[2] + carry_b) * w_in;
+                let current = if is_fs_quality {
+                    clamp_fs_in_err_3ch(orig, in_l, in_a, in_b)
+                } else {
+                    OKLab::new(
+                        (orig.l + in_l).clamp(-0.05, 1.05),
+                        (orig.a + in_a).clamp(-0.55, 0.55),
+                        (orig.b + in_b).clamp(-0.55, 0.55),
+                    )
+                };
 
                 let p = pixels[i];
                 let seed = palette.nearest_cached(p.r, p.g, p.b);
@@ -793,9 +923,9 @@ fn temporal_dither_rgb_tier(
                 let cl = entries[c as usize];
                 (
                     c,
-                    (cur_l - cl.l) * dither_strength,
-                    (cur_a - cl.a) * dither_strength,
-                    (cur_b - cl.b) * dither_strength,
+                    (current.l - cl.l) * dither_strength,
+                    (current.a - cl.a) * dither_strength,
+                    (current.b - cl.b) * dither_strength,
                 )
             };
 
@@ -811,7 +941,12 @@ fn temporal_dither_rgb_tier(
                 }
             }
 
-            let w_right = if use_sierra { 0.5 } else { 7.0 / 16.0 };
+            let (w_r, w_bl, w_b, w_br) = if IGN_JITTER {
+                blue_noise::fs_ign_weights(ign.next(forward))
+            } else {
+                (7.0 / 16.0, 3.0 / 16.0, 5.0 / 16.0, 1.0 / 16.0)
+            };
+            let w_right = if use_sierra { 0.5 } else { w_r };
             carry_l = err_l * w_right;
             carry_a = err_a * w_right;
             carry_b = err_b * w_right;
@@ -835,24 +970,24 @@ fn temporal_dither_rgb_tier(
                     if forward {
                         if x > 0 {
                             next_err[x - 1] = [
-                                nr_prev_l + err_l * (3.0 / 16.0),
-                                nr_prev_a + err_a * (3.0 / 16.0),
-                                nr_prev_b + err_b * (3.0 / 16.0),
+                                nr_prev_l + err_l * w_bl,
+                                nr_prev_a + err_a * w_bl,
+                                nr_prev_b + err_b * w_bl,
                             ];
                         }
                     } else if x + 1 < width {
                         next_err[x + 1] = [
-                            nr_prev_l + err_l * (3.0 / 16.0),
-                            nr_prev_a + err_a * (3.0 / 16.0),
-                            nr_prev_b + err_b * (3.0 / 16.0),
+                            nr_prev_l + err_l * w_bl,
+                            nr_prev_a + err_a * w_bl,
+                            nr_prev_b + err_b * w_bl,
                         ];
                     }
-                    nr_prev_l = nr_curr_l + err_l * (5.0 / 16.0);
-                    nr_prev_a = nr_curr_a + err_a * (5.0 / 16.0);
-                    nr_prev_b = nr_curr_b + err_b * (5.0 / 16.0);
-                    nr_curr_l = err_l * (1.0 / 16.0);
-                    nr_curr_a = err_a * (1.0 / 16.0);
-                    nr_curr_b = err_b * (1.0 / 16.0);
+                    nr_prev_l = nr_curr_l + err_l * w_b;
+                    nr_prev_a = nr_curr_a + err_a * w_b;
+                    nr_prev_b = nr_curr_b + err_b * w_b;
+                    nr_curr_l = err_l * w_br;
+                    nr_curr_a = err_a * w_br;
+                    nr_curr_b = err_b * w_br;
                 }
             }
         }
@@ -891,8 +1026,6 @@ fn temporal_dither_rgba_binary_tier(
 ) -> Result<()> {
     let transparent_index = palette.transparent_index();
     let transparent_idx = transparent_index.unwrap_or(0);
-    let entries = palette.entries_oklab();
-    let half_min_sep = palette.half_min_sep_sq();
     let poll_stride = (POLL_PIXELS / width.max(1)).max(1);
 
     if mode == DitherMode::None {
@@ -928,53 +1061,198 @@ fn temporal_dither_rgba_binary_tier(
         return Ok(());
     }
 
-    if mode == DitherMode::BlueNoise {
-        let noise_l = dither_strength * 0.15;
-        let noise_ab = dither_strength * 0.06;
-        for y in 0..height {
-            if y % poll_stride == 0 {
-                check_stop(stop)?;
-            }
-            let row = y * width;
-            for x in 0..width {
-                let i = row + x;
-                let p = pixels[i];
-                if p.a == 0 {
-                    indices[i] = transparent_idx;
-                    ref_lab[i] = transparent_sentinel();
-                    locked_mask[i] = 1;
-                    continue;
-                }
-                let orig = labs[i];
-                if let Some(prev) = prev_indices
-                    && orig.distance_sq(ref_lab[i]) <= tol_sq
-                {
-                    indices[i] = prev[i];
-                    locked_mask[i] = 1;
-                    continue;
-                }
-                let t = blue_noise::threshold(x, y);
-                let noisy = OKLab::new(
-                    (orig.l + t * noise_l).clamp(-0.05, 1.05),
-                    (orig.a + t * noise_ab).clamp(-0.55, 0.55),
-                    (orig.b + t * noise_ab).clamp(-0.55, 0.55),
-                );
-                let seed = palette.nearest_cached(p.r, p.g, p.b);
-                let (chosen, _) =
-                    simd::nearest_seeded_oklab_fallback_simd(token, palette, noisy, seed);
-                indices[i] = chosen;
-                ref_lab[i] = orig;
-                locked_mask[i] = 0;
-            }
+    if matches!(mode, DitherMode::BlueNoise | DitherMode::OrderedIgn) {
+        if mode == DitherMode::OrderedIgn {
+            return temporal_ordered_rgba_binary::<_, true>(
+                token,
+                pixels,
+                labs,
+                palette,
+                transparent_idx,
+                width,
+                height,
+                dither_strength,
+                prev_indices,
+                tol_sq,
+                ref_lab,
+                locked_mask,
+                indices,
+                poll_stride,
+                stop,
+            );
         }
-        return Ok(());
+        return temporal_ordered_rgba_binary::<_, false>(
+            token,
+            pixels,
+            labs,
+            palette,
+            transparent_idx,
+            width,
+            height,
+            dither_strength,
+            prev_indices,
+            tol_sq,
+            ref_lab,
+            locked_mask,
+            indices,
+            poll_stride,
+            stop,
+        );
     }
 
+    if mode == DitherMode::FloydSteinbergIgn {
+        temporal_diffuse_rgba_binary::<_, true>(
+            token,
+            pixels,
+            labs,
+            weights,
+            palette,
+            transparent_index,
+            transparent_idx,
+            width,
+            height,
+            mode,
+            run_bias,
+            dither_strength,
+            prev_indices,
+            tol_sq,
+            ref_lab,
+            locked_mask,
+            indices,
+            poll_stride,
+            stop,
+        )
+    } else {
+        temporal_diffuse_rgba_binary::<_, false>(
+            token,
+            pixels,
+            labs,
+            weights,
+            palette,
+            transparent_index,
+            transparent_idx,
+            width,
+            height,
+            mode,
+            run_bias,
+            dither_strength,
+            prev_indices,
+            tol_sq,
+            ref_lab,
+            locked_mask,
+            indices,
+            poll_stride,
+            stop,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn temporal_ordered_rgba_binary<T: magetypes::simd::backends::F32x8Convert, const USE_IGN: bool>(
+    token: T,
+    pixels: &[crate::packed::Rgba8],
+    labs: &[OKLab],
+    palette: &Palette,
+    transparent_idx: u8,
+    width: usize,
+    height: usize,
+    dither_strength: f32,
+    prev_indices: Option<&[u8]>,
+    tol_sq: f32,
+    ref_lab: &mut [OKLab],
+    locked_mask: &mut [u8],
+    indices: &mut [u8],
+    poll_stride: usize,
+    stop: &dyn enough::Stop,
+) -> Result<()> {
+    let noise_l = dither_strength * 0.15;
+    let noise_ab = dither_strength * 0.06;
+    for y in 0..height {
+        if y % poll_stride == 0 {
+            check_stop(stop)?;
+        }
+        let row = y * width;
+        let mut ign = blue_noise::IgnRow::new(y, width, true);
+        for x in 0..width {
+            let i = row + x;
+            let p = pixels[i];
+            if p.a == 0 {
+                if USE_IGN {
+                    ign.advance(true);
+                }
+                indices[i] = transparent_idx;
+                ref_lab[i] = transparent_sentinel();
+                locked_mask[i] = 1;
+                continue;
+            }
+            let orig = labs[i];
+            if let Some(prev) = prev_indices
+                && orig.distance_sq(ref_lab[i]) <= tol_sq
+            {
+                if USE_IGN {
+                    ign.advance(true);
+                }
+                indices[i] = prev[i];
+                locked_mask[i] = 1;
+                continue;
+            }
+            let t = if USE_IGN {
+                ign.next(true)
+            } else {
+                blue_noise::threshold(x, y)
+            };
+            let noisy = OKLab::new(
+                (orig.l + t * noise_l).clamp(-0.05, 1.05),
+                (orig.a + t * noise_ab).clamp(-0.55, 0.55),
+                (orig.b + t * noise_ab).clamp(-0.55, 0.55),
+            );
+            let seed = palette.nearest_cached(p.r, p.g, p.b);
+            let (chosen, _) = simd::nearest_seeded_oklab_fallback_simd(token, palette, noisy, seed);
+            indices[i] = chosen;
+            ref_lab[i] = orig;
+            locked_mask[i] = 0;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn temporal_diffuse_rgba_binary<
+    T: magetypes::simd::backends::F32x8Convert,
+    const IGN_JITTER: bool,
+>(
+    token: T,
+    pixels: &[crate::packed::Rgba8],
+    labs: &[OKLab],
+    weights: &[f32],
+    palette: &Palette,
+    transparent_index: Option<u8>,
+    transparent_idx: u8,
+    width: usize,
+    height: usize,
+    mode: DitherMode,
+    run_bias: f32,
+    dither_strength: f32,
+    prev_indices: Option<&[u8]>,
+    tol_sq: f32,
+    ref_lab: &mut [OKLab],
+    locked_mask: &mut [u8],
+    indices: &mut [u8],
+    poll_stride: usize,
+    stop: &dyn enough::Stop,
+) -> Result<()> {
+    let entries = palette.entries_oklab();
+    let half_min_sep = palette.half_min_sep_sq();
     let adaptive = matches!(
         mode,
         DitherMode::Adaptive | DitherMode::SierraLite | DitherMode::Linear | DitherMode::Ordered
     );
-    let is_fs_quality = mode == DitherMode::FloydSteinberg;
+    let is_fs_quality = matches!(
+        mode,
+        DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn
+    );
     let use_sierra = mode == DitherMode::SierraLite;
     let linear = mode == DitherMode::Linear;
     let use_fallback =
@@ -1004,6 +1282,7 @@ fn temporal_dither_rgba_binary_tier(
         let mut nr_curr_a = 0.0f32;
         let mut nr_curr_b = 0.0f32;
         let mut prev_idx_run: Option<u8> = None;
+        let mut ign = blue_noise::IgnRow::new(y, width, forward);
 
         for step in 0..width {
             let x = if forward { step } else { width - 1 - step };
@@ -1030,22 +1309,18 @@ fn temporal_dither_rgba_binary_tier(
                 } else {
                     let ce = cur_err[x];
                     let w_in = if adaptive { weights[i] } else { 1.0 };
-                    let mut in_l = (ce[0] + carry_l) * w_in;
-                    let mut in_a = (ce[1] + carry_a) * w_in;
-                    let mut in_b = (ce[2] + carry_b) * w_in;
-                    if is_fs_quality {
-                        let m2 = in_l * in_l + in_a * in_a + in_b * in_b;
-                        if m2 > MAX_FS_IN_ERR_SQ {
-                            let s = (MAX_FS_IN_ERR_SQ / m2).sqrt();
-                            in_l *= s;
-                            in_a *= s;
-                            in_b *= s;
-                        }
-                    }
-                    let cur_l = (orig.l + in_l).clamp(-0.05, 1.05);
-                    let cur_a = (orig.a + in_a).clamp(-0.55, 0.55);
-                    let cur_b = (orig.b + in_b).clamp(-0.55, 0.55);
-                    let current = OKLab::new(cur_l, cur_a, cur_b);
+                    let in_l = (ce[0] + carry_l) * w_in;
+                    let in_a = (ce[1] + carry_a) * w_in;
+                    let in_b = (ce[2] + carry_b) * w_in;
+                    let current = if is_fs_quality {
+                        clamp_fs_in_err_3ch(orig, in_l, in_a, in_b)
+                    } else {
+                        OKLab::new(
+                            (orig.l + in_l).clamp(-0.05, 1.05),
+                            (orig.a + in_a).clamp(-0.55, 0.55),
+                            (orig.b + in_b).clamp(-0.55, 0.55),
+                        )
+                    };
 
                     let seed = palette.nearest_cached(p.r, p.g, p.b);
                     let (dithered_best, dithered_dist) =
@@ -1090,9 +1365,9 @@ fn temporal_dither_rgba_binary_tier(
                     let cl = entries[c as usize];
                     (
                         c,
-                        (cur_l - cl.l) * dither_strength,
-                        (cur_a - cl.a) * dither_strength,
-                        (cur_b - cl.b) * dither_strength,
+                        (current.l - cl.l) * dither_strength,
+                        (current.a - cl.a) * dither_strength,
+                        (current.b - cl.b) * dither_strength,
                     )
                 }
             };
@@ -1109,7 +1384,17 @@ fn temporal_dither_rgba_binary_tier(
                 }
             }
 
-            let w_right = if use_sierra { 0.5 } else { 7.0 / 16.0 };
+            let (w_r, w_bl, w_b, w_br) = if IGN_JITTER {
+                if p.a == 0 {
+                    ign.advance(forward);
+                    (0.0, 0.0, 0.0, 0.0)
+                } else {
+                    blue_noise::fs_ign_weights(ign.next(forward))
+                }
+            } else {
+                (7.0 / 16.0, 3.0 / 16.0, 5.0 / 16.0, 1.0 / 16.0)
+            };
+            let w_right = if use_sierra { 0.5 } else { w_r };
             carry_l = err_l * w_right;
             carry_a = err_a * w_right;
             carry_b = err_b * w_right;
@@ -1133,24 +1418,24 @@ fn temporal_dither_rgba_binary_tier(
                     if forward {
                         if x > 0 {
                             next_err[x - 1] = [
-                                nr_prev_l + err_l * (3.0 / 16.0),
-                                nr_prev_a + err_a * (3.0 / 16.0),
-                                nr_prev_b + err_b * (3.0 / 16.0),
+                                nr_prev_l + err_l * w_bl,
+                                nr_prev_a + err_a * w_bl,
+                                nr_prev_b + err_b * w_bl,
                             ];
                         }
                     } else if x + 1 < width {
                         next_err[x + 1] = [
-                            nr_prev_l + err_l * (3.0 / 16.0),
-                            nr_prev_a + err_a * (3.0 / 16.0),
-                            nr_prev_b + err_b * (3.0 / 16.0),
+                            nr_prev_l + err_l * w_bl,
+                            nr_prev_a + err_a * w_bl,
+                            nr_prev_b + err_b * w_bl,
                         ];
                     }
-                    nr_prev_l = nr_curr_l + err_l * (5.0 / 16.0);
-                    nr_prev_a = nr_curr_a + err_a * (5.0 / 16.0);
-                    nr_prev_b = nr_curr_b + err_b * (5.0 / 16.0);
-                    nr_curr_l = err_l * (1.0 / 16.0);
-                    nr_curr_a = err_a * (1.0 / 16.0);
-                    nr_curr_b = err_b * (1.0 / 16.0);
+                    nr_prev_l = nr_curr_l + err_l * w_b;
+                    nr_prev_a = nr_curr_a + err_a * w_b;
+                    nr_prev_b = nr_curr_b + err_b * w_b;
+                    nr_curr_l = err_l * w_br;
+                    nr_curr_a = err_a * w_br;
+                    nr_curr_b = err_b * w_br;
                 }
             }
         }
@@ -1190,8 +1475,6 @@ fn temporal_dither_rgba_alpha_tier(
     stop: &dyn enough::Stop,
 ) -> Result<()> {
     let transparent_idx = palette.transparent_index().unwrap_or(0);
-    let entries = palette.entries_oklab();
-    let entries_rgba = palette.entries_rgba();
     let poll_stride = (POLL_PIXELS / width.max(1)).max(1);
 
     if mode == DitherMode::None {
@@ -1231,66 +1514,222 @@ fn temporal_dither_rgba_alpha_tier(
         return Ok(());
     }
 
-    if mode == DitherMode::BlueNoise {
-        let noise_l = dither_strength * 0.15;
-        let noise_ab = dither_strength * 0.06;
-        let noise_al = dither_strength * 0.10;
-        for y in 0..height {
-            if y % poll_stride == 0 {
-                check_stop(stop)?;
-            }
-            let row = y * width;
-            for x in 0..width {
-                let i = row + x;
-                let p = pixels[i];
-                if p.a == 0 {
-                    indices[i] = transparent_idx;
-                    ref_lab[i] = transparent_sentinel();
-                    ref_alpha[i] = 0.0;
-                    locked_mask[i] = 1;
-                    continue;
-                }
-                let orig = labs[i];
-                let orig_a = p.a as f32 / 255.0;
-                if let Some(prev) = prev_indices
-                    && orig.distance_sq(ref_lab[i]) <= tol_sq
-                    && (orig_a - ref_alpha[i]).abs() <= tol
-                {
-                    indices[i] = prev[i];
-                    locked_mask[i] = 1;
-                    continue;
-                }
-                let t = blue_noise::threshold(x, y);
-                let noisy = OKLab::new(
-                    (orig.l + t * noise_l).clamp(-0.05, 1.05),
-                    (orig.a + t * noise_ab).clamp(-0.55, 0.55),
-                    (orig.b + t * noise_ab).clamp(-0.55, 0.55),
-                );
-                let require_opaque = p.a == 255;
-                let noisy_a = if require_opaque {
-                    1.0
-                } else {
-                    (orig_a + t * noise_al).clamp(0.0, 1.0)
-                };
-                let chosen = simd::nearest_alpha_for_pixel_simd(
-                    token,
-                    pal_alpha,
-                    noisy,
-                    noisy_a,
-                    require_opaque,
-                );
-                indices[i] = chosen;
-                ref_lab[i] = orig;
-                ref_alpha[i] = orig_a;
-                locked_mask[i] = 0;
-            }
+    if matches!(mode, DitherMode::BlueNoise | DitherMode::OrderedIgn) {
+        if mode == DitherMode::OrderedIgn {
+            return temporal_ordered_rgba_alpha::<_, true>(
+                token,
+                pixels,
+                labs,
+                pal_alpha,
+                transparent_idx,
+                width,
+                height,
+                dither_strength,
+                prev_indices,
+                tol,
+                tol_sq,
+                ref_lab,
+                ref_alpha,
+                locked_mask,
+                indices,
+                poll_stride,
+                stop,
+            );
         }
-        return Ok(());
+        return temporal_ordered_rgba_alpha::<_, false>(
+            token,
+            pixels,
+            labs,
+            pal_alpha,
+            transparent_idx,
+            width,
+            height,
+            dither_strength,
+            prev_indices,
+            tol,
+            tol_sq,
+            ref_lab,
+            ref_alpha,
+            locked_mask,
+            indices,
+            poll_stride,
+            stop,
+        );
     }
 
+    if mode == DitherMode::FloydSteinbergIgn {
+        temporal_diffuse_rgba_alpha::<_, true>(
+            token,
+            pixels,
+            labs,
+            weights,
+            palette,
+            pal_alpha,
+            transparent_idx,
+            width,
+            height,
+            mode,
+            dither_strength,
+            prev_indices,
+            tol,
+            tol_sq,
+            ref_lab,
+            ref_alpha,
+            locked_mask,
+            indices,
+            poll_stride,
+            stop,
+        )
+    } else {
+        temporal_diffuse_rgba_alpha::<_, false>(
+            token,
+            pixels,
+            labs,
+            weights,
+            palette,
+            pal_alpha,
+            transparent_idx,
+            width,
+            height,
+            mode,
+            dither_strength,
+            prev_indices,
+            tol,
+            tol_sq,
+            ref_lab,
+            ref_alpha,
+            locked_mask,
+            indices,
+            poll_stride,
+            stop,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn temporal_ordered_rgba_alpha<T: magetypes::simd::backends::F32x8Convert, const USE_IGN: bool>(
+    token: T,
+    pixels: &[crate::packed::Rgba8],
+    labs: &[OKLab],
+    pal_alpha: &PaletteSimdAlpha,
+    transparent_idx: u8,
+    width: usize,
+    height: usize,
+    dither_strength: f32,
+    prev_indices: Option<&[u8]>,
+    tol: f32,
+    tol_sq: f32,
+    ref_lab: &mut [OKLab],
+    ref_alpha: &mut [f32],
+    locked_mask: &mut [u8],
+    indices: &mut [u8],
+    poll_stride: usize,
+    stop: &dyn enough::Stop,
+) -> Result<()> {
+    let noise_l = dither_strength * 0.15;
+    let noise_ab = dither_strength * 0.06;
+    let noise_al = dither_strength * 0.10;
+    for y in 0..height {
+        if y % poll_stride == 0 {
+            check_stop(stop)?;
+        }
+        let row = y * width;
+        let mut ign = blue_noise::IgnRow::new(y, width, true);
+        for x in 0..width {
+            let i = row + x;
+            let p = pixels[i];
+            if p.a == 0 {
+                if USE_IGN {
+                    ign.advance(true);
+                }
+                indices[i] = transparent_idx;
+                ref_lab[i] = transparent_sentinel();
+                ref_alpha[i] = 0.0;
+                locked_mask[i] = 1;
+                continue;
+            }
+            let orig = labs[i];
+            let orig_a = p.a as f32 / 255.0;
+            if let Some(prev) = prev_indices
+                && orig.distance_sq(ref_lab[i]) <= tol_sq
+                && (orig_a - ref_alpha[i]).abs() <= tol
+            {
+                if USE_IGN {
+                    ign.advance(true);
+                }
+                indices[i] = prev[i];
+                locked_mask[i] = 1;
+                continue;
+            }
+            let t = if USE_IGN {
+                ign.next(true)
+            } else {
+                blue_noise::threshold(x, y)
+            };
+            let noisy = OKLab::new(
+                (orig.l + t * noise_l).clamp(-0.05, 1.05),
+                (orig.a + t * noise_ab).clamp(-0.55, 0.55),
+                (orig.b + t * noise_ab).clamp(-0.55, 0.55),
+            );
+            let require_opaque = p.a == 255;
+            let noisy_a = if require_opaque {
+                1.0
+            } else {
+                (orig_a + t * noise_al).clamp(0.0, 1.0)
+            };
+            let chosen = simd::nearest_alpha_for_pixel_simd(
+                token,
+                pal_alpha,
+                noisy,
+                noisy_a,
+                require_opaque,
+            );
+            indices[i] = chosen;
+            ref_lab[i] = orig;
+            ref_alpha[i] = orig_a;
+            locked_mask[i] = 0;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn temporal_diffuse_rgba_alpha<
+    T: magetypes::simd::backends::F32x8Convert,
+    const IGN_JITTER: bool,
+>(
+    token: T,
+    pixels: &[crate::packed::Rgba8],
+    labs: &[OKLab],
+    weights: &[f32],
+    palette: &Palette,
+    pal_alpha: &PaletteSimdAlpha,
+    transparent_idx: u8,
+    width: usize,
+    height: usize,
+    mode: DitherMode,
+    dither_strength: f32,
+    prev_indices: Option<&[u8]>,
+    tol: f32,
+    tol_sq: f32,
+    ref_lab: &mut [OKLab],
+    ref_alpha: &mut [f32],
+    locked_mask: &mut [u8],
+    indices: &mut [u8],
+    poll_stride: usize,
+    stop: &dyn enough::Stop,
+) -> Result<()> {
+    let entries = palette.entries_oklab();
+    let entries_rgba = palette.entries_rgba();
     let adaptive = matches!(
         mode,
         DitherMode::Adaptive | DitherMode::SierraLite | DitherMode::Linear | DitherMode::Ordered
+    );
+    let is_fs_quality = matches!(
+        mode,
+        DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn
     );
     let use_sierra = mode == DitherMode::SierraLite;
     let linear = mode == DitherMode::Linear;
@@ -1312,6 +1751,7 @@ fn temporal_dither_rgba_alpha_tier(
         let mut carry = [0.0f32; 4];
         let mut nr_prev = [0.0f32; 4];
         let mut nr_curr = [0.0f32; 4];
+        let mut ign = blue_noise::IgnRow::new(y, width, forward);
 
         for step in 0..width {
             let x = if forward { step } else { width - 1 - step };
@@ -1346,16 +1786,27 @@ fn temporal_dither_rgba_alpha_tier(
                 } else {
                     let ce = cur_err[x];
                     let w_in = if adaptive { weights[i] } else { 1.0 };
-                    let cur_l = (orig.l + (ce[0] + carry[0]) * w_in).clamp(-0.05, 1.05);
-                    let cur_a = (orig.a + (ce[1] + carry[1]) * w_in).clamp(-0.55, 0.55);
-                    let cur_b = (orig.b + (ce[2] + carry[2]) * w_in).clamp(-0.55, 0.55);
                     let require_opaque = p.a == 255;
-                    let cur_al = if require_opaque {
-                        1.0
+                    let in_l = (ce[0] + carry[0]) * w_in;
+                    let in_a = (ce[1] + carry[1]) * w_in;
+                    let in_b = (ce[2] + carry[2]) * w_in;
+                    let in_al = (ce[3] + carry[3]) * w_in;
+                    let (current, cur_al) = if is_fs_quality {
+                        clamp_fs_in_err_4ch(orig, orig_a, in_l, in_a, in_b, in_al, require_opaque)
                     } else {
-                        (orig_a + (ce[3] + carry[3]) * w_in).clamp(0.0, 1.0)
+                        (
+                            OKLab::new(
+                                (orig.l + in_l).clamp(-0.05, 1.05),
+                                (orig.a + in_a).clamp(-0.55, 0.55),
+                                (orig.b + in_b).clamp(-0.55, 0.55),
+                            ),
+                            if require_opaque {
+                                1.0
+                            } else {
+                                (orig_a + in_al).clamp(0.0, 1.0)
+                            },
+                        )
                     };
-                    let current = OKLab::new(cur_l, cur_a, cur_b);
 
                     let c = simd::nearest_alpha_for_pixel_simd(
                         token,
@@ -1373,9 +1824,9 @@ fn temporal_dither_rgba_alpha_tier(
                     (
                         c,
                         [
-                            (cur_l - cl.l) * dither_strength,
-                            (cur_a - cl.a) * dither_strength,
-                            (cur_b - cl.b) * dither_strength,
+                            (current.l - cl.l) * dither_strength,
+                            (current.a - cl.a) * dither_strength,
+                            (current.b - cl.b) * dither_strength,
                             (cur_al - cal) * dither_strength,
                         ],
                     )
@@ -1393,7 +1844,17 @@ fn temporal_dither_rgba_alpha_tier(
                 }
             }
 
-            let w_right = if use_sierra { 0.5 } else { 7.0 / 16.0 };
+            let (w_r, w_bl, w_b, w_br) = if IGN_JITTER {
+                if p.a == 0 {
+                    ign.advance(forward);
+                    (0.0, 0.0, 0.0, 0.0)
+                } else {
+                    blue_noise::fs_ign_weights(ign.next(forward))
+                }
+            } else {
+                (7.0 / 16.0, 3.0 / 16.0, 5.0 / 16.0, 1.0 / 16.0)
+            };
+            let w_right = if use_sierra { 0.5 } else { w_r };
             carry = [
                 err[0] * w_right,
                 err[1] * w_right,
@@ -1426,32 +1887,27 @@ fn temporal_dither_rgba_alpha_tier(
                     if forward {
                         if x > 0 {
                             next_err[x - 1] = [
-                                nr_prev[0] + err[0] * (3.0 / 16.0),
-                                nr_prev[1] + err[1] * (3.0 / 16.0),
-                                nr_prev[2] + err[2] * (3.0 / 16.0),
-                                nr_prev[3] + err[3] * (3.0 / 16.0),
+                                nr_prev[0] + err[0] * w_bl,
+                                nr_prev[1] + err[1] * w_bl,
+                                nr_prev[2] + err[2] * w_bl,
+                                nr_prev[3] + err[3] * w_bl,
                             ];
                         }
                     } else if x + 1 < width {
                         next_err[x + 1] = [
-                            nr_prev[0] + err[0] * (3.0 / 16.0),
-                            nr_prev[1] + err[1] * (3.0 / 16.0),
-                            nr_prev[2] + err[2] * (3.0 / 16.0),
-                            nr_prev[3] + err[3] * (3.0 / 16.0),
+                            nr_prev[0] + err[0] * w_bl,
+                            nr_prev[1] + err[1] * w_bl,
+                            nr_prev[2] + err[2] * w_bl,
+                            nr_prev[3] + err[3] * w_bl,
                         ];
                     }
                     nr_prev = [
-                        nr_curr[0] + err[0] * (5.0 / 16.0),
-                        nr_curr[1] + err[1] * (5.0 / 16.0),
-                        nr_curr[2] + err[2] * (5.0 / 16.0),
-                        nr_curr[3] + err[3] * (5.0 / 16.0),
+                        nr_curr[0] + err[0] * w_b,
+                        nr_curr[1] + err[1] * w_b,
+                        nr_curr[2] + err[2] * w_b,
+                        nr_curr[3] + err[3] * w_b,
                     ];
-                    nr_curr = [
-                        err[0] * (1.0 / 16.0),
-                        err[1] * (1.0 / 16.0),
-                        err[2] * (1.0 / 16.0),
-                        err[3] * (1.0 / 16.0),
-                    ];
+                    nr_curr = [err[0] * w_br, err[1] * w_br, err[2] * w_br, err[3] * w_br];
                 }
             }
         }

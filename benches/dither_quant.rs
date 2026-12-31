@@ -108,6 +108,26 @@ fn main() {
                     dither::DitherMode::Linear,
                     ones.clone(),
                 ),
+                (
+                    "dither_rgb_blue_noise",
+                    dither::DitherMode::BlueNoise,
+                    weights.clone(),
+                ),
+                (
+                    "dither_rgb_ordered_ign",
+                    dither::DitherMode::OrderedIgn,
+                    weights.clone(),
+                ),
+                (
+                    "dither_rgb_floyd_steinberg",
+                    dither::DitherMode::FloydSteinberg,
+                    ones.clone(),
+                ),
+                (
+                    "dither_rgb_floyd_steinberg_ign",
+                    dither::DitherMode::FloydSteinbergIgn,
+                    ones.clone(),
+                ),
             ] {
                 let px = rgb_px.clone();
                 let pal = pal.clone();
@@ -139,6 +159,26 @@ fn main() {
                 (
                     "dither_rgba_linear_1",
                     dither::DitherMode::Linear,
+                    ones.clone(),
+                ),
+                (
+                    "dither_rgba_blue_noise",
+                    dither::DitherMode::BlueNoise,
+                    weights.clone(),
+                ),
+                (
+                    "dither_rgba_ordered_ign",
+                    dither::DitherMode::OrderedIgn,
+                    weights.clone(),
+                ),
+                (
+                    "dither_rgba_floyd_steinberg",
+                    dither::DitherMode::FloydSteinberg,
+                    ones.clone(),
+                ),
+                (
+                    "dither_rgba_floyd_steinberg_ign",
+                    dither::DitherMode::FloydSteinbergIgn,
                     ones.clone(),
                 ),
             ] {

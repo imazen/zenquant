@@ -23,7 +23,8 @@ pub struct EffectiveDispatch {
     /// `best-compression`, `balanced-compression`, `fast-compression`, or None.
     pub target_tier: Option<&'static str>,
     /// Resolved mode: `None`, `Adaptive`, `SierraLite`, `BlueNoise`, `Linear`,
-    /// or `Ordered`. Fast+Adaptive resolves to Ordered.
+    /// `Ordered`, `FloydSteinberg`, `OrderedIgn`, or `FloydSteinbergIgn`.
+    /// Fast+Adaptive resolves to Ordered.
     pub dither: &'static str,
     /// Whether the resolved dither was actually invoked (false for exact palettes).
     pub dither_used: bool,
@@ -89,7 +90,7 @@ impl Sink for Capture {
                 (Quality::Balanced, _) => "balanced-compression",
                 (Quality::Fast, _) => "fast-compression",
             }),
-            dither: match c.dither_mode {
+            dither: match c.resolved_dither_mode() {
                 dither::DitherMode::None => "None",
                 dither::DitherMode::Adaptive => "Adaptive",
                 dither::DitherMode::SierraLite => "SierraLite",
@@ -97,6 +98,8 @@ impl Sink for Capture {
                 dither::DitherMode::Linear => "Linear",
                 dither::DitherMode::Ordered => "Ordered",
                 dither::DitherMode::FloydSteinberg => "FloydSteinberg",
+                dither::DitherMode::OrderedIgn => "OrderedIgn",
+                dither::DitherMode::FloydSteinbergIgn => "FloydSteinbergIgn",
             },
             dither_used: false,
             dither_strength: t.dither_strength,

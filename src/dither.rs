@@ -82,6 +82,16 @@ pub enum DitherMode {
     /// no error damping, no undithered fallback), except diffused error is NOT
     /// attenuated by AQ masking weights.
     FloydSteinberg,
+    /// Position-deterministic Interleaved Gradient Noise ordered dithering.
+    ///
+    /// Zero lookup-table memory, zero temporal flicker across animation frames,
+    /// uniform value distribution, and better PNG/DEFLATE compressibility than
+    /// blue noise on smooth gradients.
+    OrderedIgn,
+    /// Unattenuated serpentine OKLab Floyd-Steinberg with Interleaved Gradient
+    /// Noise weight perturbation (Ulichney 1987, exact `16/16` error sum) to
+    /// break worm and checkerboard limit cycles without hurting exact pixels.
+    FloydSteinbergIgn,
 }
 
 /// 2-row L1-resident 3-channel error diffusion kernel (horizontal in `cur_row`,
@@ -808,12 +818,26 @@ pub fn dither_image(
     }
 
     if mode == DitherMode::BlueNoise {
-        return dither_image_blue_noise(pixels, params, mpe_acc, stop).at();
+        return dither_image_blue_noise::<false>(pixels, params, mpe_acc, stop).at();
     }
 
-    if matches!(mode, DitherMode::Ordered | DitherMode::FloydSteinberg) {
-        return dither_image_ordered(pixels, params, mode == DitherMode::Ordered, mpe_acc, stop)
-            .at();
+    if mode == DitherMode::OrderedIgn {
+        return dither_image_blue_noise::<true>(pixels, params, mpe_acc, stop).at();
+    }
+
+    if matches!(
+        mode,
+        DitherMode::Ordered | DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn
+    ) {
+        return dither_image_ordered(
+            pixels,
+            params,
+            mode == DitherMode::Ordered,
+            mode == DitherMode::FloydSteinbergIgn,
+            mpe_acc,
+            stop,
+        )
+        .at();
     }
 
     let run_bias = run_priority.bias();
@@ -1411,14 +1435,22 @@ pub fn dither_image_rgba(
     }
 
     if mode == DitherMode::BlueNoise {
-        return dither_image_rgba_blue_noise(pixels, params, mpe_acc, stop).at();
+        return dither_image_rgba_blue_noise::<false>(pixels, params, mpe_acc, stop).at();
     }
 
-    if matches!(mode, DitherMode::Ordered | DitherMode::FloydSteinberg) {
+    if mode == DitherMode::OrderedIgn {
+        return dither_image_rgba_blue_noise::<true>(pixels, params, mpe_acc, stop).at();
+    }
+
+    if matches!(
+        mode,
+        DitherMode::Ordered | DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn
+    ) {
         return dither_image_rgba_ordered(
             pixels,
             params,
             mode == DitherMode::Ordered,
+            mode == DitherMode::FloydSteinbergIgn,
             mpe_acc,
             stop,
         )
@@ -1742,14 +1774,22 @@ pub fn dither_image_rgba_alpha(
     }
 
     if mode == DitherMode::BlueNoise {
-        return dither_image_rgba_alpha_blue_noise(pixels, params, mpe_acc, stop).at();
+        return dither_image_rgba_alpha_blue_noise::<false>(pixels, params, mpe_acc, stop).at();
     }
 
-    if matches!(mode, DitherMode::Ordered | DitherMode::FloydSteinberg) {
+    if mode == DitherMode::OrderedIgn {
+        return dither_image_rgba_alpha_blue_noise::<true>(pixels, params, mpe_acc, stop).at();
+    }
+
+    if matches!(
+        mode,
+        DitherMode::Ordered | DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn
+    ) {
         return dither_image_rgba_alpha_ordered(
             pixels,
             params,
             mode == DitherMode::Ordered,
+            mode == DitherMode::FloydSteinbergIgn,
             mpe_acc,
             stop,
         )
@@ -2115,6 +2155,7 @@ fn dither_image_ordered(
     pixels: &[crate::packed::Rgb8],
     params: &DitherParams<'_>,
     adaptive: bool,
+    ign_jitter: bool,
     mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
@@ -2128,6 +2169,7 @@ fn dither_image_ordered(
             params,
             run_bias,
             adaptive,
+            ign_jitter,
             mpe_acc,
             stop
         ),
@@ -2137,6 +2179,67 @@ fn dither_image_ordered(
     Ok(indices)
 }
 
+/// Incoming OKLab error-radius cap (`0.05` radius) for unattenuated Floyd-Steinberg modes.
+pub(crate) const MAX_FS_IN_ERR_SQ: f32 = 0.0025;
+
+/// Clamp incoming 3D OKLab diffused error to radius `0.05` and apply gamut bounds.
+#[inline(always)]
+pub(crate) fn clamp_fs_in_err_3ch(
+    orig: OKLab,
+    mut in_l: f32,
+    mut in_a: f32,
+    mut in_b: f32,
+) -> OKLab {
+    let m2 = in_l * in_l + in_a * in_a + in_b * in_b;
+    if m2 > MAX_FS_IN_ERR_SQ {
+        let s = (MAX_FS_IN_ERR_SQ / m2).sqrt();
+        in_l *= s;
+        in_a *= s;
+        in_b *= s;
+    }
+    OKLab::new(
+        (orig.l + in_l).clamp(-0.05, 1.05),
+        (orig.a + in_a).clamp(-0.55, 0.55),
+        (orig.b + in_b).clamp(-0.55, 0.55),
+    )
+}
+
+/// Clamp incoming 4D OKLabA diffused error to radius `0.05` and apply gamut/alpha bounds.
+///
+/// For fully opaque pixels (`require_opaque == true`), alpha is pinned to `1.0`
+/// (`in_al = 0.0`) so clamping reduces identically to [`clamp_fs_in_err_3ch`].
+#[inline(always)]
+pub(crate) fn clamp_fs_in_err_4ch(
+    orig: OKLab,
+    orig_alpha: f32,
+    mut in_l: f32,
+    mut in_a: f32,
+    mut in_b: f32,
+    in_al: f32,
+    require_opaque: bool,
+) -> (OKLab, f32) {
+    if require_opaque {
+        return (clamp_fs_in_err_3ch(orig, in_l, in_a, in_b), 1.0);
+    }
+    let mut in_al = in_al;
+    let m2 = in_l * in_l + in_a * in_a + in_b * in_b + in_al * in_al;
+    if m2 > MAX_FS_IN_ERR_SQ {
+        let s = (MAX_FS_IN_ERR_SQ / m2).sqrt();
+        in_l *= s;
+        in_a *= s;
+        in_b *= s;
+        in_al *= s;
+    }
+    (
+        OKLab::new(
+            (orig.l + in_l).clamp(-0.05, 1.05),
+            (orig.a + in_a).clamp(-0.55, 0.55),
+            (orig.b + in_b).clamp(-0.55, 0.55),
+        ),
+        (orig_alpha + in_al).clamp(0.0, 1.0),
+    )
+}
+
 /// Register-carried serpentine Floyd-Steinberg loop over precomputed OKLab rows.
 ///
 /// Carries the horizontal 7/16 error and the 2-slot below-row error pipeline in
@@ -2144,12 +2247,15 @@ fn dither_image_ordered(
 /// 2 loads + 1 store per pixel and eliminating `load_oklab_row` copies.
 /// When `ADAPTIVE` is true, applies `weights[idx]` once on incoming error via
 /// distributivity `(e_left + e_above) * w[idx]`.
+/// When `IGN_JITTER` is true, applies Ulichney (1987) weight perturbation driven
+/// by fixed-point Interleaved Gradient Noise (`(7+d, 3-d, 5-d, 1+d)/16`, exact sum 1.0).
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn dither_ordered_fast_rows<
     T: magetypes::simd::backends::F32x8Convert,
     const ADAPTIVE: bool,
     const RUN_BIAS: bool,
+    const IGN_JITTER: bool,
 >(
     token: T,
     pixels: &[crate::packed::Rgb8],
@@ -2191,30 +2297,26 @@ fn dither_ordered_fast_rows<
         let mut nr_curr_a = 0.0f32;
         let mut nr_curr_b = 0.0f32;
         let mut prev_index: Option<u8> = None;
+        let mut ign = blue_noise::IgnRow::new(y, width, y % 2 == 0);
 
         macro_rules! process_pixel {
-            ($x:expr) => {{
+            ($x:expr, $forward:expr) => {{
                 let x = $x;
                 let lab = row_labs[x];
                 let ce = cur_err[x];
                 let w_in = if ADAPTIVE { row_w[x] } else { 1.0 };
-                let mut in_l = (ce[0] + carry_l) * w_in;
-                let mut in_a = (ce[1] + carry_a) * w_in;
-                let mut in_b = (ce[2] + carry_b) * w_in;
-                if !ADAPTIVE {
-                    const MAX_IN_ERR_SQ: f32 = 0.0025; // 0.05 OKLab radius
-                    let m2 = in_l * in_l + in_a * in_a + in_b * in_b;
-                    if m2 > MAX_IN_ERR_SQ {
-                        let s = (MAX_IN_ERR_SQ / m2).sqrt();
-                        in_l *= s;
-                        in_a *= s;
-                        in_b *= s;
-                    }
-                }
-                let cur_l = (lab.l + in_l).clamp(-0.05, 1.05);
-                let cur_a = (lab.a + in_a).clamp(-0.55, 0.55);
-                let cur_b = (lab.b + in_b).clamp(-0.55, 0.55);
-                let current = OKLab::new(cur_l, cur_a, cur_b);
+                let in_l = (ce[0] + carry_l) * w_in;
+                let in_a = (ce[1] + carry_a) * w_in;
+                let in_b = (ce[2] + carry_b) * w_in;
+                let current = if !ADAPTIVE {
+                    clamp_fs_in_err_3ch(lab, in_l, in_a, in_b)
+                } else {
+                    OKLab::new(
+                        (lab.l + in_l).clamp(-0.05, 1.05),
+                        (lab.a + in_a).clamp(-0.55, 0.55),
+                        (lab.b + in_b).clamp(-0.55, 0.55),
+                    )
+                };
 
                 let p = row_px[x];
                 let seed = palette.nearest_cached(p.r, p.g, p.b);
@@ -2239,35 +2341,41 @@ fn dither_ordered_fast_rows<
                 row_idx[x] = chosen;
 
                 let chosen_lab = entries[chosen as usize];
-                let err_l = (cur_l - chosen_lab.l) * dither_strength;
-                let err_a = (cur_a - chosen_lab.a) * dither_strength;
-                let err_b = (cur_b - chosen_lab.b) * dither_strength;
+                let err_l = (current.l - chosen_lab.l) * dither_strength;
+                let err_a = (current.a - chosen_lab.a) * dither_strength;
+                let err_b = (current.b - chosen_lab.b) * dither_strength;
 
-                carry_l = err_l * (7.0 / 16.0);
-                carry_a = err_a * (7.0 / 16.0);
-                carry_b = err_b * (7.0 / 16.0);
-                (err_l, err_a, err_b)
+                let (w_r, w_bl, w_b, w_br) = if IGN_JITTER {
+                    blue_noise::fs_ign_weights(ign.next($forward))
+                } else {
+                    (7.0 / 16.0, 3.0 / 16.0, 5.0 / 16.0, 1.0 / 16.0)
+                };
+
+                carry_l = err_l * w_r;
+                carry_a = err_a * w_r;
+                carry_b = err_b * w_r;
+                (err_l, err_a, err_b, w_bl, w_b, w_br)
             }};
         }
 
         if y % 2 == 0 {
             for x in 0..width {
                 RowPoll::check_step(x, stop)?;
-                let (err_l, err_a, err_b) = process_pixel!(x);
+                let (err_l, err_a, err_b, w_bl, w_b, w_br) = process_pixel!(x, true);
                 if has_next {
                     if x > 0 {
                         next_err[x - 1] = [
-                            nr_prev_l + err_l * (3.0 / 16.0),
-                            nr_prev_a + err_a * (3.0 / 16.0),
-                            nr_prev_b + err_b * (3.0 / 16.0),
+                            nr_prev_l + err_l * w_bl,
+                            nr_prev_a + err_a * w_bl,
+                            nr_prev_b + err_b * w_bl,
                         ];
                     }
-                    nr_prev_l = nr_curr_l + err_l * (5.0 / 16.0);
-                    nr_prev_a = nr_curr_a + err_a * (5.0 / 16.0);
-                    nr_prev_b = nr_curr_b + err_b * (5.0 / 16.0);
-                    nr_curr_l = err_l * (1.0 / 16.0);
-                    nr_curr_a = err_a * (1.0 / 16.0);
-                    nr_curr_b = err_b * (1.0 / 16.0);
+                    nr_prev_l = nr_curr_l + err_l * w_b;
+                    nr_prev_a = nr_curr_a + err_a * w_b;
+                    nr_prev_b = nr_curr_b + err_b * w_b;
+                    nr_curr_l = err_l * w_br;
+                    nr_curr_a = err_a * w_br;
+                    nr_curr_b = err_b * w_br;
                 }
             }
             if has_next {
@@ -2276,21 +2384,21 @@ fn dither_ordered_fast_rows<
         } else {
             for x in (0..width).rev() {
                 RowPoll::check_step(width - 1 - x, stop)?;
-                let (err_l, err_a, err_b) = process_pixel!(x);
+                let (err_l, err_a, err_b, w_bl, w_b, w_br) = process_pixel!(x, false);
                 if has_next {
                     if x + 1 < width {
                         next_err[x + 1] = [
-                            nr_prev_l + err_l * (3.0 / 16.0),
-                            nr_prev_a + err_a * (3.0 / 16.0),
-                            nr_prev_b + err_b * (3.0 / 16.0),
+                            nr_prev_l + err_l * w_bl,
+                            nr_prev_a + err_a * w_bl,
+                            nr_prev_b + err_b * w_bl,
                         ];
                     }
-                    nr_prev_l = nr_curr_l + err_l * (5.0 / 16.0);
-                    nr_prev_a = nr_curr_a + err_a * (5.0 / 16.0);
-                    nr_prev_b = nr_curr_b + err_b * (5.0 / 16.0);
-                    nr_curr_l = err_l * (1.0 / 16.0);
-                    nr_curr_a = err_a * (1.0 / 16.0);
-                    nr_curr_b = err_b * (1.0 / 16.0);
+                    nr_prev_l = nr_curr_l + err_l * w_b;
+                    nr_prev_a = nr_curr_a + err_a * w_b;
+                    nr_prev_b = nr_curr_b + err_b * w_b;
+                    nr_curr_l = err_l * w_br;
+                    nr_curr_a = err_a * w_br;
+                    nr_curr_b = err_b * w_br;
                 }
             }
             if has_next {
@@ -2312,6 +2420,7 @@ fn dither_image_ordered_rows_tier(
     params: &DitherParams<'_>,
     run_bias: f32,
     adaptive: bool,
+    ign_jitter: bool,
     mut mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
 ) -> crate::Result<()> {
@@ -2337,8 +2446,8 @@ fn dither_image_ordered_rows_tier(
         && prev_indices.is_none()
         && mpe_acc.is_none()
     {
-        return match (adaptive, run_bias > 0.0) {
-            (true, false) => dither_ordered_fast_rows::<_, true, false>(
+        return match (adaptive, run_bias > 0.0, ign_jitter) {
+            (true, false, _) => dither_ordered_fast_rows::<_, true, false, false>(
                 token,
                 pixels,
                 labs,
@@ -2351,7 +2460,7 @@ fn dither_image_ordered_rows_tier(
                 indices,
                 stop,
             ),
-            (true, true) => dither_ordered_fast_rows::<_, true, true>(
+            (true, true, _) => dither_ordered_fast_rows::<_, true, true, false>(
                 token,
                 pixels,
                 labs,
@@ -2364,7 +2473,7 @@ fn dither_image_ordered_rows_tier(
                 indices,
                 stop,
             ),
-            (false, false) => dither_ordered_fast_rows::<_, false, false>(
+            (false, false, false) => dither_ordered_fast_rows::<_, false, false, false>(
                 token,
                 pixels,
                 labs,
@@ -2377,7 +2486,33 @@ fn dither_image_ordered_rows_tier(
                 indices,
                 stop,
             ),
-            (false, true) => dither_ordered_fast_rows::<_, false, true>(
+            (false, true, false) => dither_ordered_fast_rows::<_, false, true, false>(
+                token,
+                pixels,
+                labs,
+                weights,
+                palette,
+                width,
+                height,
+                run_bias,
+                dither_strength,
+                indices,
+                stop,
+            ),
+            (false, false, true) => dither_ordered_fast_rows::<_, false, false, true>(
+                token,
+                pixels,
+                labs,
+                weights,
+                palette,
+                width,
+                height,
+                run_bias,
+                dither_strength,
+                indices,
+                stop,
+            ),
+            (false, true, true) => dither_ordered_fast_rows::<_, false, true, true>(
                 token,
                 pixels,
                 labs,
@@ -2393,6 +2528,43 @@ fn dither_image_ordered_rows_tier(
         };
     }
 
+    if ign_jitter {
+        dither_ordered_fallback_rows::<_, true>(
+            token, pixels, indices, params, run_bias, adaptive, mpe_acc, stop,
+        )
+    } else {
+        dither_ordered_fallback_rows::<_, false>(
+            token, pixels, indices, params, run_bias, adaptive, mpe_acc, stop,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments, unused_mut)]
+#[inline(always)]
+fn dither_ordered_fallback_rows<
+    T: magetypes::simd::backends::F32x8Convert,
+    const IGN_JITTER: bool,
+>(
+    token: T,
+    pixels: &[crate::packed::Rgb8],
+    indices: &mut [u8],
+    params: &DitherParams<'_>,
+    run_bias: f32,
+    adaptive: bool,
+    mut mpe_acc: Option<&mut MpeAccumulator>,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
+    let DitherParams {
+        width,
+        height,
+        weights,
+        palette,
+        dither_strength,
+        prev_indices,
+        precomputed_labs,
+        ..
+    } = *params;
+    let has_cache = palette.has_nn_cache();
     let entries = palette.entries_oklab();
 
     let mut cur_row = vec![[0.0f32; 3]; width];
@@ -2426,6 +2598,7 @@ fn dither_image_ordered_rows_tier(
 
         let forward = y % 2 == 0;
         let mut prev_index: Option<u8> = None;
+        let mut ign = blue_noise::IgnRow::new(y, width, forward);
 
         for x_step in 0..width {
             RowPoll::check_step(x_step, stop)?;
@@ -2433,25 +2606,15 @@ fn dither_image_ordered_rows_tier(
             let idx = row_start + x;
             let p = pixels[idx];
             let current = if !adaptive {
-                const MAX_IN_ERR_SQ: f32 = 0.0025;
                 let orig = precomputed_labs.map_or_else(
                     || palette.transform().rgb8_to_oklab(p.r, p.g, p.b),
                     |labs| labs[idx],
                 );
-                let mut in_l = cur_row[x][0] - orig.l;
-                let mut in_a = cur_row[x][1] - orig.a;
-                let mut in_b = cur_row[x][2] - orig.b;
-                let m2 = in_l * in_l + in_a * in_a + in_b * in_b;
-                if m2 > MAX_IN_ERR_SQ {
-                    let s = (MAX_IN_ERR_SQ / m2).sqrt();
-                    in_l *= s;
-                    in_a *= s;
-                    in_b *= s;
-                }
-                OKLab::new(
-                    (orig.l + in_l).clamp(-0.05, 1.05),
-                    (orig.a + in_a).clamp(-0.55, 0.55),
-                    (orig.b + in_b).clamp(-0.55, 0.55),
+                clamp_fs_in_err_3ch(
+                    orig,
+                    cur_row[x][0] - orig.l,
+                    cur_row[x][1] - orig.a,
+                    cur_row[x][2] - orig.b,
                 )
             } else {
                 OKLab::new(cur_row[x][0], cur_row[x][1], cur_row[x][2])
@@ -2519,6 +2682,12 @@ fn dither_image_ordered_rows_tier(
             let err_a = (current.a - chosen_lab.a) * dither_strength;
             let err_b = (current.b - chosen_lab.b) * dither_strength;
 
+            let (w_r, w_bl, w_b, w_br) = if IGN_JITTER {
+                blue_noise::fs_ign_weights(ign.next(forward))
+            } else {
+                (7.0 / 16.0, 3.0 / 16.0, 5.0 / 16.0, 1.0 / 16.0)
+            };
+
             diffuse_kernel_3ch_2row!(
                 forward,
                 x,
@@ -2534,10 +2703,10 @@ fn dither_image_ordered_rows_tier(
                 err_l,
                 err_a,
                 err_b,
-                7.0 / 16.0,
-                3.0 / 16.0,
-                5.0 / 16.0,
-                1.0 / 16.0
+                w_r,
+                w_bl,
+                w_b,
+                w_br
             );
         }
         core::mem::swap(&mut cur_row, &mut next_row);
@@ -2551,6 +2720,7 @@ fn dither_image_rgba_ordered(
     pixels: &[crate::packed::Rgba8],
     params: &DitherParams<'_>,
     adaptive: bool,
+    ign_jitter: bool,
     mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
@@ -2568,6 +2738,7 @@ fn dither_image_rgba_ordered(
             transparent_idx,
             run_bias,
             adaptive,
+            ign_jitter,
             mpe_acc,
             stop
         ),
@@ -2578,9 +2749,9 @@ fn dither_image_rgba_ordered(
 }
 
 #[allow(clippy::too_many_arguments, unused_mut)]
-#[archmage::attune(_*_t)]
-fn dither_image_rgba_ordered_rows_tier(
-    token: Token,
+#[inline(always)]
+fn dither_rgba_ordered_rows<T: magetypes::simd::backends::F32x8Convert, const IGN_JITTER: bool>(
+    token: T,
     pixels: &[crate::packed::Rgba8],
     indices: &mut [u8],
     params: &DitherParams<'_>,
@@ -2638,6 +2809,7 @@ fn dither_image_rgba_ordered_rows_tier(
 
         let forward = y % 2 == 0;
         let mut prev_index: Option<u8> = None;
+        let mut ign = blue_noise::IgnRow::new(y, width, forward);
 
         for x_step in 0..width {
             RowPoll::check_step(x_step, stop)?;
@@ -2645,13 +2817,29 @@ fn dither_image_rgba_ordered_rows_tier(
             let idx = row_start + x;
 
             if pixels[idx].a == 0 {
+                if IGN_JITTER {
+                    ign.advance(forward);
+                }
                 indices[idx] = transparent_idx;
                 prev_index = Some(transparent_idx);
                 continue;
             }
 
-            let current = OKLab::new(cur_row[x][0], cur_row[x][1], cur_row[x][2]);
             let p = pixels[idx];
+            let current = if !adaptive {
+                let orig = precomputed_labs.map_or_else(
+                    || palette.transform().rgb8_to_oklab(p.r, p.g, p.b),
+                    |labs| labs[idx],
+                );
+                clamp_fs_in_err_3ch(
+                    orig,
+                    cur_row[x][0] - orig.l,
+                    cur_row[x][1] - orig.a,
+                    cur_row[x][2] - orig.b,
+                )
+            } else {
+                OKLab::new(cur_row[x][0], cur_row[x][1], cur_row[x][2])
+            };
             let seed = if has_cache || prev_indices.is_some() {
                 palette.nearest_cached(p.r, p.g, p.b)
             } else {
@@ -2715,6 +2903,12 @@ fn dither_image_rgba_ordered_rows_tier(
             let err_a = (current.a - chosen_lab.a) * dither_strength;
             let err_b = (current.b - chosen_lab.b) * dither_strength;
 
+            let (w_r, w_bl, w_b, w_br) = if IGN_JITTER {
+                blue_noise::fs_ign_weights(ign.next(forward))
+            } else {
+                (7.0 / 16.0, 3.0 / 16.0, 5.0 / 16.0, 1.0 / 16.0)
+            };
+
             diffuse_kernel_3ch_opaque_2row!(
                 forward,
                 x,
@@ -2731,10 +2925,10 @@ fn dither_image_rgba_ordered_rows_tier(
                 err_l,
                 err_a,
                 err_b,
-                7.0 / 16.0,
-                3.0 / 16.0,
-                5.0 / 16.0,
-                1.0 / 16.0
+                w_r,
+                w_bl,
+                w_b,
+                w_br
             );
         }
         core::mem::swap(&mut cur_row, &mut next_row);
@@ -2743,11 +2937,56 @@ fn dither_image_rgba_ordered_rows_tier(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+#[archmage::attune(_*_t)]
+fn dither_image_rgba_ordered_rows_tier(
+    token: Token,
+    pixels: &[crate::packed::Rgba8],
+    indices: &mut [u8],
+    params: &DitherParams<'_>,
+    transparent_index: Option<u8>,
+    transparent_idx: u8,
+    run_bias: f32,
+    adaptive: bool,
+    ign_jitter: bool,
+    mpe_acc: Option<&mut MpeAccumulator>,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
+    if ign_jitter {
+        dither_rgba_ordered_rows::<_, true>(
+            token,
+            pixels,
+            indices,
+            params,
+            transparent_index,
+            transparent_idx,
+            run_bias,
+            adaptive,
+            mpe_acc,
+            stop,
+        )
+    } else {
+        dither_rgba_ordered_rows::<_, false>(
+            token,
+            pixels,
+            indices,
+            params,
+            transparent_index,
+            transparent_idx,
+            run_bias,
+            adaptive,
+            mpe_acc,
+            stop,
+        )
+    }
+}
+
 /// Fast OKLab Floyd-Steinberg dithering for RGBA with full alpha quantization.
 fn dither_image_rgba_alpha_ordered(
     pixels: &[crate::packed::Rgba8],
     params: &DitherParams<'_>,
     adaptive: bool,
+    ign_jitter: bool,
     mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
@@ -2782,6 +3021,7 @@ fn dither_image_rgba_alpha_ordered(
             transparent_idx,
             run_bias,
             adaptive,
+            ign_jitter,
             mpe_acc,
             stop
         ),
@@ -2792,9 +3032,12 @@ fn dither_image_rgba_alpha_ordered(
 }
 
 #[allow(clippy::too_many_arguments, unused_mut)]
-#[archmage::attune(_*_t)]
-fn dither_image_rgba_alpha_ordered_rows_tier(
-    token: Token,
+#[inline(always)]
+fn dither_rgba_alpha_ordered_rows<
+    T: magetypes::simd::backends::F32x8Convert,
+    const IGN_JITTER: bool,
+>(
+    token: T,
     pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     pal_alpha: &crate::simd::PaletteSimdAlpha,
@@ -2837,6 +3080,7 @@ fn dither_image_rgba_alpha_ordered_rows_tier(
 
         let forward = y % 2 == 0;
         let mut prev_index: Option<u8> = None;
+        let mut ign = blue_noise::IgnRow::new(y, width, forward);
 
         for x_step in 0..width {
             RowPoll::check_step(x_step, stop)?;
@@ -2844,19 +3088,36 @@ fn dither_image_rgba_alpha_ordered_rows_tier(
             let idx = row_start + x;
 
             if pixels[idx].a == 0 {
+                if IGN_JITTER {
+                    ign.advance(forward);
+                }
                 indices[idx] = transparent_idx;
                 prev_index = Some(transparent_idx);
                 continue;
             }
 
             let cur = cur_row[x];
-            let current = OKLab::new(cur[0], cur[1], cur[2]);
-            let require_opaque = pixels[idx].a == 255;
-            let current_alpha = if require_opaque { 1.0 } else { cur[3] };
             let orig_lab = labs[idx];
+            let require_opaque = pixels[idx].a == 255;
+            let orig_alpha = pixels[idx].a as f32 / 255.0;
+            let (current, current_alpha) = if !adaptive {
+                clamp_fs_in_err_4ch(
+                    orig_lab,
+                    orig_alpha,
+                    cur[0] - orig_lab.l,
+                    cur[1] - orig_lab.a,
+                    cur[2] - orig_lab.b,
+                    cur[3] - orig_alpha,
+                    require_opaque,
+                )
+            } else {
+                (
+                    OKLab::new(cur[0], cur[1], cur[2]),
+                    if require_opaque { 1.0 } else { cur[3] },
+                )
+            };
 
             let locked = prev_indices.is_some_and(|pi| {
-                let orig_alpha = pixels[idx].a as f32 / 255.0;
                 crate::simd::nearest_alpha_for_pixel_simd(
                     token,
                     pal_alpha,
@@ -2924,6 +3185,12 @@ fn dither_image_rgba_alpha_ordered_rows_tier(
             let err_b = (current.b - chosen_lab.b) * dither_strength;
             let err_al = (current_alpha - chosen_alpha) * dither_strength;
 
+            let (w_r, w_bl, w_b, w_br) = if IGN_JITTER {
+                blue_noise::fs_ign_weights(ign.next(forward))
+            } else {
+                (7.0 / 16.0, 3.0 / 16.0, 5.0 / 16.0, 1.0 / 16.0)
+            };
+
             diffuse_kernel_4ch_opaque_2row!(
                 forward,
                 x,
@@ -2941,10 +3208,10 @@ fn dither_image_rgba_alpha_ordered_rows_tier(
                 err_a,
                 err_b,
                 err_al,
-                7.0 / 16.0,
-                3.0 / 16.0,
-                5.0 / 16.0,
-                1.0 / 16.0
+                w_r,
+                w_bl,
+                w_b,
+                w_br
             );
         }
         core::mem::swap(&mut cur_row, &mut next_row);
@@ -2953,16 +3220,67 @@ fn dither_image_rgba_alpha_ordered_rows_tier(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+#[archmage::attune(_*_t)]
+fn dither_image_rgba_alpha_ordered_rows_tier(
+    token: Token,
+    pixels: &[crate::packed::Rgba8],
+    labs: &[OKLab],
+    pal_alpha: &crate::simd::PaletteSimdAlpha,
+    indices: &mut [u8],
+    params: &DitherParams<'_>,
+    transparent_index: Option<u8>,
+    transparent_idx: u8,
+    run_bias: f32,
+    adaptive: bool,
+    ign_jitter: bool,
+    mpe_acc: Option<&mut MpeAccumulator>,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
+    if ign_jitter {
+        dither_rgba_alpha_ordered_rows::<_, true>(
+            token,
+            pixels,
+            labs,
+            pal_alpha,
+            indices,
+            params,
+            transparent_index,
+            transparent_idx,
+            run_bias,
+            adaptive,
+            mpe_acc,
+            stop,
+        )
+    } else {
+        dither_rgba_alpha_ordered_rows::<_, false>(
+            token,
+            pixels,
+            labs,
+            pal_alpha,
+            indices,
+            params,
+            transparent_index,
+            transparent_idx,
+            run_bias,
+            adaptive,
+            mpe_acc,
+            stop,
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Blue noise dithering — position-deterministic, zero temporal flicker
+// Position-deterministic ordered dithering (blue noise or Interleaved Gradient Noise)
 // ---------------------------------------------------------------------------
 
-/// Blue noise dithering for RGB images.
+/// Blue noise (`USE_IGN = false`) or Interleaved Gradient Noise (`USE_IGN = true`)
+/// ordered dithering for RGB images.
 ///
-/// Each pixel gets noise from a tiled 64×64 blue noise map, modulated by the
+/// Each pixel gets a position-deterministic threshold modulated by the
 /// edge-aware dither map. No error propagation — each pixel is independent,
-/// so the result is fully deterministic per position.
-fn dither_image_blue_noise(
+/// so the result is fully deterministic per position with zero temporal flicker.
+fn dither_image_blue_noise<const USE_IGN: bool>(
     pixels: &[crate::packed::Rgb8],
     params: &DitherParams<'_>,
     mut mpe_acc: Option<&mut MpeAccumulator>,
@@ -3001,6 +3319,7 @@ fn dither_image_blue_noise(
     for y in 0..height {
         poll.check(y, stop)?;
         let mut prev_index: Option<u8> = None;
+        let mut ign = blue_noise::IgnRow::new(y, width, true);
 
         for x in 0..width {
             RowPoll::check_step(x, stop)?;
@@ -3008,8 +3327,13 @@ fn dither_image_blue_noise(
             let p = pixels[idx];
             let orig_lab = labs[idx];
 
-            // Blue noise threshold modulated by edge-aware map
-            let t = blue_noise::threshold(x, y) * dither_map[idx];
+            // Position-deterministic threshold modulated by edge-aware map
+            let raw_t = if USE_IGN {
+                ign.next(true)
+            } else {
+                blue_noise::threshold(x, y)
+            };
+            let t = raw_t * dither_map[idx];
 
             // Add noise in OKLab, clamp to gamut bounds
             let noisy = OKLab::new(
@@ -3056,9 +3380,10 @@ fn dither_image_blue_noise(
     Ok(indices)
 }
 
-/// Blue noise dithering for RGBA images with binary transparency.
+/// Blue noise (`USE_IGN = false`) or IGN (`USE_IGN = true`) ordered dithering
+/// for RGBA images with binary transparency.
 /// Transparent pixels (alpha == 0) map to transparent_idx.
-fn dither_image_rgba_blue_noise(
+fn dither_image_rgba_blue_noise<const USE_IGN: bool>(
     pixels: &[crate::packed::Rgba8],
     params: &DitherParams<'_>,
     mut mpe_acc: Option<&mut MpeAccumulator>,
@@ -3097,20 +3422,29 @@ fn dither_image_rgba_blue_noise(
     for y in 0..height {
         poll.check(y, stop)?;
         let mut prev_index: Option<u8> = None;
+        let mut ign = blue_noise::IgnRow::new(y, width, true);
 
         for x in 0..width {
             RowPoll::check_step(x, stop)?;
             let idx = y * width + x;
 
             if pixels[idx].a == 0 {
+                if USE_IGN {
+                    ign.advance(true);
+                }
                 indices[idx] = transparent_idx;
                 prev_index = Some(transparent_idx);
                 continue;
             }
 
+            let raw_t = if USE_IGN {
+                ign.next(true)
+            } else {
+                blue_noise::threshold(x, y)
+            };
             let p = pixels[idx];
             let orig_lab = labs[idx];
-            let t = blue_noise::threshold(x, y) * dither_map[idx];
+            let t = raw_t * dither_map[idx];
 
             let noisy = OKLab::new(
                 (orig_lab.l + t * noise_l).clamp(-0.05, 1.05),
@@ -3158,9 +3492,10 @@ fn dither_image_rgba_blue_noise(
     Ok(indices)
 }
 
-/// Blue noise dithering for RGBA images with full alpha channel.
+/// Blue noise (`USE_IGN = false`) or IGN (`USE_IGN = true`) ordered dithering
+/// for RGBA images with full alpha channel.
 /// Applies noise to alpha as well (for palettes with per-entry alpha).
-fn dither_image_rgba_alpha_blue_noise(
+fn dither_image_rgba_alpha_blue_noise<const USE_IGN: bool>(
     pixels: &[crate::packed::Rgba8],
     params: &DitherParams<'_>,
     mpe_acc: Option<&mut MpeAccumulator>,
@@ -3196,6 +3531,7 @@ fn dither_image_rgba_alpha_blue_noise(
             transparent_index,
             transparent_idx,
             run_bias,
+            USE_IGN,
             mpe_acc,
             stop
         ),
@@ -3206,9 +3542,9 @@ fn dither_image_rgba_alpha_blue_noise(
 }
 
 #[allow(clippy::too_many_arguments, unused_mut)]
-#[archmage::attune(_*_t)]
-fn dither_image_rgba_alpha_blue_noise_rows_tier(
-    token: Token,
+#[inline(always)]
+fn ordered_rgba_alpha_rows<T: magetypes::simd::backends::F32x8Convert, const USE_IGN: bool>(
+    token: T,
     pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     pal_alpha: &crate::simd::PaletteSimdAlpha,
@@ -3245,21 +3581,30 @@ fn dither_image_rgba_alpha_blue_noise_rows_tier(
         compute_dither_map_row(token, labs, width, height, y, &mut dither_map_row);
         let row_start = y * width;
         let mut prev_index: Option<u8> = None;
+        let mut ign = blue_noise::IgnRow::new(y, width, true);
 
         for (x, &dither_w) in dither_map_row.iter().enumerate().take(width) {
             RowPoll::check_step(x, stop)?;
             let idx = row_start + x;
 
             if pixels[idx].a == 0 {
+                if USE_IGN {
+                    ign.advance(true);
+                }
                 indices[idx] = transparent_idx;
                 prev_index = Some(transparent_idx);
                 continue;
             }
 
+            let raw_t = if USE_IGN {
+                ign.next(true)
+            } else {
+                blue_noise::threshold(x, y)
+            };
             let orig_lab = labs[idx];
             let require_opaque = pixels[idx].a == 255;
             let orig_alpha = pixels[idx].a as f32 / 255.0;
-            let t = blue_noise::threshold(x, y) * dither_w;
+            let t = raw_t * dither_w;
 
             let noisy = OKLab::new(
                 (orig_lab.l + t * noise_l).clamp(-0.05, 1.05),
@@ -3323,6 +3668,53 @@ fn dither_image_rgba_alpha_blue_noise_rows_tier(
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[archmage::attune(_*_t)]
+fn dither_image_rgba_alpha_blue_noise_rows_tier(
+    token: Token,
+    pixels: &[crate::packed::Rgba8],
+    labs: &[OKLab],
+    pal_alpha: &crate::simd::PaletteSimdAlpha,
+    indices: &mut [u8],
+    params: &DitherParams<'_>,
+    transparent_index: Option<u8>,
+    transparent_idx: u8,
+    run_bias: f32,
+    use_ign: bool,
+    mpe_acc: Option<&mut MpeAccumulator>,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
+    if use_ign {
+        ordered_rgba_alpha_rows::<_, true>(
+            token,
+            pixels,
+            labs,
+            pal_alpha,
+            indices,
+            params,
+            transparent_index,
+            transparent_idx,
+            run_bias,
+            mpe_acc,
+            stop,
+        )
+    } else {
+        ordered_rgba_alpha_rows::<_, false>(
+            token,
+            pixels,
+            labs,
+            pal_alpha,
+            indices,
+            params,
+            transparent_index,
+            transparent_idx,
+            run_bias,
+            mpe_acc,
+            stop,
+        )
+    }
 }
 
 /// Exact-palette O(1) remap for RGB images with at most 256 unique colors.
@@ -3671,11 +4063,13 @@ mod tests {
         let checks = width.div_ceil(POLL_PIXELS) * height;
         for mode in [
             DitherMode::BlueNoise,
+            DitherMode::OrderedIgn,
             DitherMode::Adaptive,
             DitherMode::Linear,
             DitherMode::SierraLite,
             DitherMode::Ordered,
             DitherMode::FloydSteinberg,
+            DitherMode::FloydSteinbergIgn,
         ] {
             let params = DitherParams {
                 width,
@@ -3688,8 +4082,8 @@ mod tests {
                 prev_indices: None,
                 precomputed_labs: Some(&labs),
             };
-            // RGB and binary RGBA blue noise first build a separate full map.
-            let extra = if mode == DitherMode::BlueNoise {
+            // RGB and binary RGBA ordered modes first build a separate full map.
+            let extra = if matches!(mode, DitherMode::BlueNoise | DitherMode::OrderedIgn) {
                 checks
             } else {
                 0
@@ -3889,5 +4283,238 @@ mod tests {
         for &idx in &indices {
             assert!((idx as usize) < palette.len());
         }
+    }
+
+    #[test]
+    fn serpentine_ign_phase_matches_ign_threshold() {
+        for &(width, height) in &[(1usize, 1usize), (7, 5), (32, 19)] {
+            for y in 0..height {
+                let forward = y % 2 == 0;
+                let mut ign_u = if forward {
+                    (y as u32).wrapping_mul(blue_noise::IGN_KY)
+                } else {
+                    (y as u32)
+                        .wrapping_mul(blue_noise::IGN_KY)
+                        .wrapping_add(((width - 1) as u32).wrapping_mul(blue_noise::IGN_KX))
+                };
+                for x_step in 0..width {
+                    let x = if forward { x_step } else { width - 1 - x_step };
+                    let got = blue_noise::ign_from_phase(ign_u);
+                    let expected = blue_noise::ign_threshold(x, y);
+                    assert_eq!(
+                        got.to_bits(),
+                        expected.to_bits(),
+                        "phase mismatch at ({x}, {y}) in {width}x{height}"
+                    );
+                    ign_u = if forward {
+                        ign_u.wrapping_add(blue_noise::IGN_KX)
+                    } else {
+                        ign_u.wrapping_sub(blue_noise::IGN_KX)
+                    };
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_ign_and_fs_ign_produce_valid_indices_across_rgb_and_rgba() {
+        let palette = make_test_palette();
+        let palette_alpha = Palette::from_centroids_alpha(
+            vec![
+                srgb_to_oklab(0, 0, 0).with_alpha(1.0),
+                srgb_to_oklab(85, 85, 85).with_alpha(0.5),
+                srgb_to_oklab(170, 170, 170).with_alpha(1.0),
+                srgb_to_oklab(255, 255, 255).with_alpha(0.25),
+            ],
+            true,
+            crate::palette::PaletteSortStrategy::Luminance,
+        );
+        let width = 16;
+        let height = 16;
+        let mut rgb = Vec::with_capacity(width * height);
+        let mut rgba = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let v = ((x * 13 + y * 11) % 256) as u8;
+                let a = if (x + y) % 11 == 0 {
+                    0
+                } else if (x + y) % 3 == 0 {
+                    128
+                } else {
+                    255
+                };
+                rgb.push(crate::packed::Rgb8::new(v, v, v));
+                rgba.push(crate::packed::Rgba8::new(v, v, v, a));
+            }
+        }
+        let weights = vec![0.75; width * height];
+        let stop = &enough::Unstoppable;
+
+        let run_rgb = |mode: DitherMode, run_priority: RunPriority| {
+            let params = DitherParams {
+                width,
+                height,
+                weights: &weights,
+                palette: &palette,
+                mode,
+                run_priority,
+                dither_strength: 0.75,
+                prev_indices: None,
+                precomputed_labs: None,
+            };
+            let mut acc = MpeAccumulator::new(width, height);
+            let indices = dither_image(&rgb, &params, Some(&mut acc), stop).unwrap();
+            assert_eq!(indices.len(), width * height);
+            for &idx in &indices {
+                assert!((idx as usize) < palette.len());
+            }
+            assert!(acc.finalize().score.is_finite());
+            indices
+        };
+
+        let bn_rgb = run_rgb(DitherMode::BlueNoise, RunPriority::Quality);
+        let ign_rgb = run_rgb(DitherMode::OrderedIgn, RunPriority::Quality);
+        let ign_rgb_2 = run_rgb(DitherMode::OrderedIgn, RunPriority::Quality);
+        assert_eq!(ign_rgb, ign_rgb_2, "OrderedIgn must be deterministic");
+        assert_ne!(ign_rgb, bn_rgb, "OrderedIgn must differ from BlueNoise");
+
+        let fs_rgb = run_rgb(DitherMode::FloydSteinberg, RunPriority::Quality);
+        let fs_ign_rgb = run_rgb(DitherMode::FloydSteinbergIgn, RunPriority::Quality);
+        let fs_ign_rgb_2 = run_rgb(DitherMode::FloydSteinbergIgn, RunPriority::Quality);
+        assert_eq!(
+            fs_ign_rgb, fs_ign_rgb_2,
+            "FloydSteinbergIgn must be deterministic"
+        );
+        assert_ne!(
+            fs_ign_rgb, fs_rgb,
+            "FloydSteinbergIgn must differ from plain FloydSteinberg"
+        );
+
+        // Exercise non-Quality run_priority (run_bias > 0) for FS and both new modes too.
+        let _ = run_rgb(DitherMode::FloydSteinberg, RunPriority::Compression);
+        let _ = run_rgb(DitherMode::OrderedIgn, RunPriority::Compression);
+        let _ = run_rgb(DitherMode::FloydSteinbergIgn, RunPriority::Compression);
+
+        // Binary RGBA and full-alpha RGBA (including transparent preservation & MPE).
+        let t_idx = palette_alpha.transparent_index().unwrap();
+        for mode in [DitherMode::OrderedIgn, DitherMode::FloydSteinbergIgn] {
+            for run_priority in [RunPriority::Quality, RunPriority::Balanced] {
+                let params = DitherParams {
+                    width,
+                    height,
+                    weights: &weights,
+                    palette: &palette_alpha,
+                    mode,
+                    run_priority,
+                    dither_strength: 0.75,
+                    prev_indices: None,
+                    precomputed_labs: None,
+                };
+                let mut acc_bin = MpeAccumulator::new(width, height);
+                let bin = dither_image_rgba(&rgba, &params, Some(&mut acc_bin), stop).unwrap();
+                assert_eq!(bin.len(), width * height);
+                assert!(acc_bin.finalize().score.is_finite());
+
+                let mut acc_full = MpeAccumulator::new(width, height);
+                let full =
+                    dither_image_rgba_alpha(&rgba, &params, Some(&mut acc_full), stop).unwrap();
+                assert_eq!(full.len(), width * height);
+                assert!(acc_full.finalize().score.is_finite());
+
+                for (px, (&bi, &fi)) in rgba.iter().zip(bin.iter().zip(full.iter())) {
+                    assert!((bi as usize) < palette_alpha.len());
+                    assert!((fi as usize) < palette_alpha.len());
+                    if px.a == 0 {
+                        assert_eq!(bi, t_idx);
+                        assert_eq!(fi, t_idx);
+                    }
+                }
+            }
+        }
+
+        // Empty (0x0) and 1x1 edge cases.
+        for mode in [DitherMode::OrderedIgn, DitherMode::FloydSteinbergIgn] {
+            let empty_params = DitherParams {
+                width: 0,
+                height: 0,
+                weights: &[],
+                palette: &palette,
+                mode,
+                run_priority: RunPriority::Quality,
+                dither_strength: 0.75,
+                prev_indices: None,
+                precomputed_labs: None,
+            };
+            assert!(
+                dither_image(&[], &empty_params, None, stop)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                dither_image_rgba(&[], &empty_params, None, stop)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                dither_image_rgba_alpha(&[], &empty_params, None, stop)
+                    .unwrap()
+                    .is_empty()
+            );
+
+            let one_params = DitherParams {
+                width: 1,
+                height: 1,
+                weights: &[1.0],
+                palette: &palette_alpha,
+                mode,
+                run_priority: RunPriority::Quality,
+                dither_strength: 0.75,
+                prev_indices: None,
+                precomputed_labs: None,
+            };
+            assert_eq!(
+                dither_image(&rgb[..1], &one_params, None, stop)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                dither_image_rgba(&rgba[..1], &one_params, None, stop)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                dither_image_rgba_alpha(&rgba[..1], &one_params, None, stop)
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn fs_incoming_error_clamp_caps_3d_and_4d_radius_and_pins_opaque_alpha() {
+        let orig = OKLab::new(0.5, 0.05, -0.05);
+        // Large 3D error is scaled onto the 0.05 sphere.
+        let c3 = clamp_fs_in_err_3ch(orig, 0.3, 0.4, 0.0);
+        let d3 =
+            ((c3.l - orig.l).powi(2) + (c3.a - orig.a).powi(2) + (c3.b - orig.b).powi(2)).sqrt();
+        assert!((d3 - 0.05).abs() < 1e-5, "3D radius {d3}");
+
+        // Opaque 4D clamp ignores alpha error, pins alpha=1.0, and matches 3D bit-for-bit.
+        let (c4_op, a4_op) = clamp_fs_in_err_4ch(orig, 1.0, 0.3, 0.4, 0.0, -0.5, true);
+        assert_eq!(c4_op, c3);
+        assert_eq!(a4_op, 1.0);
+
+        // Semi-transparent 4D clamp caps combined (L, a, b, alpha) norm to 0.05.
+        let (c4_semi, a4_semi) = clamp_fs_in_err_4ch(orig, 0.5, 0.2, 0.2, 0.2, 0.2, false);
+        let d4 = ((c4_semi.l - orig.l).powi(2)
+            + (c4_semi.a - orig.a).powi(2)
+            + (c4_semi.b - orig.b).powi(2)
+            + (a4_semi - 0.5).powi(2))
+        .sqrt();
+        assert!((d4 - 0.05).abs() < 1e-5, "4D radius {d4}");
+        assert!((0.0..=1.0).contains(&a4_semi));
     }
 }

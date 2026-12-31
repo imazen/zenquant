@@ -206,6 +206,43 @@ pub enum OptimizeFor {
     Quality,
 }
 
+/// Dithering strategy override for [`QuantizeConfig::with_dither`].
+///
+/// By default ([`Dither::Auto`]), zenquant chooses the dithering algorithm
+/// automatically from [`OutputFormat`], [`Quality`], and [`OptimizeFor`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Dither {
+    /// Select automatically from [`OutputFormat`], [`Quality`], and
+    /// [`OptimizeFor`] (default).
+    #[default]
+    Auto,
+    /// Disable dithering (nearest palette entry only).
+    None,
+    /// Position-deterministic Interleaved Gradient Noise ordered dithering.
+    ///
+    /// Zero lookup-table memory, uniform value distribution, and better
+    /// PNG/DEFLATE compressibility than blue noise on smooth gradients.
+    /// Independent per pixel with zero temporal flicker under
+    /// [`TemporalRemapper`] and when post-dither run/joint passes are disabled
+    /// (formats with scanline coupling such as [`OutputFormat::PngMinSize`] or
+    /// [`QuantizeConfig::with_target_ssim2`] still run their post-passes).
+    OrderedIgn,
+    /// Position-deterministic 64×64 blue-noise ordered dithering.
+    ///
+    /// Isotropic grain; independent per pixel with zero temporal flicker under
+    /// [`TemporalRemapper`] and when post-dither run/joint passes are disabled.
+    BlueNoise,
+    /// Unattenuated serpentine OKLab Floyd-Steinberg error diffusion with
+    /// incoming error-radius clamping (`0.05` OKLab).
+    FloydSteinberg,
+    /// Serpentine OKLab Floyd-Steinberg error diffusion with Interleaved
+    /// Gradient Noise weight perturbation (Ulichney 1987, exact `16/16` error
+    /// sum) to suppress worm and checkerboard limit-cycle artifacts while
+    /// preserving exact-palette colors.
+    FloydSteinbergIgn,
+}
+
 /// Target output format — controls palette sorting, dither strength, and compression tuning.
 ///
 /// Different image formats have fundamentally different compression algorithms,
@@ -354,21 +391,22 @@ pub(crate) fn resolve_config(
             (config.quality, config.run_priority, config.dither_strength)
         };
 
-    let effective_dither_mode = if quality_first && !config.dither_mode_explicit {
-        dither::DitherMode::FloydSteinberg
-    } else if effective_quality == Quality::Fast
-        && config.dither_mode == dither::DitherMode::Adaptive
-    {
-        dither::DitherMode::Ordered
-    } else {
-        config.dither_mode
+    let effective_dither_mode = match config.dither_mode {
+        None if quality_first => dither::DitherMode::FloydSteinberg,
+        None if config.output_format == OutputFormat::PngMinSize => dither::DitherMode::BlueNoise,
+        None if effective_quality == Quality::Fast => dither::DitherMode::Ordered,
+        None => dither::DitherMode::Adaptive,
+        Some(dither::DitherMode::Adaptive) if effective_quality == Quality::Fast => {
+            dither::DitherMode::Ordered
+        }
+        Some(mode) => mode,
     };
 
     let effective_config = QuantizeConfig {
         quality: effective_quality,
         run_priority: effective_run_priority,
         dither_strength: effective_dither_strength,
-        dither_mode: effective_dither_mode,
+        dither_mode: Some(effective_dither_mode),
         compute_metric: needs_metric,
         ..config.clone()
     };
@@ -416,8 +454,8 @@ pub struct QuantizeConfig {
     output_format: OutputFormat,
     // Internal knobs — not part of the public API.
     run_priority: remap::RunPriority,
-    dither_mode: dither::DitherMode,
-    dither_mode_explicit: bool,
+    /// `None` represents [`Dither::Auto`]; `Some(mode)` is an explicit override.
+    dither_mode: Option<dither::DitherMode>,
     dither_strength: Option<f32>,
     viterbi_lambda: Option<f32>,
     compute_metric: bool,
@@ -441,6 +479,15 @@ pub struct QuantizeConfig {
 }
 
 impl QuantizeConfig {
+    /// Resolve the dither mode stored in this config (always `Some` after `resolve_config`).
+    #[inline]
+    pub(crate) fn resolved_dither_mode(&self) -> dither::DitherMode {
+        self.dither_mode.unwrap_or(match self.output_format {
+            OutputFormat::PngMinSize => dither::DitherMode::BlueNoise,
+            _ => dither::DitherMode::Adaptive,
+        })
+    }
+
     /// Check a proposed packed input before allocating or converting it.
     /// `pixel_count` counts pixels, excluding padding. This applies the same
     /// dimension, pixel budget and configuration checks as quantization.
@@ -462,11 +509,7 @@ impl QuantizeConfig {
                 OutputFormat::PngMinSize => remap::RunPriority::Compression,
                 _ => remap::RunPriority::Quality,
             },
-            dither_mode: match format {
-                OutputFormat::PngMinSize => dither::DitherMode::BlueNoise,
-                _ => dither::DitherMode::Adaptive,
-            },
-            dither_mode_explicit: false,
+            dither_mode: None,
             dither_strength: None,
             viterbi_lambda: None,
             compute_metric: false,
@@ -503,6 +546,25 @@ impl QuantizeConfig {
     #[must_use]
     pub fn with_optimize_for(mut self, target: OptimizeFor) -> Self {
         self.optimize_for = target;
+        self
+    }
+
+    /// Override the dithering algorithm.
+    ///
+    /// Defaults to [`Dither::Auto`], which selects the dither strategy from
+    /// [`OutputFormat`], [`Quality`], and [`OptimizeFor`]. Passing an explicit
+    /// variant overrides automatic dither selection; passing [`Dither::Auto`]
+    /// restores automatic selection.
+    #[must_use]
+    pub fn with_dither(mut self, dither: Dither) -> Self {
+        self.dither_mode = match dither {
+            Dither::Auto => None,
+            Dither::None => Some(dither::DitherMode::None),
+            Dither::OrderedIgn => Some(dither::DitherMode::OrderedIgn),
+            Dither::BlueNoise => Some(dither::DitherMode::BlueNoise),
+            Dither::FloydSteinberg => Some(dither::DitherMode::FloydSteinberg),
+            Dither::FloydSteinbergIgn => Some(dither::DitherMode::FloydSteinbergIgn),
+        };
         self
     }
 
@@ -568,8 +630,7 @@ impl QuantizeConfig {
     #[doc(hidden)]
     #[must_use]
     pub fn _with_no_dither(mut self) -> Self {
-        self.dither_mode = dither::DitherMode::None;
-        self.dither_mode_explicit = true;
+        self.dither_mode = Some(dither::DitherMode::None);
         self
     }
 
@@ -577,8 +638,7 @@ impl QuantizeConfig {
     #[doc(hidden)]
     #[must_use]
     pub fn _with_adaptive_dither(mut self) -> Self {
-        self.dither_mode = dither::DitherMode::Adaptive;
-        self.dither_mode_explicit = true;
+        self.dither_mode = Some(dither::DitherMode::Adaptive);
         self
     }
 
@@ -618,8 +678,7 @@ impl QuantizeConfig {
     #[doc(hidden)]
     #[must_use]
     pub fn _with_blue_noise_dither(mut self) -> Self {
-        self.dither_mode = dither::DitherMode::BlueNoise;
-        self.dither_mode_explicit = true;
+        self.dither_mode = Some(dither::DitherMode::BlueNoise);
         self
     }
 
@@ -627,8 +686,7 @@ impl QuantizeConfig {
     #[doc(hidden)]
     #[must_use]
     pub fn _with_sierra_lite_dither(mut self) -> Self {
-        self.dither_mode = dither::DitherMode::SierraLite;
-        self.dither_mode_explicit = true;
+        self.dither_mode = Some(dither::DitherMode::SierraLite);
         self
     }
 
@@ -638,8 +696,7 @@ impl QuantizeConfig {
     #[doc(hidden)]
     #[must_use]
     pub fn _with_linear_dither(mut self) -> Self {
-        self.dither_mode = dither::DitherMode::Linear;
-        self.dither_mode_explicit = true;
+        self.dither_mode = Some(dither::DitherMode::Linear);
         self
     }
 
@@ -649,8 +706,7 @@ impl QuantizeConfig {
     #[doc(hidden)]
     #[must_use]
     pub fn _with_ordered_dither(mut self) -> Self {
-        self.dither_mode = dither::DitherMode::Ordered;
-        self.dither_mode_explicit = true;
+        self.dither_mode = Some(dither::DitherMode::Ordered);
         self
     }
 
@@ -841,7 +897,7 @@ macro_rules! quantize_body {
             $height,
             weights: &weights,
             palette: &pal,
-            mode: effective_config.dither_mode,
+            mode: effective_config.resolved_dither_mode(),
             run_priority: effective_run_priority,
             dither_strength: tuning.dither_strength,
             prev_indices: None,
@@ -1157,7 +1213,7 @@ macro_rules! quantize_rgba_body {
                 $height,
                 weights: &weights,
                 palette: &pal,
-                mode: effective_config.dither_mode,
+                mode: effective_config.resolved_dither_mode(),
                 run_priority: effective_run_priority,
                 dither_strength: tuning.dither_strength,
                 prev_indices: None,
@@ -1306,7 +1362,7 @@ macro_rules! quantize_rgba_body {
                 $height,
                 weights: &weights,
                 palette: &pal,
-                mode: effective_config.dither_mode,
+                mode: effective_config.resolved_dither_mode(),
                 run_priority: effective_run_priority,
                 dither_strength: tuning.dither_strength,
                 prev_indices: None,
@@ -2574,7 +2630,10 @@ fn remap_rgb_impl(
 
     let need_weights = !(quality_first
         && !needs_metric
-        && effective_config.dither_mode == dither::DitherMode::FloydSteinberg
+        && matches!(
+            effective_config.resolved_dither_mode(),
+            dither::DitherMode::FloydSteinberg | dither::DitherMode::FloydSteinbergIgn
+        )
         && run_lambda == 0.0);
     let weights = if need_weights {
         if use_masking {
@@ -2591,7 +2650,7 @@ fn remap_rgb_impl(
         height,
         weights: &weights,
         palette: &pal,
-        mode: effective_config.dither_mode,
+        mode: effective_config.resolved_dither_mode(),
         run_priority: effective_run_priority,
         dither_strength: tuning.dither_strength,
         prev_indices,
@@ -2770,7 +2829,10 @@ fn remap_rgba_impl(
 
     let need_weights = !(quality_first
         && !needs_metric
-        && effective_config.dither_mode == dither::DitherMode::FloydSteinberg
+        && matches!(
+            effective_config.resolved_dither_mode(),
+            dither::DitherMode::FloydSteinberg | dither::DitherMode::FloydSteinbergIgn
+        )
         && run_lambda == 0.0);
     let weights = if need_weights {
         if use_masking {
@@ -2791,7 +2853,7 @@ fn remap_rgba_impl(
         height,
         weights: &weights,
         palette: &pal,
-        mode: effective_config.dither_mode,
+        mode: effective_config.resolved_dither_mode(),
         run_priority: effective_run_priority,
         dither_strength: tuning.dither_strength,
         prev_indices,
@@ -3683,7 +3745,7 @@ mod strided_palette_scan_tests {
         }
 
         let with_mode = |mut c: QuantizeConfig, m: dither::DitherMode| {
-            c.dither_mode = m;
+            c.dither_mode = Some(m);
             c
         };
         let configs = [
