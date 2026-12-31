@@ -3368,7 +3368,15 @@ mod with_stop_entry_point_tests {
                 let mut parts = path.rsplit(['/', '\\']);
                 parts.next() == Some(filename) && parts.next() == Some("src")
             };
-            assert!(source_is(origin.file(), "dither.rs"), "{origin}");
+            let in_dither_module = |path: &str| {
+                let mut parts = path.rsplit(['/', '\\']);
+                match (parts.next(), parts.next(), parts.next()) {
+                    (Some("dither.rs"), Some("src"), _) => true,
+                    (Some(file), Some("dither"), Some("src")) if file.ends_with(".rs") => true,
+                    _ => false,
+                }
+            };
+            assert!(in_dither_module(origin.file()), "{origin}");
             assert!(frames.any(|frame| {
                 frame
                     .location()
