@@ -1326,6 +1326,7 @@ macro_rules! quantize_rgba_body {
         ) {
             dispatch_call!($mode, $observer, joint, $config.joint_tolerance);
             let optimized = joint::optimize_rgba_with_labs(
+                $pixels,
                 &labs,
                 $width,
                 $height,
@@ -3468,5 +3469,62 @@ mod strided_palette_scan_tests {
             detect_exact_palette_multi_rgba(&[rgba_frame], 1, &enough::Unstoppable).unwrap(),
             Some((vec![RGBA::new(0, 0, 255, 255)], false))
         );
+    }
+
+    #[test]
+    fn partial_alpha_quantize_preserves_opaque_interior_across_refinement_modes() {
+        // 64x64 image with >256 distinct RGBA colors: smooth opaque interior
+        // surrounded by an anti-aliased semi-transparent gradient border.
+        let (w, h) = (64usize, 64usize);
+        let mut pixels = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 255) / (w - 1)) as u8;
+                let g = ((y * 255) / (h - 1)) as u8;
+                let b = (((x + y) * 127) / (w + h - 2)) as u8;
+                let a = if x < 8 {
+                    0
+                } else if x < 24 {
+                    (((x - 8) * 240) / 16 + 8) as u8
+                } else {
+                    255
+                };
+                pixels.push(RGBA::new(r, g, b, a));
+            }
+        }
+
+        let configs = [
+            QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Best),
+            QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Balanced),
+            QuantizeConfig::new(OutputFormat::Png).with_target_ssim2(78.0),
+            #[cfg(feature = "joint")]
+            QuantizeConfig::new(OutputFormat::PngJoint).with_quality(Quality::Best),
+        ];
+
+        for (ci, cfg) in configs.iter().enumerate() {
+            let res = quantize_rgba(&pixels, w, h, cfg).unwrap();
+            let pal = res.palette_rgba();
+            let idxs = res.indices();
+            // Every fully-opaque interior pixel (x >= 24) must keep alpha == 255.
+            for y in 0..h {
+                for x in 24..w {
+                    let a = pal[idxs[y * w + x] as usize][3];
+                    assert_eq!(
+                        a, 255,
+                        "config #{ci} corrupted opaque pixel ({x},{y}) to alpha={a}"
+                    );
+                }
+            }
+            // Every fully-transparent pixel (x < 8) must keep alpha == 0.
+            for y in 0..h {
+                for x in 0..8 {
+                    let a = pal[idxs[y * w + x] as usize][3];
+                    assert_eq!(
+                        a, 0,
+                        "config #{ci} corrupted transparent pixel ({x},{y}) to alpha={a}"
+                    );
+                }
+            }
+        }
     }
 }

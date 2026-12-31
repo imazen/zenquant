@@ -1834,7 +1834,6 @@ fn dither_image_rgba_alpha_rows_tier(
     }
     let entries = palette.entries_oklab();
     let entries_rgba = palette.entries_rgba();
-    let half_min_sep = palette.half_min_sep_sq();
 
     let mut cur_row = vec![[0.0f32; 4]; width];
     let mut next_row = vec![[0.0f32; 4]; width];
@@ -1892,59 +1891,70 @@ fn dither_image_rgba_alpha_rows_tier(
             } else {
                 let dithered_best =
                     crate::simd::nearest_alpha_simd(token, pal_alpha, current, current_alpha);
+                let orig_laba = orig_lab.with_alpha(orig_alpha);
 
                 let best = if use_fallback {
-                    let d_dithered = orig_lab.distance_sq(entries[dithered_best as usize]);
-                    // Exact 3D Voronoi skip: if `dithered_best` is already the closest
-                    // 3D palette entry to `orig_lab`, then `d_dithered <= d_undithered <= 4*d_undithered`
-                    // regardless of which entry `undithered_nearest` picks.
-                    if d_dithered < half_min_sep[dithered_best as usize] {
+                    let db_a = entries_rgba[dithered_best as usize][3] as f32 * (1.0 / 255.0);
+                    let d_dithered =
+                        orig_laba.distance_sq(entries[dithered_best as usize].with_alpha(db_a));
+                    let undithered_nearest = undithered_cached.unwrap_or_else(|| {
+                        crate::simd::nearest_alpha_simd(token, pal_alpha, orig_lab, orig_alpha)
+                    });
+                    if dithered_best == undithered_nearest {
                         dithered_best
                     } else {
-                        let undithered_nearest = undithered_cached.unwrap_or_else(|| {
-                            crate::simd::nearest_alpha_simd(token, pal_alpha, orig_lab, orig_alpha)
-                        });
-                        if dithered_best == undithered_nearest {
+                        let un_a =
+                            entries_rgba[undithered_nearest as usize][3] as f32 * (1.0 / 255.0);
+                        let d_undithered = orig_laba
+                            .distance_sq(entries[undithered_nearest as usize].with_alpha(un_a));
+                        if d_dithered <= d_undithered * 4.0 {
                             dithered_best
                         } else {
-                            let d_undithered =
-                                orig_lab.distance_sq(entries[undithered_nearest as usize]);
-                            if d_dithered <= d_undithered * 4.0 {
-                                dithered_best
-                            } else {
-                                undithered_nearest
-                            }
+                            undithered_nearest
                         }
                     }
                 } else {
                     dithered_best
                 };
-                let best_lab = entries[best as usize];
 
                 if run_bias > 0.0 {
-                    let best_dist = current.distance_sq(best_lab);
+                    let cur_laba = current.with_alpha(current_alpha);
+                    let best_a = entries_rgba[best as usize][3] as f32 * (1.0 / 255.0);
+                    let best_dist = cur_laba.distance_sq(entries[best as usize].with_alpha(best_a));
                     let w = weights[idx];
                     let threshold = run_bias * best_dist * 2.0 * (1.1 - w);
+                    let require_opaque = pixels[idx].a == 255;
 
                     let mut alt_idx = best;
-                    let mut alt_dist = best_dist;
+                    let mut alt_dist = best_dist + threshold;
 
                     if let Some(prev) = prev_index
                         && Some(prev) != transparent_index
                     {
-                        let d = current.distance_sq(entries[prev as usize]);
-                        if d < best_dist + threshold && d < alt_dist {
-                            alt_idx = prev;
-                            alt_dist = d;
+                        let pa_u8 = entries_rgba[prev as usize][3];
+                        if pa_u8 > 0 && (!require_opaque || pa_u8 == 255) {
+                            let d = cur_laba.distance_sq(
+                                entries[prev as usize].with_alpha(pa_u8 as f32 * (1.0 / 255.0)),
+                            );
+                            if d < alt_dist {
+                                alt_idx = prev;
+                                alt_dist = d;
+                            }
                         }
                     }
 
                     if linear && y > 0 {
                         let above = indices[(y - 1) * width + x];
                         if Some(above) != transparent_index {
-                            let d = current.distance_sq(entries[above as usize]);
-                            if d < best_dist + threshold && d < alt_dist {
-                                alt_idx = above;
+                            let aa_u8 = entries_rgba[above as usize][3];
+                            if aa_u8 > 0 && (!require_opaque || aa_u8 == 255) {
+                                let d = cur_laba.distance_sq(
+                                    entries[above as usize]
+                                        .with_alpha(aa_u8 as f32 * (1.0 / 255.0)),
+                                );
+                                if d < alt_dist {
+                                    alt_idx = above;
+                                }
                             }
                         }
                     }
