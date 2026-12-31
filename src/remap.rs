@@ -7,6 +7,27 @@ use crate::oklab::OKLab;
 use crate::oklab::srgb_to_oklab;
 use crate::palette::Palette;
 
+/// True when the palette contains at least one semi-transparent entry
+/// (`0 < alpha < 255`), requiring 4D `(L, a, b, alpha)` distance instead of
+/// 3D OKLab distance during scanline refinement.
+#[inline]
+pub(crate) fn palette_has_partial_alpha(palette: &Palette) -> bool {
+    palette
+        .entries_rgba()
+        .iter()
+        .any(|e| e[3] > 0 && e[3] < 255)
+}
+
+/// 4D OKLabA squared distance between a pixel and a palette entry.
+#[inline]
+pub(crate) fn rgba_entry_distance_sq(lab: OKLab, pixel_a: u8, palette: &Palette, idx: u8) -> f32 {
+    let i = idx as usize;
+    let pa = pixel_a as f32 / 255.0;
+    let ea = palette.entries_rgba()[i][3] as f32 / 255.0;
+    lab.with_alpha(pa)
+        .distance_sq(palette.entries_oklab()[i].with_alpha(ea))
+}
+
 /// How aggressively to prefer extending runs over quality.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RunPriority {
@@ -231,6 +252,132 @@ fn viterbi_scanline_with_labs_simd<T: magetypes::simd::backends::F32x8Convert, P
         return;
     }
 
+    viterbi_dp_solve(n, weights, lambda, indices, bufs);
+}
+
+/// Per-scanline Viterbi DP for RGBA images with partial-alpha palettes using
+/// SIMD 4D `OKLabA::distance_sq` slab search and preserving exact opacity for
+/// `a == 255` pixels.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn viterbi_scanline_rgba_alpha_with_labs_simd<T: magetypes::simd::backends::F32x8Convert>(
+    token: T,
+    pixels: &[rgb::RGBA<u8>],
+    labs: &[OKLab],
+    weights: &[f32],
+    pal_alpha: &crate::simd::PaletteSimdAlpha,
+    indices: &mut [u8],
+    locked: Option<&[u8]>,
+    lambda: f32,
+    k: usize,
+    bufs: &mut ViterbiBufs,
+) {
+    let n = pixels.len();
+    if n <= 1 || lambda <= 0.0 {
+        return;
+    }
+
+    bufs.ensure_capacity(n);
+    let max_cands = k + 1;
+    let candidates = &mut bufs.candidates[..n];
+    let cand_counts = &mut bufs.cand_counts[..n];
+    let quality_costs = &mut bufs.quality_costs[..n];
+
+    let mut knn_idx = [0u8; 4];
+    let mut knn_dist = [f32::INFINITY; 4];
+    let mut any_multi = false;
+
+    for x in 0..n {
+        let current_idx = indices[x];
+        if locked.is_some_and(|m| m[x] != 0) {
+            candidates[x][0] = current_idx;
+            cand_counts[x] = 1;
+            quality_costs[x][0] = 0.0;
+            continue;
+        }
+        let w = weights[x];
+        let trans_in = if x > 0 { lambda * (1.0 - w) } else { 0.0 };
+        let trans_out = if x + 1 < n {
+            lambda * (1.0 - weights[x + 1])
+        } else {
+            0.0
+        };
+        let budget = trans_in + trans_out;
+
+        if budget <= 0.0 {
+            candidates[x][0] = current_idx;
+            cand_counts[x] = 1;
+            quality_costs[x][0] = 0.0;
+            continue;
+        }
+
+        let max_dist_sq = if w > 0.0 { budget / w } else { f32::INFINITY };
+        let pa_u8 = pixels[x].a;
+        let pa = pa_u8 as f32 / 255.0;
+        let require_opaque = pa_u8 == 255;
+
+        let found = crate::simd::k_nearest_alpha_simd(
+            token,
+            pal_alpha,
+            labs[x],
+            pa,
+            require_opaque,
+            max_dist_sq,
+            &mut knn_idx[..k],
+            &mut knn_dist[..k],
+        );
+
+        let mut count = 0usize;
+        let mut dith_pos = None;
+        for j in 0..found {
+            let cand = knn_idx[j];
+            let dist = knn_dist[j];
+            if cand == current_idx {
+                candidates[x][count] = cand;
+                quality_costs[x][count] = 0.0;
+                dith_pos = Some(count);
+                count += 1;
+            } else if dist <= max_dist_sq {
+                candidates[x][count] = cand;
+                quality_costs[x][count] = w * dist;
+                count += 1;
+            }
+        }
+
+        if dith_pos.is_none() {
+            if count >= max_cands {
+                count -= 1;
+            }
+            candidates[x][count] = current_idx;
+            quality_costs[x][count] = 0.0;
+            count += 1;
+        }
+
+        if count > 1 {
+            any_multi = true;
+        }
+        cand_counts[x] = count as u8;
+    }
+
+    if !any_multi {
+        return;
+    }
+
+    viterbi_dp_solve(n, weights, lambda, indices, bufs);
+}
+
+/// Shared O(K) Potts Viterbi forward/backtrack solver over `bufs`.
+fn viterbi_dp_solve(
+    n: usize,
+    weights: &[f32],
+    lambda: f32,
+    indices: &mut [u8],
+    bufs: &mut ViterbiBufs,
+) {
+    let candidates = &bufs.candidates[..n];
+    let cand_counts = &bufs.cand_counts[..n];
+    let quality_costs = &bufs.quality_costs[..n];
+
     let k0 = cand_counts[0] as usize;
     let mut dp = [f32::MAX; 5];
     dp[..k0].copy_from_slice(&quality_costs[0][..k0]);
@@ -373,6 +520,8 @@ fn viterbi_refine_rgba_tier(
 ) -> crate::Result<()> {
     const K: usize = 4;
     let transparent_idx = palette.transparent_index().unwrap_or(0);
+    let pal_alpha = palette_has_partial_alpha(palette)
+        .then(|| crate::simd::PaletteSimdAlpha::from_palette(palette));
     let mut bufs = ViterbiBufs::new(width);
 
     for y in 0..height {
@@ -396,19 +545,34 @@ fn viterbi_refine_rgba_tier(
                         let seg_locked = locked.map(|m| &m[row_start + start..row_start + x]);
 
                         bufs.ensure_capacity(seg_len);
-                        viterbi_scanline_with_labs_simd(
-                            token,
-                            seg_pixels,
-                            |p| (p.r, p.g, p.b),
-                            seg_labs,
-                            seg_weights,
-                            palette,
-                            seg_indices,
-                            seg_locked,
-                            lambda,
-                            K,
-                            &mut bufs,
-                        );
+                        if let Some(pal_alpha) = pal_alpha.as_ref() {
+                            viterbi_scanline_rgba_alpha_with_labs_simd(
+                                token,
+                                seg_pixels,
+                                seg_labs,
+                                seg_weights,
+                                pal_alpha,
+                                seg_indices,
+                                seg_locked,
+                                lambda,
+                                K,
+                                &mut bufs,
+                            );
+                        } else {
+                            viterbi_scanline_with_labs_simd(
+                                token,
+                                seg_pixels,
+                                |p| (p.r, p.g, p.b),
+                                seg_labs,
+                                seg_weights,
+                                palette,
+                                seg_indices,
+                                seg_locked,
+                                lambda,
+                                K,
+                                &mut bufs,
+                            );
+                        }
                     }
                     seg_start = None;
                 }
@@ -605,6 +769,9 @@ pub(crate) fn run_extend_refine_rgba_locked_with_labs(
         return Ok(());
     }
 
+    let has_partial_alpha = palette_has_partial_alpha(palette);
+    let entries_rgba = palette.entries_rgba();
+
     for y in 0..height {
         // Poll between scanlines.
         crate::error::check_stop(stop)?;
@@ -620,8 +787,21 @@ pub(crate) fn run_extend_refine_rgba_locked_with_labs(
                     continue;
                 }
                 let lab = labs[i];
-                let curr_dist = palette.distance_sq(lab, indices[i]);
-                let prev_dist = palette.distance_sq(lab, indices[i - 1]);
+                let (curr_dist, prev_dist) = if has_partial_alpha {
+                    let prev_a = entries_rgba[indices[i - 1] as usize][3];
+                    if prev_a == 0 || (pixels[i].a == 255 && prev_a < 255) {
+                        continue;
+                    }
+                    (
+                        rgba_entry_distance_sq(lab, pixels[i].a, palette, indices[i]),
+                        rgba_entry_distance_sq(lab, pixels[i].a, palette, indices[i - 1]),
+                    )
+                } else {
+                    (
+                        palette.distance_sq(lab, indices[i]),
+                        palette.distance_sq(lab, indices[i - 1]),
+                    )
+                };
                 let threshold = lambda * (1.0 - w);
                 if prev_dist <= curr_dist + threshold {
                     indices[i] = indices[i - 1];
@@ -720,5 +900,147 @@ mod tests {
         assert_eq!(count_runs(&[1, 1, 1]), 1);
         assert_eq!(count_runs(&[1, 2, 3]), 3);
         assert_eq!(count_runs(&[1, 1, 2, 2, 3, 3]), 3);
+    }
+
+    #[test]
+    fn viterbi_and_run_extend_rgba_preserve_opaque_alpha_with_partial_alpha_palette() {
+        // Palette has a semi-transparent gray (120, 120, 120, a=128) that is
+        // closer in 3D OKLab to pixel (121, 121, 121, a=255) than the opaque
+        // entry (110, 110, 110, a=255). Both Viterbi and run-extend must keep
+        // opaque pixels mapped to opaque palette entries (issue #36).
+        let centroids = vec![
+            srgb_to_oklab(110, 110, 110).with_alpha(1.0),
+            srgb_to_oklab(120, 120, 120).with_alpha(128.0 / 255.0),
+        ];
+        let mut pal = Palette::from_centroids_alpha(
+            centroids,
+            true,
+            crate::palette::PaletteSortStrategy::Luminance,
+        );
+        pal.build_nn_cache();
+
+        let opaque_idx = pal
+            .entries_rgba()
+            .iter()
+            .position(|e| e[3] == 255)
+            .expect("opaque entry") as u8;
+        let semi_idx = pal
+            .entries_rgba()
+            .iter()
+            .position(|e| e[3] > 0 && e[3] < 255)
+            .expect("semi-transparent entry") as u8;
+
+        let width = 8;
+        // Row: 2 semi-transparent pixels followed by 6 opaque pixels whose RGB
+        // matches the semi-transparent entry closer than the opaque entry.
+        let mut pixels = vec![rgb::RGBA::new(121, 121, 121, 255); width];
+        pixels[0] = rgb::RGBA::new(120, 120, 120, 128);
+        pixels[1] = rgb::RGBA::new(120, 120, 120, 128);
+        let labs: Vec<OKLab> = pixels
+            .iter()
+            .map(|p| srgb_to_oklab(p.r, p.g, p.b))
+            .collect();
+        let weights = vec![0.1; width];
+
+        let mut initial = vec![opaque_idx; width];
+        initial[0] = semi_idx;
+        initial[1] = semi_idx;
+
+        let mut viterbi_indices = initial.clone();
+        viterbi_refine_rgba_with_labs(
+            &pixels,
+            &labs,
+            width,
+            1,
+            &weights,
+            &pal,
+            &mut viterbi_indices,
+            0.05,
+            &enough::Unstoppable,
+        )
+        .unwrap();
+        for (x, &idx) in viterbi_indices.iter().enumerate().take(width).skip(2) {
+            assert_eq!(
+                pal.entries_rgba()[idx as usize][3],
+                255,
+                "viterbi turned opaque pixel x={x} semi-transparent: idx={idx}"
+            );
+        }
+
+        let mut run_indices = initial;
+        run_extend_refine_rgba_with_labs(
+            &pixels,
+            &labs,
+            width,
+            1,
+            &weights,
+            &pal,
+            &mut run_indices,
+            0.05,
+            &enough::Unstoppable,
+        )
+        .unwrap();
+        for (x, &idx) in run_indices.iter().enumerate().take(width).skip(2) {
+            assert_eq!(
+                pal.entries_rgba()[idx as usize][3],
+                255,
+                "run_extend turned opaque pixel x={x} semi-transparent: idx={idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn viterbi_rgba_does_not_overwrite_semi_transparent_with_opaque_match() {
+        // Two entries with identical RGB (180, 90, 40) but different alphas
+        // (64 vs 255). Semi-transparent pixels must stay on the a=64 entry
+        // even when surrounded by opaque pixels with large lambda.
+        let centroids = vec![
+            srgb_to_oklab(180, 90, 40).with_alpha(64.0 / 255.0),
+            srgb_to_oklab(180, 90, 40).with_alpha(1.0),
+        ];
+        let pal = Palette::from_centroids_alpha(
+            centroids,
+            false,
+            crate::palette::PaletteSortStrategy::Luminance,
+        );
+        let semi_idx = pal
+            .entries_rgba()
+            .iter()
+            .position(|e| e[3] < 128)
+            .expect("semi entry") as u8;
+        let opaque_idx = pal
+            .entries_rgba()
+            .iter()
+            .position(|e| e[3] == 255)
+            .expect("opaque entry") as u8;
+
+        let pixels = vec![
+            rgb::RGBA::new(180, 90, 40, 255),
+            rgb::RGBA::new(180, 90, 40, 64),
+            rgb::RGBA::new(180, 90, 40, 255),
+        ];
+        let labs: Vec<OKLab> = pixels
+            .iter()
+            .map(|p| srgb_to_oklab(p.r, p.g, p.b))
+            .collect();
+        let weights = vec![0.5; 3];
+        let mut indices = vec![opaque_idx, semi_idx, opaque_idx];
+
+        viterbi_refine_rgba_with_labs(
+            &pixels,
+            &labs,
+            3,
+            1,
+            &weights,
+            &pal,
+            &mut indices,
+            0.02,
+            &enough::Unstoppable,
+        )
+        .unwrap();
+        assert_eq!(
+            indices[1], semi_idx,
+            "semi-transparent pixel alpha was corrupted"
+        );
     }
 }

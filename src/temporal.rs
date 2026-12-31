@@ -1174,7 +1174,8 @@ fn temporal_dither_rgba_alpha_tier(
                     locked_mask[i] = 1;
                     continue;
                 }
-                let chosen = simd::nearest_alpha_simd(token, pal_alpha, orig, orig_a);
+                let chosen =
+                    simd::nearest_alpha_for_pixel_simd(token, pal_alpha, orig, orig_a, p.a == 255);
                 indices[i] = chosen;
                 ref_lab[i] = orig;
                 ref_alpha[i] = orig_a;
@@ -1219,8 +1220,19 @@ fn temporal_dither_rgba_alpha_tier(
                     (orig.a + t * noise_ab).clamp(-0.55, 0.55),
                     (orig.b + t * noise_ab).clamp(-0.55, 0.55),
                 );
-                let noisy_a = (orig_a + t * noise_al).clamp(0.0, 1.0);
-                let chosen = simd::nearest_alpha_simd(token, pal_alpha, noisy, noisy_a);
+                let require_opaque = p.a == 255;
+                let noisy_a = if require_opaque {
+                    1.0
+                } else {
+                    (orig_a + t * noise_al).clamp(0.0, 1.0)
+                };
+                let chosen = simd::nearest_alpha_for_pixel_simd(
+                    token,
+                    pal_alpha,
+                    noisy,
+                    noisy_a,
+                    require_opaque,
+                );
                 indices[i] = chosen;
                 ref_lab[i] = orig;
                 ref_alpha[i] = orig_a;
@@ -1291,10 +1303,21 @@ fn temporal_dither_rgba_alpha_tier(
                     let cur_l = (orig.l + (ce[0] + carry[0]) * w_in).clamp(-0.05, 1.05);
                     let cur_a = (orig.a + (ce[1] + carry[1]) * w_in).clamp(-0.55, 0.55);
                     let cur_b = (orig.b + (ce[2] + carry[2]) * w_in).clamp(-0.55, 0.55);
-                    let cur_al = (orig_a + (ce[3] + carry[3]) * w_in).clamp(0.0, 1.0);
+                    let require_opaque = p.a == 255;
+                    let cur_al = if require_opaque {
+                        1.0
+                    } else {
+                        (orig_a + (ce[3] + carry[3]) * w_in).clamp(0.0, 1.0)
+                    };
                     let current = OKLab::new(cur_l, cur_a, cur_b);
 
-                    let c = simd::nearest_alpha_simd(token, pal_alpha, current, cur_al);
+                    let c = simd::nearest_alpha_for_pixel_simd(
+                        token,
+                        pal_alpha,
+                        current,
+                        cur_al,
+                        require_opaque,
+                    );
                     ref_lab[i] = orig;
                     ref_alpha[i] = orig_a;
                     locked_mask[i] = 0;

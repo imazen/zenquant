@@ -23,6 +23,7 @@ use alloc::vec::Vec;
 use crate::joint_predict::{Predictor, PredictorSnapshot};
 use crate::oklab::OKLab;
 use crate::palette::Palette;
+use crate::remap::palette_has_partial_alpha;
 
 /// Maximum candidates per pixel. Higher = more options but slower.
 const MAX_CANDIDATES: usize = 6;
@@ -172,6 +173,71 @@ struct Candidates {
     counts: Vec<u8>,
 }
 
+#[allow(clippy::too_many_arguments)]
+#[archmage::attune(_*_t)]
+fn build_candidates_rgba_alpha_tier(
+    token: Token,
+    pixel_oklab: &[OKLab],
+    rgba: &[rgb::RGBA<u8>],
+    weights: &[f32],
+    pal_alpha: &crate::simd::PaletteSimdAlpha,
+    initial_indices: &[u8],
+    base_tol_sq: f32,
+    indices: &mut [[u8; MAX_CANDIDATES]],
+    counts: &mut [u8],
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
+    const CANCEL_STRIDE: usize = 8192;
+    let n = pixel_oklab.len();
+    let mut best_idx = [0u8; MAX_CANDIDATES];
+    let mut best_dists = [f32::INFINITY; MAX_CANDIDATES];
+
+    for start in (0..n).step_by(CANCEL_STRIDE) {
+        crate::error::check_stop(stop)?;
+        for i in start..start.saturating_add(CANCEL_STRIDE).min(n) {
+            let seed = initial_indices[i];
+            indices[i][0] = seed;
+
+            let pa_u8 = rgba[i].a;
+            if pa_u8 == 0 {
+                counts[i] = 1;
+                continue;
+            }
+
+            let w = weights[i].max(0.01);
+            let tol_sq = base_tol_sq / (w * w);
+            let pa = pa_u8 as f32 / 255.0;
+            let require_opaque = pa_u8 == 255;
+
+            let mut count = crate::simd::k_nearest_alpha_simd(
+                token,
+                pal_alpha,
+                pixel_oklab[i],
+                pa,
+                require_opaque,
+                tol_sq,
+                &mut best_idx,
+                &mut best_dists,
+            );
+            indices[i][..count].copy_from_slice(&best_idx[..count]);
+
+            if count == 0 {
+                indices[i][0] = seed;
+                count = 1;
+            } else if !indices[i][..count].contains(&seed) {
+                if count < MAX_CANDIDATES {
+                    indices[i][count] = seed;
+                    count += 1;
+                } else {
+                    indices[i][MAX_CANDIDATES - 1] = seed;
+                }
+            }
+            counts[i] = count as u8;
+        }
+    }
+    Ok(())
+}
+
 /// Build per-pixel candidate sets.
 ///
 /// For each pixel, finds palette entries within OKLab distance threshold.
@@ -181,6 +247,7 @@ struct Candidates {
 /// Returns a cancellation error if the stop fires during candidate construction.
 fn build_candidates(
     pixel_oklab: &[OKLab],
+    pixels_rgba: Option<&[rgb::RGBA<u8>]>,
     weights: &[f32],
     palette: &Palette,
     initial_indices: &[u8],
@@ -192,6 +259,26 @@ fn build_candidates(
     let mut counts = vec![1u8; n];
 
     let base_tol_sq = base_tolerance * base_tolerance;
+    if let Some(rgba) = pixels_rgba
+        && palette_has_partial_alpha(palette)
+    {
+        let pal_alpha = crate::simd::PaletteSimdAlpha::from_palette(palette);
+        archmage::attuned!(
+            build_candidates_rgba_alpha_tier(
+                pixel_oklab,
+                rgba,
+                weights,
+                &pal_alpha,
+                initial_indices,
+                base_tol_sq,
+                &mut indices,
+                &mut counts,
+                stop
+            ),
+            [_v3, _neon, _wasm128, _scalar]
+        )?;
+        return Ok(Candidates { indices, counts });
+    }
 
     // Cooperative cancellation granularity for this single O(n) pass. Checked
     // every CANCEL_STRIDE pixels rather than per pixel so the atomic load does
@@ -207,10 +294,10 @@ fn build_candidates(
             let w = weights[i].max(0.01);
             let tol_sq = base_tol_sq / (w * w);
 
+            let mut count = 0usize;
             let mut buf = [0u8; MAX_CANDIDATES];
             let found = palette.k_nearest_seeded(pixel_oklab[i], seed, &mut buf);
 
-            let mut count = 0usize;
             for &cand in &buf[..found] {
                 let dist = palette.distance_sq(pixel_oklab[i], cand);
                 if dist <= tol_sq && count < MAX_CANDIDATES {
@@ -224,9 +311,13 @@ fn build_candidates(
                 count = 1;
             } else {
                 let has_seed = indices[i][..count].contains(&seed);
-                if !has_seed && count < MAX_CANDIDATES {
-                    indices[i][count] = seed;
-                    count += 1;
+                if !has_seed {
+                    if count < MAX_CANDIDATES {
+                        indices[i][count] = seed;
+                        count += 1;
+                    } else {
+                        indices[i][MAX_CANDIDATES - 1] = seed;
+                    }
                 }
             }
 
@@ -630,6 +721,7 @@ pub(crate) fn optimize_rgb(
 
     optimize_inner(
         &pixel_oklab,
+        None,
         width,
         height,
         weights,
@@ -657,6 +749,7 @@ pub(crate) fn optimize_rgb_with_labs(
 ) -> crate::Result<Vec<u8>> {
     optimize_inner(
         pixel_oklab,
+        None,
         width,
         height,
         weights,
@@ -672,6 +765,7 @@ pub(crate) fn optimize_rgb_with_labs(
 /// Joint deflate+quantization optimization for RGBA with pre-computed OKLab.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn optimize_rgba_with_labs(
+    pixels: &[rgb::RGBA<u8>],
     pixel_oklab: &[OKLab],
     width: usize,
     height: usize,
@@ -686,6 +780,7 @@ pub(crate) fn optimize_rgba_with_labs(
 
     optimize_inner(
         pixel_oklab,
+        Some(pixels),
         width,
         height,
         weights,
@@ -709,6 +804,7 @@ pub(crate) fn optimize_rgba_with_labs(
 #[allow(clippy::too_many_arguments)]
 fn optimize_inner(
     pixel_oklab: &[OKLab],
+    pixels_rgba: Option<&[rgb::RGBA<u8>]>,
     width: usize,
     height: usize,
     weights: &[f32],
@@ -725,6 +821,7 @@ fn optimize_inner(
 
     let mut candidates = build_candidates(
         pixel_oklab,
+        pixels_rgba,
         weights,
         palette,
         initial_indices,
