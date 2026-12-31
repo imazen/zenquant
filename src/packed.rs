@@ -38,3 +38,42 @@ mod channels {
 
 #[cfg(not(feature = "rgb-interop"))]
 pub(crate) use channels::{Rgb8, Rgba8};
+
+/// Shared 3-channel RGB access with optional binary transparency (`a == 0`).
+///
+/// For [`Rgb8`], `HAS_BINARY_ALPHA` is `false` and [`is_transparent`](Self::is_transparent)
+/// is a compile-time constant `false`, letting LLVM eliminate transparency
+/// branches completely when monomorphized.
+pub(crate) trait Pixel3ch: Copy {
+    const HAS_BINARY_ALPHA: bool;
+    fn rgb(self) -> (u8, u8, u8);
+    fn is_transparent(self) -> bool;
+}
+
+impl Pixel3ch for Rgb8 {
+    const HAS_BINARY_ALPHA: bool = false;
+
+    #[inline(always)]
+    fn rgb(self) -> (u8, u8, u8) {
+        (self.r, self.g, self.b)
+    }
+
+    #[inline(always)]
+    fn is_transparent(self) -> bool {
+        false
+    }
+}
+
+impl Pixel3ch for Rgba8 {
+    const HAS_BINARY_ALPHA: bool = true;
+
+    #[inline(always)]
+    fn rgb(self) -> (u8, u8, u8) {
+        (self.r, self.g, self.b)
+    }
+
+    #[inline(always)]
+    fn is_transparent(self) -> bool {
+        self.a == 0
+    }
+}
