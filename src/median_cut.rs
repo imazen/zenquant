@@ -996,20 +996,49 @@ fn fill_centroid_nbr_blocks(
         } else {
             f32::INFINITY
         });
+        let quarter_sep_8 = if count > 8 {
+            // `rebuild_neighbors_incremental` keeps slightly stale neighbor orders,
+            // so take the exact minimum over `8..count` for a sound lower bound.
+            let mut min_hi = f32::INFINITY;
+            for &ni in &neighbors[i][8..count] {
+                let d = centroids[i].distance_sq(centroids[ni as usize]);
+                if d < min_hi {
+                    min_hi = d;
+                }
+            }
+            min_hi * 0.249
+        } else {
+            f32::INFINITY
+        };
         let mut blk = crate::palette::NbrBlock {
-            l: [[f32::INFINITY; 8]; 2],
-            a: [[f32::INFINITY; 8]; 2],
-            b: [[f32::INFINITY; 8]; 2],
-            idx: [0u8; 16],
+            l0: [f32::INFINITY; 8],
+            a0: [f32::INFINITY; 8],
+            b0: [f32::INFINITY; 8],
+            idx0: [0u8; 8],
+            quarter_sep_8,
             count: count as u8,
+            _pad0: [0u8; 19],
+            l1: [f32::INFINITY; 8],
+            a1: [f32::INFINITY; 8],
+            b1: [f32::INFINITY; 8],
+            idx1: [0u8; 8],
+            _pad1: [0u8; 24],
         };
         for j in 0..count {
             let ni = neighbors[i][j];
-            blk.idx[j] = ni;
             let e = centroids[ni as usize];
-            blk.l[j >> 3][j & 7] = e.l;
-            blk.a[j >> 3][j & 7] = e.a;
-            blk.b[j >> 3][j & 7] = e.b;
+            if j < 8 {
+                blk.idx0[j] = ni;
+                blk.l0[j] = e.l;
+                blk.a0[j] = e.a;
+                blk.b0[j] = e.b;
+            } else {
+                let hi = j - 8;
+                blk.idx1[hi] = ni;
+                blk.l1[hi] = e.l;
+                blk.a1[hi] = e.a;
+                blk.b1[hi] = e.b;
+            }
         }
         blocks.push(blk);
     }
@@ -1023,7 +1052,7 @@ fn refine_rgb_assign_tier(
     half_min_sep_sq: &[f32],
     blocks: &[crate::palette::NbrBlock],
     grid_labs: &[OKLab],
-    nn_cache: &mut [u8],
+    nn_cache: &mut [u8; 4096],
     rebuild_cache: bool,
     pixels: &[crate::packed::Rgb8],
     labs: &[OKLab],
@@ -1032,16 +1061,13 @@ fn refine_rgb_assign_tier(
     iter: usize,
     offset: usize,
     stride: usize,
-    sums_l: &mut [f64],
-    sums_a: &mut [f64],
-    sums_b: &mut [f64],
-    total_w: &mut [f64],
+    accum: &mut [[f64; 4]],
     stop: &dyn enough::Stop,
 ) -> crate::Result<(usize, usize)> {
     if rebuild_cache {
-        for (i, lab) in grid_labs.iter().enumerate() {
-            let seed = nn_cache[i];
-            nn_cache[i] = crate::simd::nearest_seeded_raw_simd(
+        for (slot, lab) in nn_cache.iter_mut().zip(grid_labs.iter()) {
+            let seed = *slot;
+            *slot = crate::simd::nearest_seeded_raw_simd(
                 token,
                 centroids,
                 half_min_sep_sq,
@@ -1058,25 +1084,28 @@ fn refine_rgb_assign_tier(
     let mut changed_count: usize = 0;
     let mut sampled_count: usize = 0;
     let mut i = offset;
-    while i < n {
-        crate::error::check_stop(stop)?;
-        let band_end = i
-            .saturating_add(stride.saturating_mul(CANCEL_STRIDE))
-            .min(n);
-        while i < band_end {
-            let pixel = &pixels[i];
-            let weight = weights[i];
-            let lab = labs[i];
-            sampled_count += 1;
 
-            let nearest = if use_assignments && iter > 0 {
+    if use_assignments && iter > 0 {
+        while i < n {
+            crate::error::check_stop(stop)?;
+            let band_end = i
+                .saturating_add(stride.saturating_mul(CANCEL_STRIDE))
+                .min(n);
+            while i < band_end {
+                let pixel = &pixels[i];
+                let weight = weights[i];
+                let lab = labs[i];
+                sampled_count += 1;
+
                 let prev = assignments[i] as usize;
-                let d = lab.distance_sq(centroids[prev]);
-                if d < half_min_sep_sq[prev] {
+                let nearest = if lab.distance_sq(centroids[prev]) < half_min_sep_sq[prev] {
                     prev
                 } else {
-                    let seed = centroid_cache_lookup(nn_cache, pixel.r, pixel.g, pixel.b) as u8;
-                    crate::simd::nearest_seeded_raw_simd(
+                    let idx = ((pixel.r as usize >> 4) << 8)
+                        | ((pixel.g as usize >> 4) << 4)
+                        | (pixel.b as usize >> 4);
+                    let seed = nn_cache[idx];
+                    let found = crate::simd::nearest_seeded_raw_simd(
                         token,
                         centroids,
                         half_min_sep_sq,
@@ -1084,11 +1113,41 @@ fn refine_rgb_assign_tier(
                         lab,
                         seed,
                     )
-                    .0 as usize
-                }
-            } else {
-                let seed = centroid_cache_lookup(nn_cache, pixel.r, pixel.g, pixel.b) as u8;
-                crate::simd::nearest_seeded_raw_simd(
+                    .0 as usize;
+                    if found != prev {
+                        changed_count += 1;
+                        assignments[i] = found as u8;
+                    }
+                    found
+                };
+
+                let w = weight as f64;
+                let acc = &mut accum[nearest];
+                acc[0] += lab.l as f64 * w;
+                acc[1] += lab.a as f64 * w;
+                acc[2] += lab.b as f64 * w;
+                acc[3] += w;
+
+                i += stride;
+            }
+        }
+    } else if use_assignments {
+        while i < n {
+            crate::error::check_stop(stop)?;
+            let band_end = i
+                .saturating_add(stride.saturating_mul(CANCEL_STRIDE))
+                .min(n);
+            while i < band_end {
+                let pixel = &pixels[i];
+                let weight = weights[i];
+                let lab = labs[i];
+                sampled_count += 1;
+
+                let idx = ((pixel.r as usize >> 4) << 8)
+                    | ((pixel.g as usize >> 4) << 4)
+                    | (pixel.b as usize >> 4);
+                let seed = nn_cache[idx];
+                let nearest = crate::simd::nearest_seeded_raw_simd(
                     token,
                     centroids,
                     half_min_sep_sq,
@@ -1096,22 +1155,54 @@ fn refine_rgb_assign_tier(
                     lab,
                     seed,
                 )
-                .0 as usize
-            };
-
-            if use_assignments {
-                if iter > 0 && assignments[i] != nearest as u8 {
-                    changed_count += 1;
-                }
+                .0 as usize;
                 assignments[i] = nearest as u8;
-            }
-            let w = weight as f64;
-            sums_l[nearest] += lab.l as f64 * w;
-            sums_a[nearest] += lab.a as f64 * w;
-            sums_b[nearest] += lab.b as f64 * w;
-            total_w[nearest] += w;
 
-            i += stride;
+                let w = weight as f64;
+                let acc = &mut accum[nearest];
+                acc[0] += lab.l as f64 * w;
+                acc[1] += lab.a as f64 * w;
+                acc[2] += lab.b as f64 * w;
+                acc[3] += w;
+
+                i += stride;
+            }
+        }
+    } else {
+        while i < n {
+            crate::error::check_stop(stop)?;
+            let band_end = i
+                .saturating_add(stride.saturating_mul(CANCEL_STRIDE))
+                .min(n);
+            while i < band_end {
+                let pixel = &pixels[i];
+                let weight = weights[i];
+                let lab = labs[i];
+                sampled_count += 1;
+
+                let idx = ((pixel.r as usize >> 4) << 8)
+                    | ((pixel.g as usize >> 4) << 4)
+                    | (pixel.b as usize >> 4);
+                let seed = nn_cache[idx];
+                let nearest = crate::simd::nearest_seeded_raw_simd(
+                    token,
+                    centroids,
+                    half_min_sep_sq,
+                    blocks,
+                    lab,
+                    seed,
+                )
+                .0 as usize;
+
+                let w = weight as f64;
+                let acc = &mut accum[nearest];
+                acc[0] += lab.l as f64 * w;
+                acc[1] += lab.a as f64 * w;
+                acc[2] += lab.b as f64 * w;
+                acc[3] += w;
+
+                i += stride;
+            }
         }
     }
 
@@ -1126,7 +1217,7 @@ fn refine_rgba_assign_tier(
     half_min_sep_sq: &[f32],
     blocks: &[crate::palette::NbrBlock],
     grid_labs: &[OKLab],
-    nn_cache: &mut [u8],
+    nn_cache: &mut [u8; 4096],
     rebuild_cache: bool,
     pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
@@ -1135,16 +1226,13 @@ fn refine_rgba_assign_tier(
     iter: usize,
     offset: usize,
     stride: usize,
-    sums_l: &mut [f64],
-    sums_a: &mut [f64],
-    sums_b: &mut [f64],
-    total_w: &mut [f64],
+    accum: &mut [[f64; 4]],
     stop: &dyn enough::Stop,
 ) -> crate::Result<(usize, usize)> {
     if rebuild_cache {
-        for (i, lab) in grid_labs.iter().enumerate() {
-            let seed = nn_cache[i];
-            nn_cache[i] = crate::simd::nearest_seeded_raw_simd(
+        for (slot, lab) in nn_cache.iter_mut().zip(grid_labs.iter()) {
+            let seed = *slot;
+            *slot = crate::simd::nearest_seeded_raw_simd(
                 token,
                 centroids,
                 half_min_sep_sq,
@@ -1161,29 +1249,32 @@ fn refine_rgba_assign_tier(
     let mut changed_count: usize = 0;
     let mut sampled_count: usize = 0;
     let mut i = offset;
-    while i < n {
-        crate::error::check_stop(stop)?;
-        let band_end = i
-            .saturating_add(stride.saturating_mul(CANCEL_STRIDE))
-            .min(n);
-        while i < band_end {
-            let pixel = &pixels[i];
-            if pixel.a == 0 {
-                i += stride;
-                continue;
-            }
-            let weight = weights[i];
-            let lab = labs[i];
-            sampled_count += 1;
 
-            let nearest = if use_assignments && iter > 0 {
+    if use_assignments && iter > 0 {
+        while i < n {
+            crate::error::check_stop(stop)?;
+            let band_end = i
+                .saturating_add(stride.saturating_mul(CANCEL_STRIDE))
+                .min(n);
+            while i < band_end {
+                let pixel = &pixels[i];
+                if pixel.a == 0 {
+                    i += stride;
+                    continue;
+                }
+                let weight = weights[i];
+                let lab = labs[i];
+                sampled_count += 1;
+
                 let prev = assignments[i] as usize;
-                let d = lab.distance_sq(centroids[prev]);
-                if d < half_min_sep_sq[prev] {
+                let nearest = if lab.distance_sq(centroids[prev]) < half_min_sep_sq[prev] {
                     prev
                 } else {
-                    let seed = centroid_cache_lookup(nn_cache, pixel.r, pixel.g, pixel.b) as u8;
-                    crate::simd::nearest_seeded_raw_simd(
+                    let idx = ((pixel.r as usize >> 4) << 8)
+                        | ((pixel.g as usize >> 4) << 4)
+                        | (pixel.b as usize >> 4);
+                    let seed = nn_cache[idx];
+                    let found = crate::simd::nearest_seeded_raw_simd(
                         token,
                         centroids,
                         half_min_sep_sq,
@@ -1191,11 +1282,45 @@ fn refine_rgba_assign_tier(
                         lab,
                         seed,
                     )
-                    .0 as usize
+                    .0 as usize;
+                    if found != prev {
+                        changed_count += 1;
+                        assignments[i] = found as u8;
+                    }
+                    found
+                };
+
+                let w = weight as f64;
+                let acc = &mut accum[nearest];
+                acc[0] += lab.l as f64 * w;
+                acc[1] += lab.a as f64 * w;
+                acc[2] += lab.b as f64 * w;
+                acc[3] += w;
+
+                i += stride;
+            }
+        }
+    } else {
+        while i < n {
+            crate::error::check_stop(stop)?;
+            let band_end = i
+                .saturating_add(stride.saturating_mul(CANCEL_STRIDE))
+                .min(n);
+            while i < band_end {
+                let pixel = &pixels[i];
+                if pixel.a == 0 {
+                    i += stride;
+                    continue;
                 }
-            } else {
-                let seed = centroid_cache_lookup(nn_cache, pixel.r, pixel.g, pixel.b) as u8;
-                crate::simd::nearest_seeded_raw_simd(
+                let weight = weights[i];
+                let lab = labs[i];
+                sampled_count += 1;
+
+                let idx = ((pixel.r as usize >> 4) << 8)
+                    | ((pixel.g as usize >> 4) << 4)
+                    | (pixel.b as usize >> 4);
+                let seed = nn_cache[idx];
+                let nearest = crate::simd::nearest_seeded_raw_simd(
                     token,
                     centroids,
                     half_min_sep_sq,
@@ -1203,22 +1328,20 @@ fn refine_rgba_assign_tier(
                     lab,
                     seed,
                 )
-                .0 as usize
-            };
-
-            if use_assignments {
-                if iter > 0 && assignments[i] != nearest as u8 {
-                    changed_count += 1;
+                .0 as usize;
+                if use_assignments {
+                    assignments[i] = nearest as u8;
                 }
-                assignments[i] = nearest as u8;
-            }
-            let w = weight as f64;
-            sums_l[nearest] += lab.l as f64 * w;
-            sums_a[nearest] += lab.a as f64 * w;
-            sums_b[nearest] += lab.b as f64 * w;
-            total_w[nearest] += w;
 
-            i += stride;
+                let w = weight as f64;
+                let acc = &mut accum[nearest];
+                acc[0] += lab.l as f64 * w;
+                acc[1] += lab.a as f64 * w;
+                acc[2] += lab.b as f64 * w;
+                acc[3] += w;
+
+                i += stride;
+            }
         }
     }
 
@@ -1271,8 +1394,8 @@ pub(crate) fn refine_against_pixels_from_labs_in(
 
     crate::error::check_stop(stop)?;
 
-    // Pre-compute grid OKLab values once (4096 entries, avoids 4096 conversions per iteration)
-    let grid_labs = precompute_nn_grid(transform);
+    // Pre-compute grid OKLab values once (4096 entries; static cached for sRGB under std)
+    let grid_labs = crate::simd::nn_grid_labs_for(transform);
 
     // Persistent acceleration structures, reused across iterations
     let mut nn_cache = build_centroid_nn_cache(&centroids, &grid_labs);
@@ -1297,10 +1420,7 @@ pub(crate) fn refine_against_pixels_from_labs_in(
         Vec::new()
     };
 
-    let mut sums_l = vec![0.0f64; k];
-    let mut sums_a = vec![0.0f64; k];
-    let mut sums_b = vec![0.0f64; k];
-    let mut total_w = vec![0.0f64; k];
+    let mut accum = vec![[0.0f64; 4]; k];
 
     for iter in 0..iterations {
         // Poll before each iteration and in batches during pixel assignment.
@@ -1310,10 +1430,7 @@ pub(crate) fn refine_against_pixels_from_labs_in(
             fill_centroid_nbr_blocks(&centroids, &neighbors, &mut half_min_sep_sq, &mut blocks);
         }
 
-        sums_l.fill(0.0);
-        sums_a.fill(0.0);
-        sums_b.fill(0.0);
-        total_w.fill(0.0);
+        accum.fill([0.0; 4]);
 
         let offset = if needs_subsample {
             (iter * OFFSET_PRIME) % stride
@@ -1336,10 +1453,7 @@ pub(crate) fn refine_against_pixels_from_labs_in(
                 iter,
                 offset,
                 stride,
-                &mut sums_l,
-                &mut sums_a,
-                &mut sums_b,
-                &mut total_w,
+                &mut accum,
                 stop
             ),
             [_v3, _neon, _wasm128, _scalar]
@@ -1350,11 +1464,12 @@ pub(crate) fn refine_against_pixels_from_labs_in(
 
         let mut max_movement = 0.0f32;
         for i in 0..k {
-            if total_w[i] > 1e-10 {
+            let tw = accum[i][3];
+            if tw > 1e-10 {
                 let new_centroid = OKLab::new(
-                    (sums_l[i] / total_w[i]) as f32,
-                    (sums_a[i] / total_w[i]) as f32,
-                    (sums_b[i] / total_w[i]) as f32,
+                    (accum[i][0] / tw) as f32,
+                    (accum[i][1] / tw) as f32,
+                    (accum[i][2] / tw) as f32,
                 );
                 max_movement = max_movement.max(centroids[i].distance_sq(new_centroid));
                 centroids[i] = new_centroid;
@@ -1463,8 +1578,8 @@ pub(crate) fn refine_against_pixels_rgba_from_labs_in(
 
     crate::error::check_stop(stop)?;
 
-    // Pre-compute grid OKLab values once (4096 entries)
-    let grid_labs = precompute_nn_grid(transform);
+    // Pre-compute grid OKLab values once (4096 entries; static cached for sRGB under std)
+    let grid_labs = crate::simd::nn_grid_labs_for(transform);
 
     // Persistent acceleration structures, reused across iterations
     let mut nn_cache = build_centroid_nn_cache(&centroids, &grid_labs);
@@ -1484,10 +1599,7 @@ pub(crate) fn refine_against_pixels_rgba_from_labs_in(
         Vec::new()
     };
 
-    let mut sums_l = vec![0.0f64; k];
-    let mut sums_a = vec![0.0f64; k];
-    let mut sums_b = vec![0.0f64; k];
-    let mut total_w = vec![0.0f64; k];
+    let mut accum = vec![[0.0f64; 4]; k];
 
     for iter in 0..iterations {
         // Poll before each iteration and in batches during pixel assignment.
@@ -1497,10 +1609,7 @@ pub(crate) fn refine_against_pixels_rgba_from_labs_in(
             fill_centroid_nbr_blocks(&centroids, &neighbors, &mut half_min_sep_sq, &mut blocks);
         }
 
-        sums_l.fill(0.0);
-        sums_a.fill(0.0);
-        sums_b.fill(0.0);
-        total_w.fill(0.0);
+        accum.fill([0.0; 4]);
 
         let offset = if needs_subsample {
             (iter * OFFSET_PRIME) % stride
@@ -1523,10 +1632,7 @@ pub(crate) fn refine_against_pixels_rgba_from_labs_in(
                 iter,
                 offset,
                 stride,
-                &mut sums_l,
-                &mut sums_a,
-                &mut sums_b,
-                &mut total_w,
+                &mut accum,
                 stop
             ),
             [_v3, _neon, _wasm128, _scalar]
@@ -1537,11 +1643,12 @@ pub(crate) fn refine_against_pixels_rgba_from_labs_in(
 
         let mut max_movement = 0.0f32;
         for i in 0..k {
-            if total_w[i] > 1e-10 {
+            let tw = accum[i][3];
+            if tw > 1e-10 {
                 let new_centroid = OKLab::new(
-                    (sums_l[i] / total_w[i]) as f32,
-                    (sums_a[i] / total_w[i]) as f32,
-                    (sums_b[i] / total_w[i]) as f32,
+                    (accum[i][0] / tw) as f32,
+                    (accum[i][1] / tw) as f32,
+                    (accum[i][2] / tw) as f32,
                 );
                 max_movement = max_movement.max(centroids[i].distance_sq(new_centroid));
                 centroids[i] = new_centroid;
@@ -1579,13 +1686,14 @@ fn macqueen_next_idx(state: &mut u64, n: usize) -> usize {
     (((*state as u128) * (n as u128)) >> 64) as usize
 }
 
-/// Contiguous 8-wide AoSoA chunk of 3D OKLab centroids (96 bytes).
+/// Contiguous 8-wide AoSoA chunk of 3D OKLab centroids sorted by initial `L`.
 #[derive(Debug, Clone, Copy)]
-#[repr(C)]
+#[repr(C, align(32))]
 struct Chunk3 {
     l: [f32; 8],
     a: [f32; 8],
     b: [f32; 8],
+    orig_idx: [u8; 8],
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1593,6 +1701,9 @@ struct Chunk3 {
 fn macqueen_3d_tier(
     token: Token,
     chunks: &mut [Chunk3],
+    chunk_min_l: &mut [f32; 32],
+    chunk_max_l: &mut [f32; 32],
+    l_to_chunk: &[u8; 256],
     counts: &mut [f32],
     labs: &[OKLab],
     weights: &[f32],
@@ -1601,9 +1712,9 @@ fn macqueen_3d_tier(
     stop: &dyn enough::Stop,
 ) -> crate::Result<()> {
     let n = labs.len();
-    let init0 = f32x8::from_array_t(token, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
-    let init1 = f32x8::from_array_t(token, [8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0]);
-    let sixteen = f32x8::splat_t(token, 16.0);
+    let num_chunks = chunks.len();
+    let bound_groups = num_chunks.div_ceil(8);
+    let zero = f32x8::splat_t(token, 0.0);
     let mut state = MACQUEEN_SEED;
     let max_attempts = if rgba_alpha.is_some() {
         samples.saturating_mul(8)
@@ -1612,6 +1723,51 @@ fn macqueen_3d_tier(
     };
     let mut processed = 0usize;
     let mut attempt = 0usize;
+
+    macro_rules! eval_chunk {
+        ($ci:expr, $ql:expr, $qa:expr, $qb:expr, $best_d:expr, $best_chunk:expr, $best_lane:expr, $best_orig:expr) => {{
+            let c = &chunks[$ci];
+            let dl = $ql - f32x8::load_t(token, &c.l);
+            let da = $qa - f32x8::load_t(token, &c.a);
+            let db = $qb - f32x8::load_t(token, &c.b);
+            let dist = dl * dl + da * da + db * db;
+            let m = dist.reduce_min();
+            if m <= $best_d {
+                let mut mask = dist
+                    .simd_eq(f32x8::splat_t(token, m))
+                    .bitcast_to_i32()
+                    .bitmask();
+                if m < $best_d {
+                    $best_d = m;
+                    let mut winner_orig = u8::MAX;
+                    let mut winner_lane = 0usize;
+                    while mask != 0 {
+                        let lane = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let oi = c.orig_idx[lane];
+                        if oi < winner_orig {
+                            winner_orig = oi;
+                            winner_lane = lane;
+                        }
+                    }
+                    $best_chunk = $ci;
+                    $best_lane = winner_lane;
+                    $best_orig = winner_orig;
+                } else {
+                    while mask != 0 {
+                        let lane = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let oi = c.orig_idx[lane];
+                        if oi < $best_orig {
+                            $best_chunk = $ci;
+                            $best_lane = lane;
+                            $best_orig = oi;
+                        }
+                    }
+                }
+            }
+        }};
+    }
 
     while processed < samples && attempt < max_attempts {
         crate::error::check_stop(stop)?;
@@ -1634,73 +1790,76 @@ fn macqueen_3d_tier(
             let qa = f32x8::splat_t(token, lab.a);
             let qb = f32x8::splat_t(token, lab.b);
 
-            let mut best_d0 = f32x8::splat_t(token, f32::INFINITY);
-            let mut best_i0 = f32x8::splat_t(token, f32::INFINITY);
-            let mut best_d1 = f32x8::splat_t(token, f32::INFINITY);
-            let mut best_i1 = f32x8::splat_t(token, f32::INFINITY);
-            let mut cur_i0 = init0;
-            let mut cur_i1 = init1;
+            let l_bin = ((lab.l.clamp(0.0, 1.0) * 255.0) + 0.5) as usize;
+            let c0 = l_to_chunk[l_bin.min(255)] as usize;
 
-            let (pairs, rem) = chunks.as_chunks::<2>();
-            for [c0, c1] in pairs {
-                let dl0 = ql - f32x8::load_t(token, &c0.l);
-                let da0 = qa - f32x8::load_t(token, &c0.a);
-                let db0 = qb - f32x8::load_t(token, &c0.b);
-                let dist0 = dl0 * dl0 + da0 * da0 + db0 * db0;
-                let imp0 = dist0.simd_lt(best_d0);
-                best_i0 = f32x8::blend(imp0, cur_i0, best_i0);
-                best_d0 = f32x8::blend(imp0, dist0, best_d0);
+            let mut best_d = f32::INFINITY;
+            let mut best_chunk = c0;
+            let mut best_lane = 0usize;
+            let mut best_orig = u8::MAX;
 
-                let dl1 = ql - f32x8::load_t(token, &c1.l);
-                let da1 = qa - f32x8::load_t(token, &c1.a);
-                let db1 = qb - f32x8::load_t(token, &c1.b);
-                let dist1 = dl1 * dl1 + da1 * da1 + db1 * db1;
-                let imp1 = dist1.simd_lt(best_d1);
-                best_i1 = f32x8::blend(imp1, cur_i1, best_i1);
-                best_d1 = f32x8::blend(imp1, dist1, best_d1);
+            eval_chunk!(c0, ql, qa, qb, best_d, best_chunk, best_lane, best_orig);
 
-                cur_i0 += sixteen;
-                cur_i1 += sixteen;
+            // SIMD chunk-bound filter over contiguous [f32; 32] min_l/max_l:
+            // skips ~85-90% of chunks where (L-gap)^2 > best_d while staying
+            // 100% immune to monotone centroid drift and bit-exact on ties.
+            let mut active: u32 = 0;
+            let bd_v = f32x8::splat_t(token, best_d);
+            for g in 0..bound_groups {
+                let off = g * 8;
+                let mn = f32x8::load_t(
+                    token,
+                    <&[f32; 8]>::try_from(&chunk_min_l[off..off + 8]).unwrap(),
+                );
+                let mx = f32x8::load_t(
+                    token,
+                    <&[f32; 8]>::try_from(&chunk_max_l[off..off + 8]).unwrap(),
+                );
+                let gap = (mn - ql).max(ql - mx).max(zero);
+                let m = (gap * gap).simd_le(bd_v).bitcast_to_i32().bitmask();
+                active |= m << off;
             }
-            if let Some(c0) = rem.first() {
-                let dl0 = ql - f32x8::load_t(token, &c0.l);
-                let da0 = qa - f32x8::load_t(token, &c0.a);
-                let db0 = qb - f32x8::load_t(token, &c0.b);
-                let dist0 = dl0 * dl0 + da0 * da0 + db0 * db0;
-                let imp0 = dist0.simd_lt(best_d0);
-                best_i0 = f32x8::blend(imp0, cur_i0, best_i0);
-                best_d0 = f32x8::blend(imp0, dist0, best_d0);
-            }
+            active &= !(1u32 << c0);
 
-            let take1 =
-                best_d1.simd_lt(best_d0) | (best_d1.simd_eq(best_d0) & best_i1.simd_lt(best_i0));
-            let best_d = f32x8::blend(take1, best_d1, best_d0);
-            let best_i = f32x8::blend(take1, best_i1, best_i0);
-
-            let min_d = best_d.reduce_min();
-            let ds = best_d.to_array();
-            let is = best_i.to_array();
-            let mut best_idx = 0usize;
-            let mut best_packed = f32::INFINITY;
-            for (&d, &i) in ds.iter().zip(is.iter()) {
-                if d == min_d && i < best_packed {
-                    best_packed = i;
-                    best_idx = i as usize;
+            while active != 0 {
+                let ci = active.trailing_zeros() as usize;
+                active &= active - 1;
+                // Re-check scalar bound in case best_d shrank further during this scan.
+                let mn = chunk_min_l[ci];
+                let mx = chunk_max_l[ci];
+                let gap = if lab.l < mn {
+                    mn - lab.l
+                } else if lab.l > mx {
+                    lab.l - mx
+                } else {
+                    0.0
+                };
+                if gap * gap > best_d {
+                    continue;
                 }
+                eval_chunk!(ci, ql, qa, qb, best_d, best_chunk, best_lane, best_orig);
             }
 
-            let chunk = best_idx >> 3;
-            let lane = best_idx & 7;
-            let cnt = counts[best_idx] + w;
-            counts[best_idx] = cnt;
+            let orig = best_orig as usize;
+            let cnt = counts[orig] + w;
+            counts[orig] = cnt;
             let rate = if cnt > 0.0 {
                 (w / cnt.sqrt()).min(1.0)
             } else {
                 0.0
             };
-            chunks[chunk].l[lane] += rate * (lab.l - chunks[chunk].l[lane]);
-            chunks[chunk].a[lane] += rate * (lab.a - chunks[chunk].a[lane]);
-            chunks[chunk].b[lane] += rate * (lab.b - chunks[chunk].b[lane]);
+            let new_l =
+                chunks[best_chunk].l[best_lane] + rate * (lab.l - chunks[best_chunk].l[best_lane]);
+            chunks[best_chunk].l[best_lane] = new_l;
+            chunks[best_chunk].a[best_lane] += rate * (lab.a - chunks[best_chunk].a[best_lane]);
+            chunks[best_chunk].b[best_lane] += rate * (lab.b - chunks[best_chunk].b[best_lane]);
+            // Monotone widening preserves exact lower-bound soundness in O(1).
+            if new_l < chunk_min_l[best_chunk] {
+                chunk_min_l[best_chunk] = new_l;
+            }
+            if new_l > chunk_max_l[best_chunk] {
+                chunk_max_l[best_chunk] = new_l;
+            }
         }
     }
 
@@ -1710,9 +1869,9 @@ fn macqueen_3d_tier(
 /// Online MacQueen k-means refinement for RGB pixels in OKLab space.
 ///
 /// Uses a single stochastic pass with decaying per-centroid learning rate
-/// `w / sqrt(count)` and exact AoSoA SIMD nearest-centroid assignment,
-/// escaping batch-Lloyd local minima while staying deterministic and
-/// bit-identical across SIMD tiers.
+/// `w / sqrt(count)` and exact L-slab-pruned AoSoA SIMD nearest-centroid
+/// assignment, escaping batch-Lloyd local minima while staying deterministic
+/// and bit-identical across SIMD tiers.
 pub(crate) fn refine_macqueen_from_labs(
     centroids: Vec<OKLab>,
     labs: &[OKLab],
@@ -1747,7 +1906,17 @@ fn refine_macqueen_3d(
     if k == 0 || labs.is_empty() {
         return Ok(centroids);
     }
+    debug_assert!(k <= 256);
     crate::error::check_stop(stop)?;
+
+    // Sort centroids by initial L so each 8-wide chunk covers a tight L slab.
+    let mut order: Vec<usize> = (0..k).collect();
+    order.sort_unstable_by(|&a, &b| {
+        centroids[a]
+            .l
+            .total_cmp(&centroids[b].l)
+            .then_with(|| a.cmp(&b))
+    });
 
     let num_chunks = k.div_ceil(8);
     let mut chunks = vec![
@@ -1755,15 +1924,55 @@ fn refine_macqueen_3d(
             l: [f32::INFINITY; 8],
             a: [f32::INFINITY; 8],
             b: [f32::INFINITY; 8],
+            orig_idx: [u8::MAX; 8],
         };
         num_chunks
     ];
-    for (i, c) in centroids.iter().enumerate() {
-        chunks[i >> 3].l[i & 7] = c.l;
-        chunks[i >> 3].a[i & 7] = c.a;
-        chunks[i >> 3].b[i & 7] = c.b;
+    let mut chunk_min_l = [f32::INFINITY; 32];
+    let mut chunk_max_l = [f32::NEG_INFINITY; 32];
+    for (pos, &orig) in order.iter().enumerate() {
+        let ci = pos >> 3;
+        let lane = pos & 7;
+        let c = centroids[orig];
+        chunks[ci].l[lane] = c.l;
+        chunks[ci].a[lane] = c.a;
+        chunks[ci].b[lane] = c.b;
+        chunks[ci].orig_idx[lane] = orig as u8;
+        if c.l < chunk_min_l[ci] {
+            chunk_min_l[ci] = c.l;
+        }
+        if c.l > chunk_max_l[ci] {
+            chunk_max_l[ci] = c.l;
+        }
     }
-    let mut counts = vec![0.0f32; num_chunks * 8];
+
+    let mut l_to_chunk = [0u8; 256];
+    for (bin, slot) in l_to_chunk.iter_mut().enumerate() {
+        let target = bin as f32 / 255.0;
+        let mut best_c = 0usize;
+        let mut best_gap = f32::INFINITY;
+        let mut best_mid_diff = f32::INFINITY;
+        for ci in 0..num_chunks {
+            let mn = chunk_min_l[ci];
+            let mx = chunk_max_l[ci];
+            let gap = if target < mn {
+                mn - target
+            } else if target > mx {
+                target - mx
+            } else {
+                0.0
+            };
+            let mid_diff = (0.5 * (mn + mx) - target).abs();
+            if gap < best_gap || (gap == best_gap && mid_diff < best_mid_diff) {
+                best_gap = gap;
+                best_mid_diff = mid_diff;
+                best_c = ci;
+            }
+        }
+        *slot = best_c as u8;
+    }
+
+    let mut counts = vec![0.0f32; k];
     let samples = if max_samples == 0 {
         labs.len()
     } else {
@@ -1773,6 +1982,9 @@ fn refine_macqueen_3d(
     archmage::attuned!(
         macqueen_3d_tier(
             &mut chunks,
+            &mut chunk_min_l,
+            &mut chunk_max_l,
+            &l_to_chunk,
             &mut counts,
             labs,
             weights,
@@ -1783,13 +1995,16 @@ fn refine_macqueen_3d(
         [_v3, _neon, _wasm128, _scalar]
     )?;
 
-    Ok((0..k)
-        .map(|i| {
-            let c = &chunks[i >> 3];
-            let lane = i & 7;
-            OKLab::new(c.l[lane], c.a[lane], c.b[lane])
-        })
-        .collect())
+    let mut out = vec![OKLab::new(0.0, 0.0, 0.0); k];
+    for c in &chunks {
+        for lane in 0..8 {
+            let orig = c.orig_idx[lane] as usize;
+            if orig < k {
+                out[orig] = OKLab::new(c.l[lane], c.a[lane], c.b[lane]);
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2002,32 +2217,15 @@ fn find_nearest(centroids: &[OKLab], color: OKLab) -> usize {
 
 /// Pre-compute OKLab values for the 4-bit sRGB grid (16×16×16 = 4096 entries).
 /// Called once before the k-means loop to avoid recomputing cube roots every iteration.
-fn precompute_nn_grid(transform: &crate::color_space::ColorTransform) -> Vec<OKLab> {
-    const BITS: usize = 4;
-    const SIZE: usize = 1 << BITS;
-    const TOTAL: usize = SIZE * SIZE * SIZE;
-    let shift = 8 - BITS;
-
-    let mut grid_rgb = Vec::with_capacity(TOTAL);
-    for r_idx in 0..SIZE {
-        for g_idx in 0..SIZE {
-            for b_idx in 0..SIZE {
-                let r = ((r_idx << shift) | (1 << (shift - 1))) as u8;
-                let g = ((g_idx << shift) | (1 << (shift - 1))) as u8;
-                let b = ((b_idx << shift) | (1 << (shift - 1))) as u8;
-                grid_rgb.push(crate::packed::Rgb8::new(r, g, b));
-            }
-        }
-    }
-    crate::simd::batch_oklab_with_transform(&grid_rgb, transform)
-}
-
 /// Build a 4-bit sRGB→centroid cache (16×16×16 = 4KB) using SIMD brute-force.
 /// Used for the first k-means iteration (no previous cache to seed from).
-fn build_centroid_nn_cache(centroids: &[OKLab], grid_labs: &[OKLab]) -> Vec<u8> {
+fn build_centroid_nn_cache(
+    centroids: &[OKLab],
+    grid_labs: &[OKLab],
+) -> alloc::boxed::Box<[u8; 4096]> {
     let simd_layout = crate::simd::PaletteSimd::from_oklab_slice(centroids, 0);
-    let mut cache = vec![0u8; grid_labs.len()];
-    simd_layout.nearest_batch(grid_labs, &mut cache);
+    let mut cache = alloc::boxed::Box::new([0u8; 4096]);
+    simd_layout.nearest_batch(grid_labs, &mut cache[..]);
     cache
 }
 
@@ -2097,14 +2295,6 @@ fn rebuild_neighbors_incremental(
             rebuild_neighbors_for(i, centroids, &mut neighbors[i]);
         }
     }
-}
-
-/// Look up nearest centroid seed from 4-bit sRGB cache.
-#[inline]
-fn centroid_cache_lookup(cache: &[u8], r: u8, g: u8, b: u8) -> usize {
-    const SHIFT: usize = 4; // 8 - 4
-    let idx = ((r as usize >> SHIFT) << 8) | ((g as usize >> SHIFT) << 4) | (b as usize >> SHIFT);
-    cache[idx] as usize
 }
 
 // =====================================================================
@@ -2203,6 +2393,8 @@ fn kmeans_refine_alpha(
 #[archmage::attune(_*_t)]
 fn refine_alpha_assign_tier(
     token: Token,
+    centroids: &[OKLabA],
+    opaque_voronoi_sq: &[f32],
     pal_alpha: &crate::simd::PaletteSimdAlpha,
     pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
@@ -2211,54 +2403,105 @@ fn refine_alpha_assign_tier(
     iter: usize,
     offset: usize,
     stride: usize,
-    sums_l: &mut [f64],
-    sums_a: &mut [f64],
-    sums_b: &mut [f64],
-    sums_al: &mut [f64],
-    total_w: &mut [f64],
+    accum: &mut [[f64; 5]],
     stop: &dyn enough::Stop,
 ) -> crate::Result<(usize, usize)> {
     let n = pixels.len();
     let mut changed_count: usize = 0;
     let mut sampled_count: usize = 0;
     let mut i = offset;
-    while i < n {
-        crate::error::check_stop(stop)?;
-        let band_end = i
-            .saturating_add(stride.saturating_mul(CANCEL_STRIDE))
-            .min(n);
-        while i < band_end {
-            let px = pixels[i];
-            if px.a == 0 {
+
+    if iter > 0 {
+        while i < n {
+            crate::error::check_stop(stop)?;
+            let band_end = i
+                .saturating_add(stride.saturating_mul(CANCEL_STRIDE))
+                .min(n);
+            while i < band_end {
+                let px = pixels[i];
+                if px.a == 0 {
+                    i += stride;
+                    continue;
+                }
+                let lab = labs[i];
+                let alpha = px.a as f32 / 255.0;
+                let weight = weights[i];
+                sampled_count += 1;
+
+                let prev = assignments[i] as usize;
+                let seed = if stride > 1 && iter < stride {
+                    assignments[i.saturating_sub(1)] as usize
+                } else {
+                    prev
+                };
+                let d_seed = lab.with_alpha(alpha).distance_sq(centroids[seed]);
+                let nearest = if px.a == 255 && d_seed < opaque_voronoi_sq[seed] {
+                    if seed != prev {
+                        changed_count += 1;
+                        assignments[i] = seed as u8;
+                    }
+                    seed
+                } else {
+                    let found = crate::simd::nearest_alpha_seeded_simd(
+                        token, pal_alpha, lab, alpha, d_seed, seed as u8,
+                    ) as usize;
+                    if found != prev {
+                        changed_count += 1;
+                        assignments[i] = found as u8;
+                    }
+                    found
+                };
+
+                let w = weight as f64;
+                let acc = &mut accum[nearest];
+                acc[0] += lab.l as f64 * w;
+                acc[1] += lab.a as f64 * w;
+                acc[2] += lab.b as f64 * w;
+                acc[3] += alpha as f64 * w;
+                acc[4] += w;
+
                 i += stride;
-                continue;
             }
-            let lab = labs[i];
-            let alpha = px.a as f32 / 255.0;
-            let weight = weights[i];
-            sampled_count += 1;
+        }
+    } else {
+        while i < n {
+            crate::error::check_stop(stop)?;
+            let band_end = i
+                .saturating_add(stride.saturating_mul(CANCEL_STRIDE))
+                .min(n);
+            while i < band_end {
+                let px = pixels[i];
+                if px.a == 0 {
+                    i += stride;
+                    continue;
+                }
+                let lab = labs[i];
+                let alpha = px.a as f32 / 255.0;
+                let weight = weights[i];
+                sampled_count += 1;
 
-            let nearest = crate::simd::nearest_alpha_simd(token, pal_alpha, lab, alpha) as usize;
-            if iter > 0 && assignments[i] != nearest as u8 {
-                changed_count += 1;
+                let nearest =
+                    crate::simd::nearest_alpha_simd(token, pal_alpha, lab, alpha) as usize;
+                assignments[i] = nearest as u8;
+
+                let w = weight as f64;
+                let acc = &mut accum[nearest];
+                acc[0] += lab.l as f64 * w;
+                acc[1] += lab.a as f64 * w;
+                acc[2] += lab.b as f64 * w;
+                acc[3] += alpha as f64 * w;
+                acc[4] += w;
+
+                i += stride;
             }
-            assignments[i] = nearest as u8;
-
-            let w = weight as f64;
-            sums_l[nearest] += lab.l as f64 * w;
-            sums_a[nearest] += lab.a as f64 * w;
-            sums_b[nearest] += lab.b as f64 * w;
-            sums_al[nearest] += alpha as f64 * w;
-            total_w[nearest] += w;
-
-            i += stride;
         }
     }
     Ok((changed_count, sampled_count))
 }
 
 /// Refine alpha-aware centroids against original RGBA pixel data using
-/// pre-computed OKLab values and hoisted 2-way unrolled AoSoA 4D SIMD search.
+/// pre-computed OKLab values, opaque Voronoi skipping, and seeded slab-pruned
+/// 4D SIMD search.
 pub(crate) fn refine_against_pixels_alpha_from_labs(
     mut centroids: Vec<OKLabA>,
     pixels: &[crate::packed::Rgba8],
@@ -2279,19 +2522,47 @@ pub(crate) fn refine_against_pixels_alpha_from_labs(
     const OFFSET_PRIME: usize = 7;
 
     let mut assignments = vec![0u8; n];
-    let mut sums_l = vec![0.0f64; k];
-    let mut sums_a = vec![0.0f64; k];
-    let mut sums_b = vec![0.0f64; k];
-    let mut sums_al = vec![0.0f64; k];
-    let mut total_w = vec![0.0f64; k];
+    let mut accum = vec![[0.0f64; 5]; k];
+    let mut opaque_voronoi_sq = vec![0.0f32; k];
 
     for iter in 0..iterations {
         crate::error::check_stop(stop)?;
-        sums_l.fill(0.0);
-        sums_a.fill(0.0);
-        sums_b.fill(0.0);
-        sums_al.fill(0.0);
-        total_w.fill(0.0);
+        accum.fill([0.0; 5]);
+
+        // For opaque centroids (alpha == 1.0), precompute an exact safe Voronoi
+        // skip threshold: min(0.249 * min_dist_sq_to_other_opaque, 0.999 * (1 - max_semi_alpha)^2).
+        // Non-opaque centroids get 0.0 so they always enter seeded slab search.
+        if iter > 0 {
+            let mut max_semi_alpha = 0.0f32;
+            for c in &centroids {
+                if c.alpha < 1.0 && c.alpha > max_semi_alpha {
+                    max_semi_alpha = c.alpha;
+                }
+            }
+            let min_semi_gap_sq = if max_semi_alpha > 0.0 {
+                let g = 1.0 - max_semi_alpha;
+                g * g * 0.999
+            } else {
+                f32::INFINITY
+            };
+            for i in 0..k {
+                if centroids[i].alpha >= 1.0 {
+                    let ci = centroids[i].lab;
+                    let mut min_d = f32::INFINITY;
+                    for (j, cj) in centroids.iter().enumerate() {
+                        if j != i && cj.alpha >= 1.0 {
+                            let d = ci.distance_sq(cj.lab);
+                            if d < min_d {
+                                min_d = d;
+                            }
+                        }
+                    }
+                    opaque_voronoi_sq[i] = (min_d * 0.249).min(min_semi_gap_sq);
+                } else {
+                    opaque_voronoi_sq[i] = 0.0;
+                }
+            }
+        }
 
         let pal_alpha = crate::simd::PaletteSimdAlpha::from_oklaba_slice(&centroids);
         let offset = if needs_subsample {
@@ -2302,6 +2573,8 @@ pub(crate) fn refine_against_pixels_alpha_from_labs(
 
         let (changed_count, sampled_count) = archmage::attuned!(
             refine_alpha_assign_tier(
+                &centroids,
+                &opaque_voronoi_sq,
                 &pal_alpha,
                 pixels,
                 labs,
@@ -2310,11 +2583,7 @@ pub(crate) fn refine_against_pixels_alpha_from_labs(
                 iter,
                 offset,
                 stride,
-                &mut sums_l,
-                &mut sums_a,
-                &mut sums_b,
-                &mut sums_al,
-                &mut total_w,
+                &mut accum,
                 stop
             ),
             [_v3, _neon, _wasm128, _scalar]
@@ -2322,12 +2591,13 @@ pub(crate) fn refine_against_pixels_alpha_from_labs(
 
         let mut max_movement = 0.0f32;
         for i in 0..k {
-            if total_w[i] > 1e-10 {
+            let tw = accum[i][4];
+            if tw > 1e-10 {
                 let new_centroid = OKLabA::new(
-                    (sums_l[i] / total_w[i]) as f32,
-                    (sums_a[i] / total_w[i]) as f32,
-                    (sums_b[i] / total_w[i]) as f32,
-                    (sums_al[i] / total_w[i]) as f32,
+                    (accum[i][0] / tw) as f32,
+                    (accum[i][1] / tw) as f32,
+                    (accum[i][2] / tw) as f32,
+                    (accum[i][3] / tw) as f32,
                 );
                 max_movement = max_movement.max(centroids[i].distance_sq(new_centroid));
                 centroids[i] = new_centroid;

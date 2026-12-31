@@ -4,6 +4,8 @@
 //! scalar fallback everywhere else) and magetypes for portable SIMD abstractions.
 
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -297,6 +299,92 @@ fn batch_custom_to_oklab_dispatch_scalar<P: SrgbPixel, O: LabSlot>(
 
 #[cfg(feature = "color-spaces")]
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn custom_to_oklab_8x<T: F32x8Convert, const RELAXED_FUSES: bool>(
+    token: T,
+    m1_00: f32x8<T>,
+    m1_01: f32x8<T>,
+    m1_02: f32x8<T>,
+    m1_10: f32x8<T>,
+    m1_11: f32x8<T>,
+    m1_12: f32x8<T>,
+    m1_20: f32x8<T>,
+    m1_21: f32x8<T>,
+    m1_22: f32x8<T>,
+    m2_00: f32x8<T>,
+    m2_01: f32x8<T>,
+    m2_02: f32x8<T>,
+    m2_10: f32x8<T>,
+    m2_11: f32x8<T>,
+    m2_12: f32x8<T>,
+    m2_20: f32x8<T>,
+    m2_21: f32x8<T>,
+    m2_22: f32x8<T>,
+    lin_r: [f32; 8],
+    lin_g: [f32; 8],
+    lin_b: [f32; 8],
+) -> ([f32; 8], [f32; 8], [f32; 8]) {
+    let r = f32x8::from_array_t(token, lin_r);
+    let g = f32x8::from_array_t(token, lin_g);
+    let b = f32x8::from_array_t(token, lin_b);
+
+    let l_lin = fused_madd::<_, RELAXED_FUSES>(
+        m1_00,
+        r,
+        fused_madd::<_, RELAXED_FUSES>(m1_01, g, m1_02 * b),
+    );
+    let m_lin = fused_madd::<_, RELAXED_FUSES>(
+        m1_10,
+        r,
+        fused_madd::<_, RELAXED_FUSES>(m1_11, g, m1_12 * b),
+    );
+    let s_lin = fused_madd::<_, RELAXED_FUSES>(
+        m1_20,
+        r,
+        fused_madd::<_, RELAXED_FUSES>(m1_21, g, m1_22 * b),
+    );
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
+    let (l, m, s) = if RELAXED_FUSES {
+        (
+            l_lin.cbrt::<{ OKLAB_ROOT_GENERAL.backend_dependent().bits() }>(),
+            m_lin.cbrt::<{ OKLAB_ROOT_GENERAL.backend_dependent().bits() }>(),
+            s_lin.cbrt::<{ OKLAB_ROOT_GENERAL.backend_dependent().bits() }>(),
+        )
+    } else {
+        (
+            l_lin.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>(),
+            m_lin.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>(),
+            s_lin.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>(),
+        )
+    };
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "relaxed-simd")))]
+    let (l, m, s) = (
+        l_lin.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>(),
+        m_lin.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>(),
+        s_lin.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>(),
+    );
+
+    let ok_l = fused_madd::<_, RELAXED_FUSES>(
+        m2_00,
+        l,
+        fused_madd::<_, RELAXED_FUSES>(m2_01, m, m2_02 * s),
+    );
+    let ok_a = fused_madd::<_, RELAXED_FUSES>(
+        m2_10,
+        l,
+        fused_madd::<_, RELAXED_FUSES>(m2_11, m, m2_12 * s),
+    );
+    let ok_b = fused_madd::<_, RELAXED_FUSES>(
+        m2_20,
+        l,
+        fused_madd::<_, RELAXED_FUSES>(m2_21, m, m2_22 * s),
+    );
+    (ok_l.to_array(), ok_a.to_array(), ok_b.to_array())
+}
+
+#[cfg(feature = "color-spaces")]
+#[inline(always)]
 #[allow(clippy::excessive_precision)]
 fn batch_custom_to_oklab_generic<
     T: F32x8Convert,
@@ -310,38 +398,25 @@ fn batch_custom_to_oklab_generic<
     m1: &[[f32; 3]; 3],
     out: &mut [O],
 ) {
-    let dot = |x, y, z, a, b, c| {
-        fused_madd::<_, RELAXED_FUSES>(
-            f32x8::splat_t(token, a),
-            x,
-            fused_madd::<_, RELAXED_FUSES>(
-                f32x8::splat_t(token, b),
-                y,
-                f32x8::splat_t(token, c) * z,
-            ),
-        )
-    };
-    let cube_root = |value: f32x8<T>| {
-        #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
-        if RELAXED_FUSES {
-            return value.cbrt::<{ OKLAB_ROOT_GENERAL.backend_dependent().bits() }>();
-        }
-        value.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>()
-    };
     let m2 = zenpixels_convert::oklab::OKLAB_FROM_LMS_CBRT.rows();
-
-    let eval8 = |lin_r: [f32; 8], lin_g: [f32; 8], lin_b: [f32; 8]| {
-        let r = f32x8::from_array_t(token, lin_r);
-        let g = f32x8::from_array_t(token, lin_g);
-        let b = f32x8::from_array_t(token, lin_b);
-        let l = cube_root(dot(r, g, b, m1[0][0], m1[0][1], m1[0][2]));
-        let m = cube_root(dot(r, g, b, m1[1][0], m1[1][1], m1[1][2]));
-        let s = cube_root(dot(r, g, b, m1[2][0], m1[2][1], m1[2][2]));
-        let ok_l = dot(l, m, s, m2[0][0], m2[0][1], m2[0][2]);
-        let ok_a = dot(l, m, s, m2[1][0], m2[1][1], m2[1][2]);
-        let ok_b = dot(l, m, s, m2[2][0], m2[2][1], m2[2][2]);
-        (ok_l.to_array(), ok_a.to_array(), ok_b.to_array())
-    };
+    let m1_00 = f32x8::splat_t(token, m1[0][0]);
+    let m1_01 = f32x8::splat_t(token, m1[0][1]);
+    let m1_02 = f32x8::splat_t(token, m1[0][2]);
+    let m1_10 = f32x8::splat_t(token, m1[1][0]);
+    let m1_11 = f32x8::splat_t(token, m1[1][1]);
+    let m1_12 = f32x8::splat_t(token, m1[1][2]);
+    let m1_20 = f32x8::splat_t(token, m1[2][0]);
+    let m1_21 = f32x8::splat_t(token, m1[2][1]);
+    let m1_22 = f32x8::splat_t(token, m1[2][2]);
+    let m2_00 = f32x8::splat_t(token, m2[0][0]);
+    let m2_01 = f32x8::splat_t(token, m2[0][1]);
+    let m2_02 = f32x8::splat_t(token, m2[0][2]);
+    let m2_10 = f32x8::splat_t(token, m2[1][0]);
+    let m2_11 = f32x8::splat_t(token, m2[1][1]);
+    let m2_12 = f32x8::splat_t(token, m2[1][2]);
+    let m2_20 = f32x8::splat_t(token, m2[2][0]);
+    let m2_21 = f32x8::splat_t(token, m2[2][1]);
+    let m2_22 = f32x8::splat_t(token, m2[2][2]);
 
     let chunks = pixels.len() / 8;
     let remainder = pixels.len() % 8;
@@ -356,7 +431,10 @@ fn batch_custom_to_oklab_generic<
             lin_g[i] = lut[g as usize];
             lin_b[i] = lut[b as usize];
         }
-        let (l_out, a_out, b_out) = eval8(lin_r, lin_g, lin_b);
+        let (l_out, a_out, b_out) = custom_to_oklab_8x::<_, RELAXED_FUSES>(
+            token, m1_00, m1_01, m1_02, m1_10, m1_11, m1_12, m1_20, m1_21, m1_22, m2_00, m2_01,
+            m2_02, m2_10, m2_11, m2_12, m2_20, m2_21, m2_22, lin_r, lin_g, lin_b,
+        );
         for i in 0..8 {
             out[base + i] = O::from_lab(l_out[i], a_out[i], b_out[i]);
         }
@@ -372,11 +450,94 @@ fn batch_custom_to_oklab_generic<
             lin_g[i] = lut[g as usize];
             lin_b[i] = lut[b as usize];
         }
-        let (l_out, a_out, b_out) = eval8(lin_r, lin_g, lin_b);
+        let (l_out, a_out, b_out) = custom_to_oklab_8x::<_, RELAXED_FUSES>(
+            token, m1_00, m1_01, m1_02, m1_10, m1_11, m1_12, m1_20, m1_21, m1_22, m2_00, m2_01,
+            m2_02, m2_10, m2_11, m2_12, m2_20, m2_21, m2_22, lin_r, lin_g, lin_b,
+        );
         for i in 0..remainder {
             out[base + i] = O::from_lab(l_out[i], a_out[i], b_out[i]);
         }
     }
+}
+
+fn build_nn_grid_labs(transform: &crate::color_space::ColorTransform) -> Vec<OKLab> {
+    const BITS: usize = 4;
+    const SIZE: usize = 1 << BITS;
+    const TOTAL: usize = SIZE * SIZE * SIZE;
+    let shift = 8 - BITS;
+
+    let mut grid_rgb = Vec::with_capacity(TOTAL);
+    for r_idx in 0..SIZE {
+        for g_idx in 0..SIZE {
+            for b_idx in 0..SIZE {
+                let r = ((r_idx << shift) | (1 << (shift - 1))) as u8;
+                let g = ((g_idx << shift) | (1 << (shift - 1))) as u8;
+                let b = ((b_idx << shift) | (1 << (shift - 1))) as u8;
+                grid_rgb.push(crate::packed::Rgb8::new(r, g, b));
+            }
+        }
+    }
+    batch_oklab_with_transform(&grid_rgb, transform)
+}
+
+/// 4096-entry 4-bit RGB8→OKLab grid for NN cache construction.
+///
+/// Under `std`, the constant sRGB grid is computed once and shared across all
+/// calls (`median_cut` and `Palette::build_nn_cache`).
+pub(crate) fn nn_grid_labs_for(
+    transform: &crate::color_space::ColorTransform,
+) -> alloc::borrow::Cow<'static, [OKLab]> {
+    #[cfg(feature = "std")]
+    {
+        #[cfg(feature = "color-spaces")]
+        let is_srgb = transform.is_srgb();
+        #[cfg(not(feature = "color-spaces"))]
+        let is_srgb = true;
+
+        if is_srgb {
+            static SRGB_GRID: std::sync::OnceLock<alloc::boxed::Box<[OKLab]>> =
+                std::sync::OnceLock::new();
+            let slice: &'static [OKLab] = SRGB_GRID.get_or_init(|| {
+                build_nn_grid_labs(&crate::color_space::ColorTransform::srgb()).into_boxed_slice()
+            });
+            return alloc::borrow::Cow::Borrowed(slice);
+        }
+    }
+    alloc::borrow::Cow::Owned(build_nn_grid_labs(transform))
+}
+
+fn build_oklab_grid_labs(bounds: (f32, f32, f32)) -> Vec<OKLab> {
+    const SIZE: usize = 16;
+    const TOTAL: usize = SIZE * SIZE * SIZE;
+    let (a_min, b_min, inv_span) = bounds;
+    let step = 1.0 / inv_span;
+    let mut oklab_grid = Vec::with_capacity(TOTAL);
+    for li in 0..SIZE {
+        let l = li as f32 / 15.0;
+        for ai in 0..SIZE {
+            let a = a_min + (ai as f32) * step;
+            for bi in 0..SIZE {
+                let b = b_min + (bi as f32) * step;
+                oklab_grid.push(OKLab::new(l, a, b));
+            }
+        }
+    }
+    oklab_grid
+}
+
+/// 4096-entry 4-bit OKLab grid for secondary OKLab cache construction.
+pub(crate) fn oklab_grid_labs_for(bounds: (f32, f32, f32)) -> alloc::borrow::Cow<'static, [OKLab]> {
+    #[cfg(feature = "std")]
+    {
+        if bounds == (-0.26, -0.34, 15.0 / 0.56) {
+            static SRGB_OKLAB_GRID: std::sync::OnceLock<alloc::boxed::Box<[OKLab]>> =
+                std::sync::OnceLock::new();
+            let slice: &'static [OKLab] =
+                SRGB_OKLAB_GRID.get_or_init(|| build_oklab_grid_labs(bounds).into_boxed_slice());
+            return alloc::borrow::Cow::Borrowed(slice);
+        }
+    }
+    alloc::borrow::Cow::Owned(build_oklab_grid_labs(bounds))
 }
 
 // --- Platform-specific entry points ---
@@ -796,14 +957,101 @@ fn palette_nearest_batch_dispatch_scalar(
 }
 
 #[inline(always)]
+fn horizontal_argmin_u8<T: F32x8Convert>(
+    token: T,
+    best_d: f32x8<T>,
+    best_i: f32x8<T>,
+    start: usize,
+) -> u8 {
+    let min_d = best_d.reduce_min();
+    let mut mask = best_d
+        .simd_eq(f32x8::splat_t(token, min_d))
+        .bitcast_to_i32()
+        .bitmask();
+    let is = best_i.to_array();
+    let mut best_packed = f32::INFINITY;
+    let mut best_idx = start;
+    while mask != 0 {
+        let lane = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let pi = is[lane];
+        if pi < best_packed {
+            best_packed = pi;
+            best_idx = pi as usize + start;
+        }
+    }
+    best_idx as u8
+}
+
+#[inline(always)]
 fn palette_nearest_batch<T: F32x8Convert, const RELAXED_FUSES: bool>(
     token: T,
     pal: &PaletteSimd,
     labs: &[OKLab],
     out: &mut [u8],
 ) {
-    for (&color, o) in labs.iter().zip(out.iter_mut()) {
-        *o = palette_nearest_generic::<_, RELAXED_FUSES>(token, pal, color);
+    let init_idx = f32x8::from_array_t(token, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+    let eight = f32x8::splat_t(token, 8.0);
+    let inf = f32x8::splat_t(token, f32::INFINITY);
+
+    // Process 2 query points per pass over the palette chunks so each L1d load
+    // of (pl, pa, pb) serves both queries and doubles instruction-level parallelism.
+    let pairs = labs.len() / 2;
+    for p in 0..pairs {
+        let c0 = labs[p * 2];
+        let c1 = labs[p * 2 + 1];
+        let ql0 = f32x8::splat_t(token, c0.l);
+        let qa0 = f32x8::splat_t(token, c0.a);
+        let qb0 = f32x8::splat_t(token, c0.b);
+        let ql1 = f32x8::splat_t(token, c1.l);
+        let qa1 = f32x8::splat_t(token, c1.a);
+        let qb1 = f32x8::splat_t(token, c1.b);
+
+        let mut best_d0 = inf;
+        let mut best_i0 = inf;
+        let mut best_d1 = inf;
+        let mut best_i1 = inf;
+        let mut idx = init_idx;
+
+        for ((pl, pa), pb) in pal.l.iter().zip(pal.a.iter()).zip(pal.b.iter()) {
+            let pl = f32x8::load_t(token, pl);
+            let pa = f32x8::load_t(token, pa);
+            let pb = f32x8::load_t(token, pb);
+
+            let dl0 = ql0 - pl;
+            let da0 = qa0 - pa;
+            let db0 = qb0 - pb;
+            let dist0 = fused_madd::<_, RELAXED_FUSES>(
+                dl0,
+                dl0,
+                fused_madd::<_, RELAXED_FUSES>(da0, da0, db0 * db0),
+            );
+            let imp0 = dist0.simd_lt(best_d0);
+            best_i0 = f32x8::blend(imp0, idx, best_i0);
+            best_d0 = f32x8::blend(imp0, dist0, best_d0);
+
+            let dl1 = ql1 - pl;
+            let da1 = qa1 - pa;
+            let db1 = qb1 - pb;
+            let dist1 = fused_madd::<_, RELAXED_FUSES>(
+                dl1,
+                dl1,
+                fused_madd::<_, RELAXED_FUSES>(da1, da1, db1 * db1),
+            );
+            let imp1 = dist1.simd_lt(best_d1);
+            best_i1 = f32x8::blend(imp1, idx, best_i1);
+            best_d1 = f32x8::blend(imp1, dist1, best_d1);
+
+            idx += eight;
+        }
+
+        out[p * 2] = horizontal_argmin_u8(token, best_d0, best_i0, pal.start);
+        out[p * 2 + 1] = horizontal_argmin_u8(token, best_d1, best_i1, pal.start);
+    }
+
+    if labs.len() & 1 != 0 {
+        let last = labs.len() - 1;
+        out[last] = palette_nearest_generic::<_, RELAXED_FUSES>(token, pal, labs[last]);
     }
 }
 
@@ -904,6 +1152,36 @@ pub(crate) fn palette_nearest_with_token<T: F32x8Convert>(
 // SIMD seeded neighbor searches (called inside hoisted #[archmage::attune] loops)
 // ============================================================================
 
+/// Evaluate the nearest 8 pre-gathered neighbor squared distances using 1×`f32x8`.
+#[inline(always)]
+fn nbr_dists_lo<T: F32x8Convert>(
+    token: T,
+    blk: &crate::palette::NbrBlock,
+    ql: f32x8<T>,
+    qa: f32x8<T>,
+    qb: f32x8<T>,
+) -> f32x8<T> {
+    let dl0 = ql - f32x8::load_t(token, &blk.l0);
+    let da0 = qa - f32x8::load_t(token, &blk.a0);
+    let db0 = qb - f32x8::load_t(token, &blk.b0);
+    dl0 * dl0 + da0 * da0 + db0 * db0
+}
+
+/// Evaluate neighbors 8..16 pre-gathered squared distances using 1×`f32x8`.
+#[inline(always)]
+fn nbr_dists_hi<T: F32x8Convert>(
+    token: T,
+    blk: &crate::palette::NbrBlock,
+    ql: f32x8<T>,
+    qa: f32x8<T>,
+    qb: f32x8<T>,
+) -> f32x8<T> {
+    let dl1 = ql - f32x8::load_t(token, &blk.l1);
+    let da1 = qa - f32x8::load_t(token, &blk.a1);
+    let db1 = qb - f32x8::load_t(token, &blk.b1);
+    dl1 * dl1 + da1 * da1 + db1 * db1
+}
+
 /// Evaluate all 16 pre-gathered neighbor squared distances using 2×`f32x8`.
 /// Matches `OKLab::distance_sq` arithmetic (`dl*dl + da*da + db*db`) exactly.
 #[inline(always)]
@@ -915,37 +1193,59 @@ fn nbr_dists_16<T: F32x8Convert>(
     let ql = f32x8::splat_t(token, color.l);
     let qa = f32x8::splat_t(token, color.a);
     let qb = f32x8::splat_t(token, color.b);
-
-    let dl0 = ql - f32x8::load_t(token, &blk.l[0]);
-    let da0 = qa - f32x8::load_t(token, &blk.a[0]);
-    let db0 = qb - f32x8::load_t(token, &blk.b[0]);
-    let d0 = dl0 * dl0 + da0 * da0 + db0 * db0;
-
-    let dl1 = ql - f32x8::load_t(token, &blk.l[1]);
-    let da1 = qa - f32x8::load_t(token, &blk.a[1]);
-    let db1 = qb - f32x8::load_t(token, &blk.b[1]);
-    let d1 = dl1 * dl1 + da1 * da1 + db1 * db1;
-
-    (d0, d1)
+    (
+        nbr_dists_lo(token, blk, ql, qa, qb),
+        nbr_dists_hi(token, blk, ql, qa, qb),
+    )
 }
 
+/// Update `(best_idx, best_dist)` from a neighbor block centered at `seed`,
+/// where `d_seed == color.distance_sq(entries[seed])` and `*best_dist <= d_seed`.
+///
+/// Uses `blk.quarter_sep_8` (`dist_sq(seed, nbr[8]) * 0.249`) to skip loading
+/// and evaluating neighbors `8..16` whenever the triangle inequality guarantees
+/// none of them can beat `d_seed >= *best_dist`.
 #[inline(always)]
 fn update_best_from_block<T: F32x8Convert>(
     token: T,
     blk: &crate::palette::NbrBlock,
     color: OKLab,
+    d_seed: f32,
     best_idx: &mut u8,
     best_dist: &mut f32,
 ) {
-    let (d0, d1) = nbr_dists_16(token, blk, color);
+    let ql = f32x8::splat_t(token, color.l);
+    let qa = f32x8::splat_t(token, color.a);
+    let qb = f32x8::splat_t(token, color.b);
+
+    let d0 = nbr_dists_lo(token, blk, ql, qa, qb);
+    if d_seed < blk.quarter_sep_8 {
+        let m = d0.reduce_min();
+        if m < *best_dist {
+            let mv = f32x8::splat_t(token, m);
+            let mask = d0.simd_eq(mv).bitcast_to_i32().bitmask();
+            let k = (mask.trailing_zeros() as usize) & 7;
+            *best_dist = m;
+            *best_idx = blk.idx0[k];
+        }
+        return;
+    }
+
+    let d1 = nbr_dists_hi(token, blk, ql, qa, qb);
     let m = d0.min(d1).reduce_min();
     if m < *best_dist {
         let mv = f32x8::splat_t(token, m);
-        let mask = d0.simd_eq(mv).bitcast_to_i32().bitmask()
-            | (d1.simd_eq(mv).bitcast_to_i32().bitmask() << 8);
-        let k = (mask.trailing_zeros() as usize) & 15;
-        *best_dist = m;
-        *best_idx = blk.idx[k];
+        let mask0 = d0.simd_eq(mv).bitcast_to_i32().bitmask();
+        if mask0 != 0 {
+            let k = (mask0.trailing_zeros() as usize) & 7;
+            *best_dist = m;
+            *best_idx = blk.idx0[k];
+        } else {
+            let mask1 = d1.simd_eq(mv).bitcast_to_i32().bitmask();
+            let k = (mask1.trailing_zeros() as usize) & 7;
+            *best_dist = m;
+            *best_idx = blk.idx1[k];
+        }
     }
 }
 
@@ -966,7 +1266,15 @@ pub(crate) fn nearest_seeded_raw_simd<T: F32x8Convert>(
     if best_dist < half_min_sep_sq[s] {
         return (best_idx, best_dist);
     }
-    update_best_from_block(token, &blocks[s], color, &mut best_idx, &mut best_dist);
+    let d_seed = best_dist;
+    update_best_from_block(
+        token,
+        &blocks[s],
+        color,
+        d_seed,
+        &mut best_idx,
+        &mut best_dist,
+    );
     (best_idx, best_dist)
 }
 
@@ -1009,6 +1317,7 @@ pub(crate) fn nearest_seeded_oklab_fallback_simd<T: F32x8Convert>(
     if best_dist < half_min_sep[s1] {
         return (best_idx, best_dist);
     }
+    let d1_seed = best_dist;
 
     let seed2 = palette.nearest_cached_oklab(color);
     let blocks = palette.nbr_blocks();
@@ -1023,10 +1332,24 @@ pub(crate) fn nearest_seeded_oklab_fallback_simd<T: F32x8Convert>(
             best_dist = d2;
             best_idx = seed2;
         }
-        update_best_from_block(token, &blocks[s1], color, &mut best_idx, &mut best_dist);
-        update_best_from_block(token, &blocks[s2], color, &mut best_idx, &mut best_dist);
+        update_best_from_block(
+            token,
+            &blocks[s1],
+            color,
+            d1_seed,
+            &mut best_idx,
+            &mut best_dist,
+        );
+        update_best_from_block(token, &blocks[s2], color, d2, &mut best_idx, &mut best_dist);
     } else {
-        update_best_from_block(token, &blocks[s1], color, &mut best_idx, &mut best_dist);
+        update_best_from_block(
+            token,
+            &blocks[s1],
+            color,
+            d1_seed,
+            &mut best_idx,
+            &mut best_dist,
+        );
     }
 
     (best_idx, best_dist)
@@ -1120,7 +1443,7 @@ pub(crate) fn k_nearest_seeded_dists_simd<T: F32x8Convert>(
             while m0 != 0 {
                 let k = m0.trailing_zeros() as usize;
                 m0 &= m0 - 1;
-                insert4!(a0[k], blk.idx[k]);
+                insert4!(a0[k], blk.idx0[k]);
             }
         }
         if m1 != 0 {
@@ -1128,7 +1451,7 @@ pub(crate) fn k_nearest_seeded_dists_simd<T: F32x8Convert>(
             while m1 != 0 {
                 let k = m1.trailing_zeros() as usize;
                 m1 &= m1 - 1;
-                insert4!(a1[k], blk.idx[8 + k]);
+                insert4!(a1[k], blk.idx1[k]);
             }
         }
     }
@@ -1142,6 +1465,88 @@ pub(crate) fn k_nearest_seeded_dists_simd<T: F32x8Convert>(
     {
         *oi = i;
         *od = d;
+    }
+    filled
+}
+
+/// SIMD seeded top-K (`K <= 8`) search within `max_dist_sq`, sorted by ascending
+/// distance with exact insertion-order tie-breaking matching `Palette::k_nearest_seeded`.
+#[cfg(feature = "joint")]
+#[inline(always)]
+pub(crate) fn k_nearest_seeded_within_simd<T: F32x8Convert>(
+    token: T,
+    palette: &crate::palette::Palette,
+    color: OKLab,
+    seed: u8,
+    max_dist_sq: f32,
+    out_idx: &mut [u8],
+) -> usize {
+    let slots = out_idx.len().min(8);
+    if slots == 0 {
+        return 0;
+    }
+
+    let entries = palette.entries_oklab();
+    let s = seed as usize;
+    let d_seed = color.distance_sq(entries[s]);
+    let blk = &palette.nbr_blocks()[s];
+
+    let mut best = [(0u8, f32::MAX); 8];
+    let mut filled = 0usize;
+    if d_seed <= max_dist_sq {
+        best[0] = (seed, d_seed);
+        filled = 1;
+    }
+
+    if blk.count > 0 {
+        let (vd0, vd1) = nbr_dists_16(token, blk, color);
+        let vmax = f32x8::splat_t(token, max_dist_sq);
+        let mut m0 = vd0.simd_le(vmax).bitcast_to_i32().bitmask();
+        let mut m1 = vd1.simd_le(vmax).bitcast_to_i32().bitmask();
+
+        macro_rules! insert_k {
+            ($d:expr, $idx:expr) => {{
+                let d = $d;
+                let idx = $idx;
+                if filled < slots {
+                    let mut pos = filled;
+                    while pos > 0 && best[pos - 1].1 > d {
+                        best[pos] = best[pos - 1];
+                        pos -= 1;
+                    }
+                    best[pos] = (idx, d);
+                    filled += 1;
+                } else if d < best[slots - 1].1 {
+                    let mut pos = slots - 1;
+                    while pos > 0 && best[pos - 1].1 > d {
+                        best[pos] = best[pos - 1];
+                        pos -= 1;
+                    }
+                    best[pos] = (idx, d);
+                }
+            }};
+        }
+
+        if m0 != 0 {
+            let a0 = vd0.to_array();
+            while m0 != 0 {
+                let k = m0.trailing_zeros() as usize;
+                m0 &= m0 - 1;
+                insert_k!(a0[k], blk.idx0[k]);
+            }
+        }
+        if m1 != 0 {
+            let a1 = vd1.to_array();
+            while m1 != 0 {
+                let k = m1.trailing_zeros() as usize;
+                m1 &= m1 - 1;
+                insert_k!(a1[k], blk.idx1[k]);
+            }
+        }
+    }
+
+    for i in 0..filled {
+        out_idx[i] = best[i].0;
     }
     filled
 }
@@ -1546,8 +1951,6 @@ fn search_semi_slabs<T: F32x8Convert>(
     let bin = ((alpha.clamp(0.0, 1.0) * 255.0) + 0.5) as usize;
     let c0 = pal.semi_alpha_to_chunk[bin.min(255)] as usize;
 
-    // For opaque queries (alpha >= 1.0), c0 is always n - 1 and may already be
-    // pruned immediately if `(alpha - max_alpha)^2 > best_d`.
     let first = &pal.semi_chunks[c0];
     let first_gap = if alpha > first.max_alpha {
         alpha - first.max_alpha
@@ -1602,6 +2005,23 @@ pub(crate) fn nearest_alpha_simd<T: F32x8Convert>(
     color: OKLab,
     alpha: f32,
 ) -> u8 {
+    nearest_alpha_seeded_simd(token, pal, color, alpha, f32::INFINITY, pal.start as u8)
+}
+
+/// Exact SIMD 4D OKLabA nearest-neighbor search seeded with an upper-bound
+/// `(init_best_d, init_best_idx)` from a known valid palette entry.
+///
+/// The tighter initial `best_d` immediately prunes distant alpha/luminance
+/// slabs while preserving bit-identical lowest-index tie-breaking.
+#[inline(always)]
+pub(crate) fn nearest_alpha_seeded_simd<T: F32x8Convert>(
+    token: T,
+    pal: &PaletteSimdAlpha,
+    color: OKLab,
+    alpha: f32,
+    init_best_d: f32,
+    init_best_idx: u8,
+) -> u8 {
     if pal.semi_chunks.is_empty() && pal.opaque_chunks.is_empty() {
         return pal.start as u8;
     }
@@ -1612,8 +2032,8 @@ pub(crate) fn nearest_alpha_simd<T: F32x8Convert>(
     let qal = f32x8::splat_t(token, alpha);
     let half = f32x8::splat_t(token, 0.5);
 
-    let mut best_d = f32::INFINITY;
-    let mut best_idx = pal.start as u8;
+    let mut best_d = init_best_d;
+    let mut best_idx = init_best_idx;
 
     if alpha < 0.0 {
         for c in &pal.semi_chunks {
@@ -1793,6 +2213,42 @@ fn insert_topk_from_dist8<T: F32x8Convert>(
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+fn opaque_chunk_dist8<T: F32x8Convert>(
+    token: T,
+    c: &OpaqueSlabChunk,
+    ql: f32x8<T>,
+    qa: f32x8<T>,
+    qb: f32x8<T>,
+    avg_v: f32x8<T>,
+    alpha_term_v: f32x8<T>,
+) -> f32x8<T> {
+    let dl = ql - f32x8::load_t(token, &c.l);
+    let da = qa - f32x8::load_t(token, &c.a);
+    let db = qb - f32x8::load_t(token, &c.b);
+    (dl * dl + da * da + db * db) * avg_v + alpha_term_v
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn semi_chunk_dist8<T: F32x8Convert>(
+    token: T,
+    c: &AlphaSlabChunk,
+    ql: f32x8<T>,
+    qa: f32x8<T>,
+    qb: f32x8<T>,
+    qal: f32x8<T>,
+    half: f32x8<T>,
+) -> f32x8<T> {
+    let dl = ql - f32x8::load_t(token, &c.l);
+    let da = qa - f32x8::load_t(token, &c.a);
+    let db = qb - f32x8::load_t(token, &c.b);
+    let cal = f32x8::load_t(token, &c.alpha);
+    let dal = qal - cal;
+    (dl * dl + da * da + db * db) * ((qal + cal) * half) + dal * dal
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn search_opaque_slabs_topk<T: F32x8Convert>(
     token: T,
     pal: &PaletteSimdAlpha,
@@ -1828,17 +2284,10 @@ fn search_opaque_slabs_topk<T: F32x8Convert>(
     let l_bin = ((color.l.clamp(0.0, 1.0) * 255.0) + 0.5) as usize;
     let c0 = pal.opaque_l_to_chunk[l_bin.min(255)] as usize;
 
-    let eval = |c: &OpaqueSlabChunk| -> f32x8<T> {
-        let dl = ql - f32x8::load_t(token, &c.l);
-        let da = qa - f32x8::load_t(token, &c.a);
-        let db = qb - f32x8::load_t(token, &c.b);
-        (dl * dl + da * da + db * db) * avg_v + alpha_term_v
-    };
-
     let c_init = &pal.opaque_chunks[c0];
     cutoff = insert_topk_from_dist8(
         token,
-        eval(c_init),
+        opaque_chunk_dist8(token, c_init, ql, qa, qb, avg_v, alpha_term_v),
         &c_init.orig_idx,
         max_dist_sq,
         k,
@@ -1861,7 +2310,7 @@ fn search_opaque_slabs_topk<T: F32x8Convert>(
             } else {
                 cutoff = insert_topk_from_dist8(
                     token,
-                    eval(c),
+                    opaque_chunk_dist8(token, c, ql, qa, qb, avg_v, alpha_term_v),
                     &c.orig_idx,
                     max_dist_sq,
                     k,
@@ -1880,7 +2329,7 @@ fn search_opaque_slabs_topk<T: F32x8Convert>(
             } else {
                 cutoff = insert_topk_from_dist8(
                     token,
-                    eval(c),
+                    opaque_chunk_dist8(token, c, ql, qa, qb, avg_v, alpha_term_v),
                     &c.orig_idx,
                     max_dist_sq,
                     k,
@@ -1935,18 +2384,9 @@ fn search_semi_slabs_topk<T: F32x8Convert>(
         return;
     }
 
-    let eval = |c: &AlphaSlabChunk| -> f32x8<T> {
-        let dl = ql - f32x8::load_t(token, &c.l);
-        let da = qa - f32x8::load_t(token, &c.a);
-        let db = qb - f32x8::load_t(token, &c.b);
-        let cal = f32x8::load_t(token, &c.alpha);
-        let dal = qal - cal;
-        (dl * dl + da * da + db * db) * ((qal + cal) * half) + dal * dal
-    };
-
     cutoff = insert_topk_from_dist8(
         token,
-        eval(first),
+        semi_chunk_dist8(token, first, ql, qa, qb, qal, half),
         &first.orig_idx,
         max_dist_sq,
         k,
@@ -1969,7 +2409,7 @@ fn search_semi_slabs_topk<T: F32x8Convert>(
             } else {
                 cutoff = insert_topk_from_dist8(
                     token,
-                    eval(c),
+                    semi_chunk_dist8(token, c, ql, qa, qb, qal, half),
                     &c.orig_idx,
                     max_dist_sq,
                     k,
@@ -1988,7 +2428,7 @@ fn search_semi_slabs_topk<T: F32x8Convert>(
             } else {
                 cutoff = insert_topk_from_dist8(
                     token,
-                    eval(c),
+                    semi_chunk_dist8(token, c, ql, qa, qb, qal, half),
                     &c.orig_idx,
                     max_dist_sq,
                     k,

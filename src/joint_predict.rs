@@ -9,7 +9,7 @@
 //! closely model actual deflate output for this use case.
 
 extern crate alloc;
-use alloc::sync::Arc;
+use alloc::boxed::Box;
 
 // ── Vendored fast_bytes (safe paths only) ──────────────────────────────────
 
@@ -249,6 +249,194 @@ impl HcMatchfinder {
         }
     }
 
+    /// Trial version of `longest_match` that records modified table entries into
+    /// undo logs instead of requiring a 256 KB matchfinder clone.
+    /// Caller guarantees `cur_pos < MATCHFINDER_WINDOW_SIZE` (no `slide_window`).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn longest_match_trial(
+        &mut self,
+        input: &[u8],
+        in_base: usize,
+        in_next: usize,
+        max_len: u32,
+        nice_len: u32,
+        max_search_depth: u32,
+        next_hashes: &mut [u32; 2],
+        undo_h3: &mut alloc::vec::Vec<(u16, i16)>,
+        undo_h4: &mut alloc::vec::Vec<(u16, i16)>,
+        undo_next: &mut alloc::vec::Vec<(u16, i16)>,
+    ) -> (u32, u32) {
+        let mut best_len = 0u32;
+        let mut best_offset = 0u32;
+        let mut depth_remaining = max_search_depth;
+
+        let cur_pos = (in_next - in_base) as u32;
+        debug_assert!(cur_pos < MATCHFINDER_WINDOW_SIZE);
+        let cutoff = cur_pos as i32 - MATCHFINDER_WINDOW_SIZE as i32;
+
+        let hash3 = next_hashes[0] as usize;
+        let hash4 = next_hashes[1] as usize;
+
+        let cur_node3 = self.hash3_tab[hash3] as i32;
+        let mut cur_node4 = self.hash4_tab[hash4] as i32;
+
+        undo_h3.push((hash3 as u16, cur_node3 as i16));
+        undo_h4.push((hash4 as u16, cur_node4 as i16));
+        undo_next.push((cur_pos as u16, self.next_tab[cur_pos as usize]));
+
+        self.hash3_tab[hash3] = cur_pos as i16;
+        self.hash4_tab[hash4] = cur_pos as i16;
+        self.next_tab[cur_pos as usize] = cur_node4 as i16;
+
+        if in_next + 5 <= input.len() {
+            let next_seq = load_u32_le(input, in_next + 1);
+            next_hashes[0] = lz_hash(next_seq & 0xFFFFFF, HC_MATCHFINDER_HASH3_ORDER);
+            next_hashes[1] = lz_hash(next_seq, HC_MATCHFINDER_HASH4_ORDER);
+        }
+
+        if max_len < 5 {
+            return (best_len, best_offset);
+        }
+
+        let good_match = 16u32;
+
+        if cur_node3 <= cutoff {
+            return (best_len, best_offset);
+        }
+
+        let seq4 = load_u32_le(input, in_next);
+
+        let match_pos = (in_base as isize + cur_node3 as isize) as usize;
+        let match_seq = load_u32_le(input, match_pos);
+        if (match_seq & 0xFFFFFF) == (seq4 & 0xFFFFFF) {
+            best_len = 3;
+            best_offset = (in_next - match_pos) as u32;
+        }
+
+        if cur_node4 <= cutoff {
+            return (best_len, best_offset);
+        }
+
+        loop {
+            let match_pos = (in_base as isize + cur_node4 as isize) as usize;
+            let match_seq = load_u32_le(input, match_pos);
+
+            if match_seq == seq4 {
+                best_len = lz_extend(&input[in_next..], &input[match_pos..], 4, max_len);
+                best_offset = (in_next - match_pos) as u32;
+                if best_len >= nice_len {
+                    return (best_len, best_offset);
+                }
+                if best_len >= good_match {
+                    depth_remaining = (depth_remaining >> 2).max(1);
+                }
+                cur_node4 = self.next_tab[cur_node4 as usize & WINDOW_MASK] as i32;
+                if cur_node4 <= cutoff || {
+                    depth_remaining -= 1;
+                    depth_remaining == 0
+                } {
+                    return (best_len, best_offset);
+                }
+                break;
+            }
+
+            cur_node4 = self.next_tab[cur_node4 as usize & WINDOW_MASK] as i32;
+            if cur_node4 <= cutoff || {
+                depth_remaining -= 1;
+                depth_remaining == 0
+            } {
+                return (best_len, best_offset);
+            }
+        }
+
+        loop {
+            let match_pos = (in_base as isize + cur_node4 as isize) as usize;
+
+            let tail_off = (best_len - 3) as usize;
+            let m_tail = load_u32_le(input, match_pos + tail_off);
+            let s_tail = load_u32_le(input, in_next + tail_off);
+
+            if m_tail == s_tail {
+                let m_head = load_u32_le(input, match_pos);
+                let s_head = load_u32_le(input, in_next);
+                if m_head == s_head {
+                    let len = lz_extend(&input[in_next..], &input[match_pos..], 4, max_len);
+                    if len > best_len {
+                        best_len = len;
+                        best_offset = (in_next - match_pos) as u32;
+                        if best_len >= nice_len {
+                            return (best_len, best_offset);
+                        }
+                        if best_len >= good_match {
+                            depth_remaining = (depth_remaining >> 2).max(1);
+                        }
+                    }
+                }
+            }
+
+            cur_node4 = self.next_tab[cur_node4 as usize & WINDOW_MASK] as i32;
+            if cur_node4 <= cutoff || {
+                depth_remaining -= 1;
+                depth_remaining == 0
+            } {
+                return (best_len, best_offset);
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn skip_bytes_trial(
+        &mut self,
+        input: &[u8],
+        in_base: usize,
+        in_next: usize,
+        in_end: usize,
+        count: u32,
+        next_hashes: &mut [u32; 2],
+        undo_h3: &mut alloc::vec::Vec<(u16, i16)>,
+        undo_h4: &mut alloc::vec::Vec<(u16, i16)>,
+        undo_next: &mut alloc::vec::Vec<(u16, i16)>,
+    ) {
+        if count as usize + 5 > in_end - in_next {
+            return;
+        }
+
+        let mut cur_pos = (in_next - in_base) as u32;
+        let mut hash3 = next_hashes[0] as usize;
+        let mut hash4 = next_hashes[1] as usize;
+        let mut pos = in_next;
+        let mut remaining = count;
+
+        loop {
+            debug_assert!(cur_pos < MATCHFINDER_WINDOW_SIZE);
+
+            undo_h3.push((hash3 as u16, self.hash3_tab[hash3]));
+            undo_next.push((cur_pos as u16, self.next_tab[cur_pos as usize]));
+            undo_h4.push((hash4 as u16, self.hash4_tab[hash4]));
+
+            self.hash3_tab[hash3] = cur_pos as i16;
+            self.next_tab[cur_pos as usize] = self.hash4_tab[hash4];
+            self.hash4_tab[hash4] = cur_pos as i16;
+
+            pos += 1;
+            cur_pos += 1;
+            remaining -= 1;
+
+            let next_seq = load_u32_le(input, pos);
+            hash3 = lz_hash(next_seq & 0xFFFFFF, HC_MATCHFINDER_HASH3_ORDER) as usize;
+            hash4 = lz_hash(next_seq, HC_MATCHFINDER_HASH4_ORDER) as usize;
+
+            if remaining == 0 {
+                break;
+            }
+        }
+
+        next_hashes[0] = hash3 as u32;
+        next_hashes[1] = hash4 as u32;
+    }
+
     #[inline(always)]
     fn skip_bytes(
         &mut self,
@@ -398,128 +586,93 @@ impl DeflateFreqs {
 
 // ── Huffman code length estimation ──────────────────────────────────────────
 
-/// Compute Huffman code lengths for a frequency table.
+/// Estimate total Huffman-coded bits for a frequency table without heap
+/// allocations or per-symbol length scatter.
 ///
-/// Uses a two-queue merge approach (sorted leaves + internal nodes) for O(n log n)
-/// construction. Code lengths are capped at `max_bits` (15 for deflate).
-/// Returns a Vec where `result[i]` is the code length for symbol `i` (0 if unused).
-fn compute_huffman_lengths(freqs: &[u32], max_bits: u8) -> alloc::vec::Vec<u8> {
-    let n = freqs.len();
-    let mut lengths = alloc::vec![0u8; n];
-
-    // Collect active symbols sorted by frequency ascending
-    let mut symbols: alloc::vec::Vec<(u32, u16)> = alloc::vec::Vec::new();
-    for (i, &f) in freqs.iter().enumerate() {
+/// Uses the exact same two-queue Huffman tree construction (capped at `max_bits`)
+/// over sorted nonzero frequencies. Because symbols with equal frequency contribute
+/// identically regardless of tie order, summing `freq * min(depth, max_bits)`
+/// directly during DFS is bit-exact with computing per-symbol code lengths.
+fn huffman_weighted_bits<const N: usize>(freqs: &[u32; N], max_bits: u8) -> u64 {
+    let mut leaf_freqs = [0u32; DEFLATE_NUM_LITLEN_SYMS];
+    let mut num_symbols = 0usize;
+    for &f in freqs.iter() {
         if f > 0 {
-            symbols.push((f, i as u16));
+            leaf_freqs[num_symbols] = f;
+            num_symbols += 1;
         }
     }
 
-    if symbols.is_empty() {
-        return lengths;
+    if num_symbols == 0 {
+        return 0;
     }
-    if symbols.len() == 1 {
-        lengths[symbols[0].1 as usize] = 1;
-        return lengths;
-    }
-
-    symbols.sort_unstable_by_key(|&(f, _)| f);
-
-    // Two-queue Huffman construction: track depths instead of building a tree.
-    // Each entry is (combined_freq, max_depth_in_subtree).
-    // When two entries merge, the new depth = max(depth_a, depth_b) + 1.
-    let num_symbols = symbols.len();
-    let mut leaf_queue: alloc::collections::VecDeque<(u32, usize)> =
-        alloc::collections::VecDeque::with_capacity(num_symbols);
-    let mut internal_queue: alloc::collections::VecDeque<(u32, usize)> =
-        alloc::collections::VecDeque::new();
-
-    // We need to track which symbols end up at which depth.
-    // Use a parallel array: for each leaf, its symbol index; for internal nodes,
-    // the indices of the two children merged.
-    // Simpler approach: use the "package-merge" insight — just compute depths
-    // by tracking how many leaves are at each depth.
-
-    // Actually, the simplest correct approach for our "total cost only" use case:
-    // Build a Huffman tree tracking depths, then read off code lengths.
-
-    // Node storage: leaves are indices 0..num_symbols, internal nodes follow.
-    // Each node stores: (freq, depth, left_child, right_child, symbol_or_none)
-    struct Node {
-        depth: u8,
-        left: usize,
-        right: usize,
-        symbol: u16, // u16::MAX means internal node
+    if num_symbols == 1 {
+        return leaf_freqs[0] as u64;
     }
 
-    let mut nodes: alloc::vec::Vec<Node> = alloc::vec::Vec::with_capacity(2 * num_symbols);
+    leaf_freqs[..num_symbols].sort_unstable();
 
-    // Create leaf nodes (sorted by frequency)
-    for &(freq, sym) in &symbols {
-        leaf_queue.push_back((freq, nodes.len()));
-        nodes.push(Node {
-            depth: 0,
-            left: usize::MAX,
-            right: usize::MAX,
-            symbol: sym,
-        });
-    }
+    // Internal nodes only (indices `num_symbols..num_nodes`), storing their two children.
+    // Child index `< num_symbols` is a leaf; `>= num_symbols` is internal node `idx - num_symbols`.
+    let mut int_children = [(0u16, 0u16); DEFLATE_NUM_LITLEN_SYMS];
+    let mut int_q = [(0u32, 0u16); DEFLATE_NUM_LITLEN_SYMS];
 
-    // Pick the minimum from the front of either queue
-    let pick_min = |leaves: &mut alloc::collections::VecDeque<(u32, usize)>,
-                    internals: &mut alloc::collections::VecDeque<(u32, usize)>|
-     -> (u32, usize) {
-        match (leaves.front(), internals.front()) {
-            (Some(&l), Some(&i)) => {
-                if l.0 <= i.0 {
-                    leaves.pop_front().unwrap()
-                } else {
-                    internals.pop_front().unwrap()
-                }
+    let mut leaf_head = 0usize;
+    let mut int_head = 0usize;
+    let mut int_tail = 0usize;
+
+    macro_rules! pick_min {
+        () => {{
+            let has_leaf = leaf_head < num_symbols;
+            let has_int = int_head < int_tail;
+            if has_leaf && (!has_int || leaf_freqs[leaf_head] <= int_q[int_head].0) {
+                let f = leaf_freqs[leaf_head];
+                let id = leaf_head as u16;
+                leaf_head += 1;
+                (f, id)
+            } else {
+                let v = int_q[int_head];
+                int_head += 1;
+                v
             }
-            (Some(_), None) => leaves.pop_front().unwrap(),
-            (None, Some(_)) => internals.pop_front().unwrap(),
-            (None, None) => unreachable!(),
-        }
-    };
-
-    // Merge until one node remains
-    while leaf_queue.len() + internal_queue.len() > 1 {
-        let (f1, idx1) = pick_min(&mut leaf_queue, &mut internal_queue);
-        let (f2, idx2) = pick_min(&mut leaf_queue, &mut internal_queue);
-        let combined_freq = f1 + f2;
-        let new_idx = nodes.len();
-        nodes.push(Node {
-            depth: 0,
-            left: idx1,
-            right: idx2,
-            symbol: u16::MAX,
-        });
-        internal_queue.push_back((combined_freq, new_idx));
+        }};
     }
 
-    // Compute depths via DFS from root
-    let root = if let Some(&(_, idx)) = leaf_queue.front() {
-        idx
+    while (num_symbols - leaf_head) + (int_tail - int_head) > 1 {
+        let (f1, idx1) = pick_min!();
+        let (f2, idx2) = pick_min!();
+        int_children[int_tail] = (idx1, idx2);
+        let new_idx = (num_symbols + int_tail) as u16;
+        int_q[int_tail] = (f1 + f2, new_idx);
+        int_tail += 1;
+    }
+
+    let root = if leaf_head < num_symbols {
+        leaf_head as u16
     } else {
-        internal_queue.front().unwrap().1
+        int_q[int_head].1
     };
 
-    // Iterative DFS to assign depths
-    let mut stack: alloc::vec::Vec<(usize, u8)> = alloc::vec::Vec::new();
-    stack.push((root, 0));
-    while let Some((idx, depth)) = stack.pop() {
-        nodes[idx].depth = depth;
-        if nodes[idx].symbol != u16::MAX {
-            // Leaf — record code length (capped at max_bits)
-            lengths[nodes[idx].symbol as usize] = depth.min(max_bits);
+    // Iterative DFS to sum `leaf_freq * min(depth, max_bits)` directly.
+    let mut stack = [(0u16, 0u8); DEFLATE_NUM_LITLEN_SYMS * 2];
+    let mut sp = 1usize;
+    stack[0] = (root, 0);
+    let mut total_bits = 0u64;
+    while sp > 0 {
+        sp -= 1;
+        let (idx, depth) = stack[sp];
+        let u = idx as usize;
+        if u < num_symbols {
+            total_bits += leaf_freqs[u] as u64 * depth.min(max_bits) as u64;
         } else {
-            stack.push((nodes[idx].left, depth + 1));
-            stack.push((nodes[idx].right, depth + 1));
+            let (left, right) = int_children[u - num_symbols];
+            stack[sp] = (left, depth + 1);
+            stack[sp + 1] = (right, depth + 1);
+            sp += 2;
         }
     }
 
-    lengths
+    total_bits
 }
 
 /// Estimate compressed size in bits using Huffman code lengths.
@@ -527,24 +680,7 @@ fn compute_huffman_lengths(freqs: &[u32], max_bits: u8) -> alloc::vec::Vec<u8> {
 /// Computes actual Huffman code lengths (capped at 15 bits for deflate) from
 /// symbol frequencies, then sums freq * code_length for the total bit cost.
 fn estimate_compressed_bits(freqs: &DeflateFreqs) -> u64 {
-    let litlen_lengths = compute_huffman_lengths(&freqs.litlen, 15);
-    let offset_lengths = compute_huffman_lengths(&freqs.offset, 15);
-
-    let mut bits = 0u64;
-
-    // Sum freq * code_length for litlen symbols
-    for (i, &f) in freqs.litlen.iter().enumerate() {
-        if f > 0 {
-            bits += f as u64 * litlen_lengths[i] as u64;
-        }
-    }
-
-    // Sum freq * code_length for offset symbols
-    for (i, &f) in freqs.offset.iter().enumerate() {
-        if f > 0 {
-            bits += f as u64 * offset_lengths[i] as u64;
-        }
-    }
+    let bits = huffman_weighted_bits(&freqs.litlen, 15) + huffman_weighted_bits(&freqs.offset, 15);
 
     // Add extra bits for length and offset symbols
     let mut extra_bits = 0u64;
@@ -568,9 +704,9 @@ fn estimate_compressed_bits(freqs: &DeflateFreqs) -> u64 {
 
 // ── Predictor ──────────────────────────────────────────────────────────────
 
-/// Snapshot of predictor state for fork/restore.
+/// Snapshot of predictor state for zero-copy swap / restore.
 pub(crate) struct PredictorSnapshot {
-    mf: Arc<HcMatchfinder>,
+    mf: Box<HcMatchfinder>,
     freqs: DeflateFreqs,
     in_base_offset: usize,
     next_hashes: [u32; 2],
@@ -583,10 +719,10 @@ pub(crate) struct PredictorSnapshot {
 ///
 /// Uses a greedy HC matchfinder (equivalent to zenflate effort ~10) to find
 /// LZ77 matches, counts symbol frequencies, and estimates compressed size
-/// via Shannon entropy. The estimates are only used for **relative ranking**
+/// via Huffman code lengths. The estimates are only used for **relative ranking**
 /// of PNG filter choices, not exact size prediction.
 pub(crate) struct Predictor {
-    mf: HcMatchfinder,
+    mf: Box<HcMatchfinder>,
     freqs: DeflateFreqs,
     in_base_offset: usize,
     next_hashes: [u32; 2],
@@ -599,6 +735,10 @@ pub(crate) struct Predictor {
     /// Cumulative bytes trimmed from the front of `data`.
     /// `data[i]` corresponds to logical position `i + data_trimmed`.
     data_trimmed: usize,
+    /// Reusable undo logs for zero-clone `feed_row_trial`.
+    undo_h3: alloc::vec::Vec<(u16, i16)>,
+    undo_h4: alloc::vec::Vec<(u16, i16)>,
+    undo_next: alloc::vec::Vec<(u16, i16)>,
 }
 
 /// Greedy matchfinder parameters (equivalent to zenflate effort 10).
@@ -608,7 +748,7 @@ const MAX_SEARCH_DEPTH: u32 = 16;
 impl Predictor {
     pub fn new() -> Self {
         Self {
-            mf: HcMatchfinder::new(),
+            mf: Box::new(HcMatchfinder::new()),
             freqs: DeflateFreqs::new(),
             in_base_offset: 0,
             next_hashes: [0; 2],
@@ -616,7 +756,111 @@ impl Predictor {
             estimated_bits: 0,
             data: alloc::vec::Vec::with_capacity(4096),
             data_trimmed: 0,
+            undo_h3: alloc::vec::Vec::with_capacity(1024),
+            undo_h4: alloc::vec::Vec::with_capacity(1024),
+            undo_next: alloc::vec::Vec::with_capacity(1024),
         }
+    }
+
+    /// Evaluate a trial filtered row and leave the predictor bit-identical to
+    /// before the call, avoiding 256 KB matchfinder clones on ~98.5% of rows.
+    pub fn feed_row_trial(&mut self, filtered_row: &[u8]) -> usize {
+        let start_pos = self.data.len();
+        let end_pos = start_pos + filtered_row.len();
+        // Fast undo-log path whenever the trial row will not cross a 32 KB
+        // window slide boundary.
+        if end_pos - self.in_base_offset < MATCHFINDER_WINDOW_SIZE as usize {
+            let saved_hashes = self.next_hashes;
+            let saved_freqs = self.freqs.clone();
+
+            self.undo_h3.clear();
+            self.undo_h4.clear();
+            self.undo_next.clear();
+            self.data.extend_from_slice(filtered_row);
+
+            if start_pos == 0 && end_pos >= 4 {
+                let seq = load_u32_le(&self.data, 0);
+                self.next_hashes[0] = lz_hash(seq & 0xFFFFFF, HC_MATCHFINDER_HASH3_ORDER);
+                self.next_hashes[1] = lz_hash(seq, HC_MATCHFINDER_HASH4_ORDER);
+            } else if start_pos > 0 && start_pos + 4 <= end_pos {
+                let seq = load_u32_le(&self.data, start_pos);
+                self.next_hashes[0] = lz_hash(seq & 0xFFFFFF, HC_MATCHFINDER_HASH3_ORDER);
+                self.next_hashes[1] = lz_hash(seq, HC_MATCHFINDER_HASH4_ORDER);
+            }
+
+            let in_base = self.in_base_offset;
+            let mut pos = start_pos;
+            let safe_end = end_pos.saturating_sub(5);
+            while pos < safe_end {
+                let remaining = (end_pos - pos) as u32;
+                let max_len = (remaining - 1).min(DEFLATE_MAX_MATCH_LEN);
+                let (match_len, match_offset) = self.mf.longest_match_trial(
+                    &self.data,
+                    in_base,
+                    pos,
+                    max_len,
+                    NICE_LEN,
+                    MAX_SEARCH_DEPTH,
+                    &mut self.next_hashes,
+                    &mut self.undo_h3,
+                    &mut self.undo_h4,
+                    &mut self.undo_next,
+                );
+                if match_len >= DEFLATE_MIN_MATCH_LEN {
+                    let len_slot = LENGTH_SLOT[match_len as usize] as usize;
+                    self.freqs.litlen[DEFLATE_FIRST_LEN_SYM as usize + len_slot] += 1;
+                    let off_slot = get_offset_slot(match_offset) as usize;
+                    self.freqs.offset[off_slot] += 1;
+
+                    let skip = match_len - 1;
+                    if skip > 0 {
+                        self.mf.skip_bytes_trial(
+                            &self.data,
+                            in_base,
+                            pos + 1,
+                            end_pos,
+                            skip,
+                            &mut self.next_hashes,
+                            &mut self.undo_h3,
+                            &mut self.undo_h4,
+                            &mut self.undo_next,
+                        );
+                    }
+                    pos += match_len as usize;
+                } else {
+                    self.freqs.litlen[self.data[pos] as usize] += 1;
+                    pos += 1;
+                }
+            }
+            while pos < end_pos {
+                self.freqs.litlen[self.data[pos] as usize] += 1;
+                pos += 1;
+            }
+
+            let size = estimate_compressed_bits(&self.freqs).div_ceil(8) as usize;
+
+            // Replay undo logs in reverse order to restore exact matchfinder state.
+            for &(slot, val) in self.undo_h3.iter().rev() {
+                self.mf.hash3_tab[slot as usize] = val;
+            }
+            for &(slot, val) in self.undo_h4.iter().rev() {
+                self.mf.hash4_tab[slot as usize] = val;
+            }
+            for &(slot, val) in self.undo_next.iter().rev() {
+                self.mf.next_tab[slot as usize] = val;
+            }
+            self.data.truncate(start_pos);
+            self.next_hashes = saved_hashes;
+            self.freqs = saved_freqs;
+
+            return size;
+        }
+
+        // Rare window-slide boundary (~1 in 64 rows): fall back to full snapshot/restore.
+        let snap = self.snapshot();
+        let size = self.feed_row(filtered_row);
+        self.restore_owned(snap);
+        size
     }
 
     /// Feed a filtered row (filter byte + filtered data).
@@ -726,12 +970,9 @@ impl Predictor {
     }
 
     /// Take a snapshot for later fork/restore.
-    ///
-    /// The heavy matchfinder state is wrapped in an Arc — if only one snapshot
-    /// exists when restored, the Arc is unwrapped without copying.
     pub fn snapshot(&self) -> PredictorSnapshot {
         PredictorSnapshot {
-            mf: Arc::new(self.mf.clone()),
+            mf: self.mf.clone(),
             freqs: self.freqs.clone(),
             in_base_offset: self.in_base_offset,
             next_hashes: self.next_hashes,
@@ -741,13 +982,35 @@ impl Predictor {
         }
     }
 
-    /// Restore from a snapshot.
-    ///
-    /// If the snapshot's Arc has refcount=1, this is a move (no memcpy of the
-    /// 256KB matchfinder). Otherwise it clones.
+    /// Overwrite an existing snapshot's backing storage with the current state
+    /// (zero heap allocation; reuses the 256 KB `Box<HcMatchfinder>`).
+    pub fn snapshot_into(&self, dst: &mut PredictorSnapshot) {
+        dst.mf.clone_from(&self.mf);
+        dst.freqs = self.freqs.clone();
+        dst.in_base_offset = self.in_base_offset;
+        dst.next_hashes = self.next_hashes;
+        dst.total_bytes_fed = self.total_bytes_fed;
+        dst.estimated_bits = self.estimated_bits;
+        dst.data_trimmed = self.data_trimmed;
+    }
+
+    /// Swap the predictor's live state with `snap` in O(1) (swaps `Box`
+    /// pointers — zero 256 KB memcpy and zero allocation).
+    pub fn swap_snapshot(&mut self, snap: &mut PredictorSnapshot) {
+        core::mem::swap(&mut self.mf, &mut snap.mf);
+        core::mem::swap(&mut self.freqs, &mut snap.freqs);
+        core::mem::swap(&mut self.in_base_offset, &mut snap.in_base_offset);
+        core::mem::swap(&mut self.next_hashes, &mut snap.next_hashes);
+        core::mem::swap(&mut self.total_bytes_fed, &mut snap.total_bytes_fed);
+        core::mem::swap(&mut self.estimated_bits, &mut snap.estimated_bits);
+        core::mem::swap(&mut self.data_trimmed, &mut snap.data_trimmed);
+        self.data.truncate(self.total_bytes_fed - self.data_trimmed);
+    }
+
+    /// Restore from a snapshot (clones the matchfinder state).
+    #[cfg(test)]
     pub fn restore(&mut self, snap: &PredictorSnapshot) {
-        // Try to unwrap the Arc; if refcount > 1, clone
-        self.mf = (*snap.mf).clone();
+        self.mf.clone_from(&snap.mf);
         self.freqs = snap.freqs.clone();
         self.in_base_offset = snap.in_base_offset;
         self.next_hashes = snap.next_hashes;
@@ -758,14 +1021,9 @@ impl Predictor {
         self.data.truncate(snap.total_bytes_fed - snap.data_trimmed);
     }
 
-    /// Restore from an owned snapshot (consumes the snapshot).
-    ///
-    /// If the Arc has refcount=1, avoids the clone entirely.
+    /// Restore from an owned snapshot (moves the `Box`, zero memcpy).
     pub fn restore_owned(&mut self, snap: PredictorSnapshot) {
-        self.mf = match Arc::try_unwrap(snap.mf) {
-            Ok(mf) => mf,
-            Err(arc) => (*arc).clone(),
-        };
+        self.mf = snap.mf;
         self.freqs = snap.freqs;
         self.in_base_offset = snap.in_base_offset;
         self.next_hashes = snap.next_hashes;
@@ -874,5 +1132,79 @@ mod tests {
         assert_eq!(LENGTH_SLOT[3], 0); // min match
         assert_eq!(LENGTH_SLOT[4], 1);
         assert_eq!(LENGTH_SLOT[258], 28); // max match
+    }
+
+    #[test]
+    fn feed_row_trial_matches_snapshot_across_window_slides() {
+        // 80 rows × 513 bytes = 41,040 bytes > 32,768 (MATCHFINDER_WINDOW_SIZE),
+        // exercising both the undo-log path, the window-slide fallback path, and
+        // periodic compaction.
+        let mut pred_trial = Predictor::new();
+        let mut pred_ref = Predictor::new();
+
+        let make_row = |seed: u32, variant: u8| -> alloc::vec::Vec<u8> {
+            let mut row = alloc::vec::Vec::with_capacity(513);
+            row.push(variant % 5);
+            let mut state = seed
+                .wrapping_mul(1664525)
+                .wrapping_add(1013904223)
+                .wrapping_add(variant as u32 * 97);
+            for col in 0..512usize {
+                if (col / 16 + variant as usize).is_multiple_of(3) {
+                    // Long repeating runs to trigger skip_bytes_trial
+                    row.push(((seed as usize + col / 4) % 7) as u8);
+                } else {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    row.push((state >> 24) as u8 & 0x1F);
+                }
+            }
+            row
+        };
+
+        let mut saw_window_slide = false;
+        for row_idx in 0..80u32 {
+            for variant in 0..5u8 {
+                let trial_row = make_row(row_idx, variant);
+                let end_pos = pred_trial.data.len() + trial_row.len();
+                if end_pos - pred_trial.in_base_offset >= MATCHFINDER_WINDOW_SIZE as usize {
+                    saw_window_slide = true;
+                }
+
+                let size_trial = pred_trial.feed_row_trial(&trial_row);
+
+                let snap = pred_ref.snapshot();
+                let size_ref = pred_ref.feed_row(&trial_row);
+                pred_ref.restore_owned(snap);
+
+                assert_eq!(
+                    size_trial, size_ref,
+                    "trial size mismatch at row {row_idx} variant {variant}"
+                );
+                assert_eq!(pred_trial.in_base_offset, pred_ref.in_base_offset);
+                assert_eq!(pred_trial.next_hashes, pred_ref.next_hashes);
+                assert_eq!(pred_trial.data.len(), pred_ref.data.len());
+            }
+
+            // Commit the winning row on both predictors and verify state parity.
+            let real_row = make_row(row_idx, (row_idx % 5) as u8);
+            let committed_trial = pred_trial.feed_row(&real_row);
+            let committed_ref = pred_ref.feed_row(&real_row);
+            assert_eq!(
+                committed_trial, committed_ref,
+                "committed size mismatch at row {row_idx}"
+            );
+            assert_eq!(pred_trial.freqs.litlen, pred_ref.freqs.litlen);
+            assert_eq!(pred_trial.freqs.offset, pred_ref.freqs.offset);
+            assert_eq!(pred_trial.mf.hash3_tab, pred_ref.mf.hash3_tab);
+            assert_eq!(pred_trial.mf.hash4_tab, pred_ref.mf.hash4_tab);
+            assert_eq!(pred_trial.mf.next_tab, pred_ref.mf.next_tab);
+
+            pred_trial.compact();
+            pred_ref.compact();
+        }
+        assert!(
+            saw_window_slide,
+            "test must cross MATCHFINDER_WINDOW_SIZE to cover slide fallback"
+        );
     }
 }

@@ -9,6 +9,14 @@
 - Quantize sRGB RGB8 and straight RGBA8 zenpixels views, build shared palettes, remap frames (`remap_view` / `remap_rgba_view`) and detect scene cuts with one optional pulse. Packed views borrow the caller's pixels.
 - Opt-in `color-spaces` feature (backed by `zenpixels-convert`) for non-sRGB SDR parametric RGB views (Display P3, BT.2020, AdobeRGB, Linear RGB, and custom PNG `gAMA`/`cHRM`), quantizing in accurate OKLab while preserving native palette byte encoding and reporting `color_space()` on `QuantizeResult` and `TemporalRemapper`.
 
+### Performance
+
+- Bit-exact pipeline speedups (measured with paired `zenbench`, runtime AVX2/FMA dispatch, no `target-cpu=native`; see `performance.md`):
+  - `PngJoint` **2.12× faster** (-52.8%): undo-log `Predictor::feed_row_trial`, O(1) `Box<HcMatchfinder>` pointer swaps with a single reused snapshot buffer, direct-sum stack Huffman bit estimation, dead pending-row pass removal, filter-specialized scratch-reusing DP, and SIMD RGB candidate building.
+  - Display P3 (`color-spaces`) **1.72× faster** (-42.0%): eliminated closures inside `#[archmage::arcane]` `batch_custom_to_oklab_generic` so all SIMD ops inline (bringing Display P3 within 1% of sRGB).
+  - `OptimizeFor::Quality` **1.31× faster** (-23.5%): L-sorted AoSoA chunks with 4×`f32x8` SIMD chunk-bound bitmask pruning in 3D MacQueen k-means.
+  - Small images (64×64) **1.22× faster** (-18.2%) and general RGB/RGBA **1.02–1.06× faster**: static `OnceLock` caching of the constant 4096-entry sRGB/OKLab NN grids under `std`, 2-query-at-a-time `PaletteSimd::nearest_batch`, 256-byte cache-line-split `NbrBlock` with `quarter_sep_8` half-block skipping, AoS k-means accumulators, and opaque Voronoi + seeded slab pruning in 4D alpha refinement.
+
 ### QUEUED BREAKING CHANGES
 
 - With default features disabled, enable `rgb-interop` for RGB slice APIs or `imgref-interop` for both adapters. Default builds continue to expose both.
