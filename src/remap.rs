@@ -57,7 +57,7 @@ impl RunPriority {
 /// - Textured regions (low weight): higher threshold → prefer runs
 #[cfg(test)]
 pub fn remap_pixels(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     weights: &[f32],
     palette: &Palette,
     run_priority: RunPriority,
@@ -262,7 +262,7 @@ fn viterbi_scanline_with_labs_simd<T: magetypes::simd::backends::F32x8Convert, P
 #[inline(always)]
 fn viterbi_scanline_rgba_alpha_with_labs_simd<T: magetypes::simd::backends::F32x8Convert>(
     token: T,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     weights: &[f32],
     pal_alpha: &crate::simd::PaletteSimdAlpha,
@@ -462,7 +462,7 @@ fn viterbi_dp_solve(
 #[archmage::attune(_*_t)]
 fn viterbi_refine_rgb_tier(
     token: Token,
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     labs: &[OKLab],
     width: usize,
     height: usize,
@@ -507,7 +507,7 @@ fn viterbi_refine_rgb_tier(
 #[archmage::attune(_*_t)]
 fn viterbi_refine_rgba_tier(
     token: Token,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     width: usize,
     height: usize,
@@ -593,7 +593,7 @@ fn viterbi_refine_rgba_tier(
 /// Same as `viterbi_refine` but skips sRGB→OKLab conversion.
 #[allow(clippy::too_many_arguments)]
 pub fn viterbi_refine_with_labs(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     labs: &[OKLab],
     width: usize,
     height: usize,
@@ -610,7 +610,7 @@ pub fn viterbi_refine_with_labs(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn viterbi_refine_locked_with_labs(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     labs: &[OKLab],
     width: usize,
     height: usize,
@@ -635,7 +635,7 @@ pub(crate) fn viterbi_refine_locked_with_labs(
 /// Per-scanline Viterbi DP for RGBA images using pre-computed OKLab values.
 #[allow(clippy::too_many_arguments)]
 pub fn viterbi_refine_rgba_with_labs(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     width: usize,
     height: usize,
@@ -652,7 +652,7 @@ pub fn viterbi_refine_rgba_with_labs(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn viterbi_refine_rgba_locked_with_labs(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     width: usize,
     height: usize,
@@ -737,7 +737,7 @@ pub(crate) fn run_extend_refine_locked_with_labs(
 /// Lightweight run-extension post-pass for RGBA using pre-computed OKLab.
 #[allow(clippy::too_many_arguments)]
 pub fn run_extend_refine_rgba_with_labs(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     width: usize,
     height: usize,
@@ -754,7 +754,7 @@ pub fn run_extend_refine_rgba_with_labs(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_extend_refine_rgba_locked_with_labs(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     width: usize,
     height: usize,
@@ -853,8 +853,8 @@ mod tests {
     fn quality_mode_finds_nearest() {
         let palette = make_test_palette();
         let pixels = vec![
-            rgb::RGB { r: 0, g: 0, b: 0 },
-            rgb::RGB {
+            crate::packed::Rgb8 { r: 0, g: 0, b: 0 },
+            crate::packed::Rgb8 {
                 r: 255,
                 g: 255,
                 b: 255,
@@ -875,7 +875,7 @@ mod tests {
         for i in 0..20 {
             // Oscillate between 84 and 86 — straddles the 85/170 boundary area
             let v = if i % 2 == 0 { 84 } else { 86 };
-            pixels.push(rgb::RGB { r: v, g: v, b: v });
+            pixels.push(crate::packed::Rgb8 { r: v, g: v, b: v });
         }
         let weights = vec![0.2; 20]; // low weight = textured
 
@@ -933,9 +933,9 @@ mod tests {
         let width = 8;
         // Row: 2 semi-transparent pixels followed by 6 opaque pixels whose RGB
         // matches the semi-transparent entry closer than the opaque entry.
-        let mut pixels = vec![rgb::RGBA::new(121, 121, 121, 255); width];
-        pixels[0] = rgb::RGBA::new(120, 120, 120, 128);
-        pixels[1] = rgb::RGBA::new(120, 120, 120, 128);
+        let mut pixels = vec![crate::packed::Rgba8::new(121, 121, 121, 255); width];
+        pixels[0] = crate::packed::Rgba8::new(120, 120, 120, 128);
+        pixels[1] = crate::packed::Rgba8::new(120, 120, 120, 128);
         let labs: Vec<OKLab> = pixels
             .iter()
             .map(|p| srgb_to_oklab(p.r, p.g, p.b))
@@ -1015,9 +1015,9 @@ mod tests {
             .expect("opaque entry") as u8;
 
         let pixels = vec![
-            rgb::RGBA::new(180, 90, 40, 255),
-            rgb::RGBA::new(180, 90, 40, 64),
-            rgb::RGBA::new(180, 90, 40, 255),
+            crate::packed::Rgba8::new(180, 90, 40, 255),
+            crate::packed::Rgba8::new(180, 90, 40, 64),
+            crate::packed::Rgba8::new(180, 90, 40, 255),
         ];
         let labs: Vec<OKLab> = pixels
             .iter()

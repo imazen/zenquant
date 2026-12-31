@@ -5,7 +5,8 @@ use alloc::vec::Vec;
 #[allow(unused_imports)]
 use num_traits::Float;
 
-use crate::oklab::{OKLab, OKLabA, oklab_to_srgb};
+use crate::color_space::ColorTransform;
+use crate::oklab::{OKLab, OKLabA};
 
 /// Strategy for ordering palette entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +59,23 @@ pub struct Palette {
     nbr_blocks: Vec<NbrBlock>,
     /// AoSoA SIMD layout for fast nearest-neighbor search.
     simd_layout: crate::simd::PaletteSimd,
+    /// RGB8 ↔ OKLab transform (sRGB by default; wide-gamut SDR under `color-spaces`).
+    transform: ColorTransform,
+    /// OKLab cache gamut mapping `(a_min, b_min, inv_span)`.
+    oklab_bounds: (f32, f32, f32),
+}
+
+const SRGB_OKLAB_BOUNDS: (f32, f32, f32) = (-0.26, -0.34, 15.0 / 0.56);
+#[cfg(feature = "color-spaces")]
+const WIDE_OKLAB_BOUNDS: (f32, f32, f32) = (-0.38, -0.38, 15.0 / 0.78);
+
+fn oklab_bounds_for(transform: &ColorTransform) -> (f32, f32, f32) {
+    #[cfg(feature = "color-spaces")]
+    if !transform.is_srgb() {
+        return WIDE_OKLAB_BOUNDS;
+    }
+    let _ = transform;
+    SRGB_OKLAB_BOUNDS
 }
 
 impl Palette {
@@ -75,20 +93,29 @@ impl Palette {
     ///
     /// Each entry's stored OKLab value is snapped to the exact 8-bit sRGB color
     /// it renders as so error diffusion compensates for `f32 -> u8` rounding.
+    #[cfg(any(test, feature = "_dev"))]
     pub fn from_centroids_sorted(
         centroids: Vec<OKLab>,
         has_transparency: bool,
         strategy: PaletteSortStrategy,
     ) -> Self {
+        Self::from_centroids_sorted_in(
+            centroids,
+            has_transparency,
+            strategy,
+            ColorTransform::srgb(),
+        )
+    }
+
+    pub(crate) fn from_centroids_sorted_in(
+        centroids: Vec<OKLab>,
+        has_transparency: bool,
+        strategy: PaletteSortStrategy,
+        transform: ColorTransform,
+    ) -> Self {
         // Even without opaque centroids, transparency needs a real entry.
-        // Convert to sRGB and pair with the snapped OKLab value of the rendered byte triple.
-        let mut pairs: Vec<(OKLab, [u8; 3])> = centroids
-            .into_iter()
-            .map(|lab| {
-                let (r, g, b) = oklab_to_srgb(lab);
-                (crate::oklab::srgb_to_oklab(r, g, b), [r, g, b])
-            })
-            .collect();
+        // Convert to encoded RGB8 and pair with the snapped OKLab value of the rendered byte triple.
+        let mut pairs: Vec<(OKLab, [u8; 3])> = transform.snap_centroids(&centroids);
 
         let sorted = match strategy {
             PaletteSortStrategy::DeltaMinimize => delta_minimize_sort(&mut pairs),
@@ -114,6 +141,7 @@ impl Palette {
 
         let (neighbors, neighbor_counts, half_min_sep_sq, nbr_blocks) =
             Self::compute_neighbors(&entries_oklab, transparent_index);
+        let oklab_bounds = oklab_bounds_for(&transform);
 
         let mut pal = Self {
             entries_srgb,
@@ -127,6 +155,8 @@ impl Palette {
             half_min_sep_sq,
             nbr_blocks,
             simd_layout: crate::simd::PaletteSimd::empty(),
+            transform,
+            oklab_bounds,
         };
         pal.simd_layout = crate::simd::PaletteSimd::from_palette(&pal);
         pal
@@ -136,24 +166,41 @@ impl Palette {
     ///
     /// Each centroid has its own alpha value which becomes the palette entry's
     /// alpha byte. Sort strategy applies to color channels only. Stored OKLab
-    /// values are snapped to the exact 8-bit sRGB color each entry renders as.
+    /// values are snapped to the exact 8-bit RGB color each entry renders as.
+    #[cfg(any(test, feature = "_dev"))]
     pub fn from_centroids_alpha(
         centroids: Vec<OKLabA>,
         has_transparency: bool,
         strategy: PaletteSortStrategy,
     ) -> Self {
+        Self::from_centroids_alpha_in(
+            centroids,
+            has_transparency,
+            strategy,
+            ColorTransform::srgb(),
+        )
+    }
+
+    pub(crate) fn from_centroids_alpha_in(
+        centroids: Vec<OKLabA>,
+        has_transparency: bool,
+        strategy: PaletteSortStrategy,
+        transform: ColorTransform,
+    ) -> Self {
         // Even without nonzero-alpha centroids, transparency needs a real entry.
-        // Convert to sRGB+alpha and pair with the snapped OKLab value.
-        let pairs: Vec<(OKLab, [u8; 3], u8)> = centroids
+        // Convert to RGB8+alpha and pair with the snapped OKLab value.
+        let centroid_labs: Vec<OKLab> = centroids.iter().map(|c| c.lab).collect();
+        let snapped = transform.snap_centroids(&centroid_labs);
+        let pairs: Vec<(OKLab, [u8; 3], u8)> = snapped
             .into_iter()
-            .map(|laba| {
-                let (r, g, b) = oklab_to_srgb(laba.lab);
+            .zip(centroids.iter())
+            .map(|((lab, rgb), laba)| {
                 let a = (laba.alpha * 255.0).round().clamp(0.0, 255.0) as u8;
-                (crate::oklab::srgb_to_oklab(r, g, b), [r, g, b], a)
+                (lab, rgb, a)
             })
             .collect();
 
-        // Sort by color channels (reusing the sort functions on the OKLab+sRGB part)
+        // Sort by color channels (reusing the sort functions on the OKLab+RGB part)
         let mut color_pairs: Vec<(OKLab, [u8; 3])> =
             pairs.iter().map(|(lab, srgb, _)| (*lab, *srgb)).collect();
 
@@ -195,6 +242,7 @@ impl Palette {
 
         let (neighbors, neighbor_counts, half_min_sep_sq, nbr_blocks) =
             Self::compute_neighbors(&entries_oklab, transparent_index);
+        let oklab_bounds = oklab_bounds_for(&transform);
 
         let mut pal = Self {
             entries_srgb,
@@ -208,9 +256,16 @@ impl Palette {
             half_min_sep_sq,
             nbr_blocks,
             simd_layout: crate::simd::PaletteSimd::empty(),
+            transform,
+            oklab_bounds,
         };
         pal.simd_layout = crate::simd::PaletteSimd::from_palette(&pal);
         pal
+    }
+
+    #[inline]
+    pub(crate) fn transform(&self) -> &ColorTransform {
+        &self.transform
     }
 
     /// Get sRGB palette entries.
@@ -558,7 +613,7 @@ impl Palette {
         let shift = 8 - BITS; // 4
 
         // Batch-convert all 4096 grid cell centers to OKLab
-        let grid_pixels: Vec<rgb::RGB<u8>> = (0..TOTAL)
+        let grid_pixels: Vec<crate::packed::Rgb8> = (0..TOTAL)
             .map(|idx| {
                 let ri = idx / (SIZE * SIZE);
                 let gi = (idx / SIZE) % SIZE;
@@ -566,25 +621,26 @@ impl Palette {
                 let r = ((ri << shift) | (1 << (shift - 1))) as u8;
                 let g = ((gi << shift) | (1 << (shift - 1))) as u8;
                 let b = ((bi << shift) | (1 << (shift - 1))) as u8;
-                rgb::RGB::new(r, g, b)
+                crate::packed::Rgb8::new(r, g, b)
             })
             .collect();
-        let grid_labs = crate::simd::batch_srgb_to_oklab_vec(&grid_pixels);
+        let grid_labs = crate::simd::batch_oklab_with_transform(&grid_pixels, &self.transform);
 
         let mut cache = alloc::boxed::Box::new([0u8; TOTAL]);
         self.simd_layout.nearest_batch(&grid_labs, &mut cache[..]);
         self.nn_cache = Some(cache);
 
         // Build matching 4-bit (16x16x16 = 4KB) OKLab grid cache covering the
-        // full sRGB OKLab gamut (L in [0, 1], a in [-0.26, 0.30], b in [-0.34, 0.22]).
-        // Eliminates per-pixel `oklab_to_srgb` in error-diffusion dithering.
+        // gamut of this palette's color space.
+        let (a_min, b_min, inv_span) = self.oklab_bounds;
+        let step = 1.0 / inv_span;
         let mut oklab_grid = Vec::with_capacity(TOTAL);
         for li in 0..SIZE {
             let l = li as f32 / 15.0;
             for ai in 0..SIZE {
-                let a = -0.26 + (ai as f32) * (0.56 / 15.0);
+                let a = a_min + (ai as f32) * step;
                 for bi in 0..SIZE {
-                    let b = -0.34 + (bi as f32) * (0.56 / 15.0);
+                    let b = b_min + (bi as f32) * step;
                     oklab_grid.push(OKLab::new(l, a, b));
                 }
             }
@@ -599,19 +655,19 @@ impl Palette {
     #[inline(always)]
     pub(crate) fn nearest_cached_oklab(&self, lab: OKLab) -> u8 {
         if let Some(cache) = &self.oklab_cache {
-            const INV_SPAN: f32 = 15.0 / 0.56;
-            const A_OFF: f32 = 0.26 * INV_SPAN + 0.5;
-            const B_OFF: f32 = 0.34 * INV_SPAN + 0.5;
+            let (a_min, b_min, inv_span) = self.oklab_bounds;
+            let a_off = -a_min * inv_span + 0.5;
+            let b_off = -b_min * inv_span + 0.5;
             let li = (lab.l * 15.0 + 0.5).clamp(0.0, 15.0) as usize;
-            let ai = (lab.a * INV_SPAN + A_OFF).clamp(0.0, 15.0) as usize;
-            let bi = (lab.b * INV_SPAN + B_OFF).clamp(0.0, 15.0) as usize;
+            let ai = (lab.a * inv_span + a_off).clamp(0.0, 15.0) as usize;
+            let bi = (lab.b * inv_span + b_off).clamp(0.0, 15.0) as usize;
             cache[((li & 15) << 8) | ((ai & 15) << 4) | (bi & 15)]
         } else {
             self.nearest(lab)
         }
     }
 
-    /// Fast nearest-neighbor lookup using the sRGB cache.
+    /// Fast nearest-neighbor lookup using the RGB cache.
     /// Falls back to brute-force if cache isn't built.
     #[inline(always)]
     pub fn nearest_cached(&self, r: u8, g: u8, b: u8) -> u8 {
@@ -621,7 +677,7 @@ impl Palette {
             let bi = (b >> 4) as usize;
             cache[(ri << 8) | (gi << 4) | bi]
         } else {
-            let lab = crate::oklab::srgb_to_oklab(r, g, b);
+            let lab = self.transform.rgb8_to_oklab(r, g, b);
             self.nearest(lab)
         }
     }
@@ -788,6 +844,8 @@ pub(crate) fn reorder_by_frequency(palette: &Palette, indices: &mut [u8]) -> Pal
         half_min_sep_sq,
         nbr_blocks,
         simd_layout: crate::simd::PaletteSimd::empty(),
+        transform: palette.transform.clone(),
+        oklab_bounds: palette.oklab_bounds,
     };
     pal.simd_layout = crate::simd::PaletteSimd::from_palette(&pal);
     pal

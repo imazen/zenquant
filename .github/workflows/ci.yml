@@ -53,11 +53,20 @@ jobs:
         run: |
           cargo test --lib
           cargo test --test api_contract
+          cargo test --test native
+          cargo test --no-default-features --test native
+
+      - name: Test (color-spaces feature)
+        run: |
+          cargo test --lib --features color-spaces
+          cargo test --test native --features color-spaces
+          cargo test --no-default-features --features color-spaces --test native
 
       - name: Test (joint feature)
         run: |
           cargo test --lib --features joint
           cargo test --test api_contract --features joint
+          cargo test --test native --features "joint color-spaces"
 
   i686:
     name: Test (i686)
@@ -109,6 +118,14 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --lib -- -D warnings
+
+      - name: Clippy (no default features)
+        run: cargo clippy --lib --no-default-features -- -D warnings
+
+      - name: Clippy (color-spaces feature)
+        run: |
+          cargo clippy --lib --features color-spaces -- -D warnings
+          cargo clippy --lib --no-default-features --features color-spaces -- -D warnings
 
       - name: Clippy (joint feature)
         run: cargo clippy --lib --features joint -- -D warnings

@@ -84,12 +84,14 @@ fn report_observes_actual_kernel_parameters_across_full_dispatch_grid() {
                     }
                     for rgba in [false, true] {
                         let mut observed = Observer::default();
+                        let srgb = crate::color_space::ColorTransform::srgb();
                         if rgba {
                             crate::quantize_rgba_impl::<Observer>(
                                 &pixels,
                                 16,
                                 8,
                                 &c,
+                                &srgb,
                                 &enough::Unstoppable,
                                 &mut observed,
                             )
@@ -100,6 +102,7 @@ fn report_observes_actual_kernel_parameters_across_full_dispatch_grid() {
                                 16,
                                 8,
                                 &c,
+                                &srgb,
                                 &enough::Unstoppable,
                                 &mut observed,
                             )

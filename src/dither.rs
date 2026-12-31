@@ -9,7 +9,7 @@ use num_traits::Float;
 
 use crate::blue_noise;
 use crate::metric::MpeAccumulator;
-use crate::oklab::{OKLab, srgb_to_oklab};
+use crate::oklab::OKLab;
 use crate::palette::Palette;
 use crate::remap::RunPriority;
 
@@ -726,7 +726,7 @@ fn load_oklab_row(labs: &[OKLab], row_start: usize, dst: &mut [[f32; 3]]) {
 #[inline(always)]
 fn load_oklaba_row(
     labs: &[OKLab],
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     row_start: usize,
     dst: &mut [[f32; 4]],
 ) {
@@ -783,7 +783,7 @@ pub struct DitherParams<'a> {
 /// - OKLab gamut clamping: prevents error-adjusted values from drifting
 ///   outside the representable color space.
 pub fn dither_image(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     params: &DitherParams<'_>,
     mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
@@ -826,7 +826,9 @@ pub fn dither_image(
     let labs: &[OKLab] = if let Some(labs) = precomputed_labs {
         labs
     } else {
-        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
+        owned_labs =
+            crate::simd::batch_oklab_with_transform_and_stop(pixels, palette.transform(), stop)
+                .at()?;
         &owned_labs
     };
 
@@ -882,7 +884,7 @@ fn dither_adaptive_fast_rows<
     const RUN_BIAS: bool,
 >(
     token: T,
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     labs: &[OKLab],
     weights: &[f32],
     palette: &Palette,
@@ -1083,7 +1085,7 @@ fn dither_adaptive_fast_rows<
 #[archmage::attune(_*_t)]
 fn dither_image_rows_tier(
     token: Token,
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     labs: &[OKLab],
     indices: &mut [u8],
     params: &DitherParams<'_>,
@@ -1381,7 +1383,7 @@ fn dither_image_rows_tier(
 /// Apply serpentine Floyd-Steinberg dithering for RGBA images.
 /// Transparent pixels pass through unchanged.
 pub fn dither_image_rgba(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     params: &DitherParams<'_>,
     mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
@@ -1438,7 +1440,9 @@ pub fn dither_image_rgba(
     let labs: &[OKLab] = if let Some(labs) = precomputed_labs {
         labs
     } else {
-        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
+        owned_labs =
+            crate::simd::batch_oklab_with_transform_and_stop(pixels, palette.transform(), stop)
+                .at()?;
         &owned_labs
     };
 
@@ -1472,7 +1476,7 @@ pub fn dither_image_rgba(
 #[archmage::attune(_*_t)]
 fn dither_image_rgba_rows_tier(
     token: Token,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     indices: &mut [u8],
     params: &DitherParams<'_>,
@@ -1710,7 +1714,7 @@ fn dither_image_rgba_rows_tier(
 /// Alpha-aware serpentine dithering: error diffusion includes alpha channel.
 /// Used when the palette has per-entry alpha values (PNG, WebP, JXL, Generic).
 pub fn dither_image_rgba_alpha(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     params: &DitherParams<'_>,
     mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
@@ -1767,7 +1771,9 @@ pub fn dither_image_rgba_alpha(
     let labs: &[OKLab] = if let Some(labs) = precomputed_labs {
         labs
     } else {
-        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
+        owned_labs =
+            crate::simd::batch_oklab_with_transform_and_stop(pixels, palette.transform(), stop)
+                .at()?;
         &owned_labs
     };
 
@@ -1803,7 +1809,7 @@ pub fn dither_image_rgba_alpha(
 #[archmage::attune(_*_t)]
 fn dither_image_rgba_alpha_rows_tier(
     token: Token,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     pal_alpha: &crate::simd::PaletteSimdAlpha,
     indices: &mut [u8],
@@ -2106,7 +2112,7 @@ fn dither_image_rgba_alpha_rows_tier(
 /// FS kernel (7/16, 3/16, 5/16, 1/16) in OKLab space using a full-image buffer
 /// for maximum quality.
 fn dither_image_ordered(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     params: &DitherParams<'_>,
     adaptive: bool,
     mpe_acc: Option<&mut MpeAccumulator>,
@@ -2146,7 +2152,7 @@ fn dither_ordered_fast_rows<
     const RUN_BIAS: bool,
 >(
     token: T,
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     labs: &[OKLab],
     weights: &[f32],
     palette: &Palette,
@@ -2301,7 +2307,7 @@ fn dither_ordered_fast_rows<
 #[archmage::attune(_*_t)]
 fn dither_image_ordered_rows_tier(
     token: Token,
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     indices: &mut [u8],
     params: &DitherParams<'_>,
     run_bias: f32,
@@ -2394,7 +2400,11 @@ fn dither_image_ordered_rows_tier(
     if let Some(labs) = precomputed_labs {
         load_oklab_row(labs, 0, &mut cur_row);
     } else {
-        crate::simd::batch_srgb_to_oklab_fast(&pixels[..width], &mut cur_row);
+        crate::simd::batch_oklab_with_transform_slice(
+            &pixels[..width],
+            palette.transform(),
+            &mut cur_row,
+        );
     }
 
     let mut poll = RowPoll::new(width, stop);
@@ -2406,8 +2416,9 @@ fn dither_image_ordered_rows_tier(
             if let Some(labs) = precomputed_labs {
                 load_oklab_row(labs, next_row_start, &mut next_row);
             } else {
-                crate::simd::batch_srgb_to_oklab_fast(
+                crate::simd::batch_oklab_with_transform_slice(
                     &pixels[next_row_start..next_row_start + width],
+                    palette.transform(),
                     &mut next_row,
                 );
             }
@@ -2423,8 +2434,10 @@ fn dither_image_ordered_rows_tier(
             let p = pixels[idx];
             let current = if !adaptive {
                 const MAX_IN_ERR_SQ: f32 = 0.0025;
-                let orig =
-                    precomputed_labs.map_or_else(|| srgb_to_oklab(p.r, p.g, p.b), |labs| labs[idx]);
+                let orig = precomputed_labs.map_or_else(
+                    || palette.transform().rgb8_to_oklab(p.r, p.g, p.b),
+                    |labs| labs[idx],
+                );
                 let mut in_l = cur_row[x][0] - orig.l;
                 let mut in_a = cur_row[x][1] - orig.a;
                 let mut in_b = cur_row[x][2] - orig.b;
@@ -2494,8 +2507,10 @@ fn dither_image_ordered_rows_tier(
             let chosen_lab = entries[chosen as usize];
 
             if let Some(acc) = mpe_acc.as_deref_mut() {
-                let orig_lab =
-                    precomputed_labs.map_or_else(|| srgb_to_oklab(p.r, p.g, p.b), |labs| labs[idx]);
+                let orig_lab = precomputed_labs.map_or_else(
+                    || palette.transform().rgb8_to_oklab(p.r, p.g, p.b),
+                    |labs| labs[idx],
+                );
                 acc.accumulate_xy(x, y, orig_lab, chosen_lab, weights[idx]);
             }
 
@@ -2533,7 +2548,7 @@ fn dither_image_ordered_rows_tier(
 
 /// Fast OKLab Floyd-Steinberg dithering for RGBA images (binary transparency).
 fn dither_image_rgba_ordered(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     params: &DitherParams<'_>,
     adaptive: bool,
     mpe_acc: Option<&mut MpeAccumulator>,
@@ -2566,7 +2581,7 @@ fn dither_image_rgba_ordered(
 #[archmage::attune(_*_t)]
 fn dither_image_rgba_ordered_rows_tier(
     token: Token,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     indices: &mut [u8],
     params: &DitherParams<'_>,
     transparent_index: Option<u8>,
@@ -2597,7 +2612,11 @@ fn dither_image_rgba_ordered_rows_tier(
     if let Some(labs) = precomputed_labs {
         load_oklab_row(labs, 0, &mut cur_row);
     } else {
-        crate::simd::batch_srgb_rgba_to_oklab(&pixels[..width], &mut cur_row);
+        crate::simd::batch_oklab_with_transform_slice(
+            &pixels[..width],
+            palette.transform(),
+            &mut cur_row,
+        );
     }
 
     let mut poll = RowPoll::new(width, stop);
@@ -2609,8 +2628,9 @@ fn dither_image_rgba_ordered_rows_tier(
             if let Some(labs) = precomputed_labs {
                 load_oklab_row(labs, next_row_start, &mut next_row);
             } else {
-                crate::simd::batch_srgb_rgba_to_oklab(
+                crate::simd::batch_oklab_with_transform_slice(
                     &pixels[next_row_start..next_row_start + width],
+                    palette.transform(),
                     &mut next_row,
                 );
             }
@@ -2684,8 +2704,10 @@ fn dither_image_rgba_ordered_rows_tier(
             let chosen_lab = entries[chosen as usize];
 
             if let Some(acc) = mpe_acc.as_deref_mut() {
-                let orig_lab =
-                    precomputed_labs.map_or_else(|| srgb_to_oklab(p.r, p.g, p.b), |labs| labs[idx]);
+                let orig_lab = precomputed_labs.map_or_else(
+                    || palette.transform().rgb8_to_oklab(p.r, p.g, p.b),
+                    |labs| labs[idx],
+                );
                 acc.accumulate_xy(x, y, orig_lab, chosen_lab, weights[idx]);
             }
 
@@ -2723,7 +2745,7 @@ fn dither_image_rgba_ordered_rows_tier(
 
 /// Fast OKLab Floyd-Steinberg dithering for RGBA with full alpha quantization.
 fn dither_image_rgba_alpha_ordered(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     params: &DitherParams<'_>,
     adaptive: bool,
     mpe_acc: Option<&mut MpeAccumulator>,
@@ -2737,7 +2759,12 @@ fn dither_image_rgba_alpha_ordered(
     let labs: &[OKLab] = if let Some(labs) = params.precomputed_labs {
         labs
     } else {
-        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
+        owned_labs = crate::simd::batch_oklab_with_transform_and_stop(
+            pixels,
+            params.palette.transform(),
+            stop,
+        )
+        .at()?;
         &owned_labs
     };
 
@@ -2768,7 +2795,7 @@ fn dither_image_rgba_alpha_ordered(
 #[archmage::attune(_*_t)]
 fn dither_image_rgba_alpha_ordered_rows_tier(
     token: Token,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     pal_alpha: &crate::simd::PaletteSimdAlpha,
     indices: &mut [u8],
@@ -2936,7 +2963,7 @@ fn dither_image_rgba_alpha_ordered_rows_tier(
 /// edge-aware dither map. No error propagation — each pixel is independent,
 /// so the result is fully deterministic per position.
 fn dither_image_blue_noise(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     params: &DitherParams<'_>,
     mut mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
@@ -2958,7 +2985,9 @@ fn dither_image_blue_noise(
     let labs = if let Some(labs) = precomputed_labs {
         labs
     } else {
-        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
+        owned_labs =
+            crate::simd::batch_oklab_with_transform_and_stop(pixels, palette.transform(), stop)
+                .at()?;
         &owned_labs
     };
     let dither_map = compute_dither_map(labs, width, height, stop).at()?;
@@ -2977,8 +3006,7 @@ fn dither_image_blue_noise(
             RowPoll::check_step(x, stop)?;
             let idx = y * width + x;
             let p = pixels[idx];
-            let orig_lab =
-                precomputed_labs.map_or_else(|| srgb_to_oklab(p.r, p.g, p.b), |labs| labs[idx]);
+            let orig_lab = labs[idx];
 
             // Blue noise threshold modulated by edge-aware map
             let t = blue_noise::threshold(x, y) * dither_map[idx];
@@ -3031,7 +3059,7 @@ fn dither_image_blue_noise(
 /// Blue noise dithering for RGBA images with binary transparency.
 /// Transparent pixels (alpha == 0) map to transparent_idx.
 fn dither_image_rgba_blue_noise(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     params: &DitherParams<'_>,
     mut mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
@@ -3054,7 +3082,9 @@ fn dither_image_rgba_blue_noise(
     let labs = if let Some(labs) = precomputed_labs {
         labs
     } else {
-        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
+        owned_labs =
+            crate::simd::batch_oklab_with_transform_and_stop(pixels, palette.transform(), stop)
+                .at()?;
         &owned_labs
     };
     let dither_map = compute_dither_map(labs, width, height, stop).at()?;
@@ -3079,8 +3109,7 @@ fn dither_image_rgba_blue_noise(
             }
 
             let p = pixels[idx];
-            let orig_lab =
-                precomputed_labs.map_or_else(|| srgb_to_oklab(p.r, p.g, p.b), |labs| labs[idx]);
+            let orig_lab = labs[idx];
             let t = blue_noise::threshold(x, y) * dither_map[idx];
 
             let noisy = OKLab::new(
@@ -3132,7 +3161,7 @@ fn dither_image_rgba_blue_noise(
 /// Blue noise dithering for RGBA images with full alpha channel.
 /// Applies noise to alpha as well (for palettes with per-entry alpha).
 fn dither_image_rgba_alpha_blue_noise(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     params: &DitherParams<'_>,
     mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
@@ -3145,7 +3174,12 @@ fn dither_image_rgba_alpha_blue_noise(
     let labs: &[OKLab] = if let Some(labs) = params.precomputed_labs {
         labs
     } else {
-        owned_labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
+        owned_labs = crate::simd::batch_oklab_with_transform_and_stop(
+            pixels,
+            params.palette.transform(),
+            stop,
+        )
+        .at()?;
         &owned_labs
     };
 
@@ -3175,7 +3209,7 @@ fn dither_image_rgba_alpha_blue_noise(
 #[archmage::attune(_*_t)]
 fn dither_image_rgba_alpha_blue_noise_rows_tier(
     token: Token,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     pal_alpha: &crate::simd::PaletteSimdAlpha,
     indices: &mut [u8],
@@ -3298,7 +3332,7 @@ fn dither_image_rgba_alpha_blue_noise_rows_tier(
 /// back to `palette.nearest` once and caches the resolved index in the table,
 /// keeping output bit-identical to [`simple_remap`] at ~150× the throughput.
 pub(crate) fn exact_remap_rgb(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     palette: &Palette,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
@@ -3340,7 +3374,7 @@ pub(crate) fn exact_remap_rgb(
                 break vals[slot];
             }
             if entry == EMPTY {
-                let resolved = palette.nearest(srgb_to_oklab(p.r, p.g, p.b));
+                let resolved = palette.nearest(palette.transform().rgb8_to_oklab(p.r, p.g, p.b));
                 keys[slot] = key;
                 vals[slot] = resolved;
                 break resolved;
@@ -3359,7 +3393,7 @@ pub(crate) fn exact_remap_rgb(
 /// When `full_alpha` is true, keys include alpha (`(r,g,b,a)`); otherwise
 /// keys are RGB-only and alpha == 0 maps directly to `transparent_idx`.
 pub(crate) fn exact_remap_rgba(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     palette: &Palette,
     transparent_idx: u8,
     full_alpha: bool,
@@ -3409,8 +3443,10 @@ pub(crate) fn exact_remap_rgba(
                     break vals[slot];
                 }
                 if entry == 0 {
-                    let resolved = palette
-                        .nearest_with_alpha(srgb_to_oklab(p.r, p.g, p.b), p.a as f32 / 255.0);
+                    let resolved = palette.nearest_with_alpha(
+                        palette.transform().rgb8_to_oklab(p.r, p.g, p.b),
+                        p.a as f32 / 255.0,
+                    );
                     keys[slot] = key;
                     vals[slot] = resolved;
                     break resolved;
@@ -3458,7 +3494,8 @@ pub(crate) fn exact_remap_rgba(
                     break vals[slot];
                 }
                 if entry == u32::MAX {
-                    let resolved = palette.nearest(srgb_to_oklab(p.r, p.g, p.b));
+                    let resolved =
+                        palette.nearest(palette.transform().rgb8_to_oklab(p.r, p.g, p.b));
                     keys[slot] = key;
                     vals[slot] = resolved;
                     break resolved;
@@ -3476,7 +3513,7 @@ pub(crate) fn exact_remap_rgba(
 #[archmage::attune(_*_t)]
 fn simple_remap_rgba_alpha_tier(
     token: Token,
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     pal_alpha: &crate::simd::PaletteSimdAlpha,
     transparent_idx: u8,
@@ -3508,12 +3545,13 @@ fn simple_remap_rgba_alpha_tier(
 
 /// Simple nearest-color remap for alpha-aware palettes.
 pub(crate) fn simple_remap_rgba_alpha(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     palette: &Palette,
     transparent_idx: u8,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
-    let labs = crate::simd::batch_oklab_with_stop(pixels, stop).at()?;
+    let labs =
+        crate::simd::batch_oklab_with_transform_and_stop(pixels, palette.transform(), stop).at()?;
     let pal_alpha = crate::simd::PaletteSimdAlpha::from_palette(palette);
     archmage::attuned!(
         simple_remap_rgba_alpha_tier(pixels, &labs, &pal_alpha, transparent_idx, stop),
@@ -3524,15 +3562,16 @@ pub(crate) fn simple_remap_rgba_alpha(
 
 /// Simple nearest-color remap without dithering.
 pub(crate) fn simple_remap(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     palette: &Palette,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
     if palette.has_nn_cache() {
         map_indices(pixels, stop, |p| palette.nearest_cached(p.r, p.g, p.b)).at()
     } else {
+        let transform = palette.transform();
         map_indices(pixels, stop, |p| {
-            let lab = srgb_to_oklab(p.r, p.g, p.b);
+            let lab = transform.rgb8_to_oklab(p.r, p.g, p.b);
             palette.nearest(lab)
         })
         .at()
@@ -3540,16 +3579,17 @@ pub(crate) fn simple_remap(
 }
 
 pub(crate) fn simple_remap_rgba(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     palette: &Palette,
     transparent_idx: u8,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
+    let transform = palette.transform();
     map_indices(pixels, stop, |p| {
         if p.a == 0 {
             transparent_idx
         } else {
-            let lab = srgb_to_oklab(p.r, p.g, p.b);
+            let lab = transform.rgb8_to_oklab(p.r, p.g, p.b);
             palette.nearest(lab)
         }
     })
@@ -3565,6 +3605,7 @@ fn measure_remap<P>(
     rgb: impl Fn(&P) -> Option<[u8; 3]>,
 ) -> crate::Result<()> {
     let colors = params.palette.entries_oklab();
+    let transform = params.palette.transform();
     let may_stop = stop.may_stop();
     for (batch, indices) in indices.chunks(POLL_PIXELS).enumerate() {
         if may_stop {
@@ -3575,7 +3616,7 @@ fn measure_remap<P>(
             if let Some([r, g, b]) = rgb(pixel) {
                 let original = params
                     .precomputed_labs
-                    .map_or_else(|| srgb_to_oklab(r, g, b), |labs| labs[i]);
+                    .map_or_else(|| transform.rgb8_to_oklab(r, g, b), |labs| labs[i]);
                 acc.accumulate(i, original, colors[idx as usize], params.weights[i]);
             }
         }
@@ -3602,6 +3643,7 @@ fn map_indices<P>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oklab::srgb_to_oklab;
     use core::sync::atomic::{AtomicUsize, Ordering};
     struct Timeout(AtomicUsize);
     impl enough::Stop for Timeout {
@@ -3621,7 +3663,7 @@ mod tests {
         let rgb = make_gradient(len);
         let rgba: Vec<_> = rgb
             .iter()
-            .map(|p| rgb::RGBA::new(p.r, p.g, p.b, 255))
+            .map(|p| crate::packed::Rgba8::new(p.r, p.g, p.b, 255))
             .collect();
         let labs: Vec<_> = rgb.iter().map(|p| srgb_to_oklab(p.r, p.g, p.b)).collect();
         let palette = make_test_palette();
@@ -3707,11 +3749,11 @@ mod tests {
         }
     }
 
-    fn make_gradient(width: usize) -> Vec<rgb::RGB<u8>> {
+    fn make_gradient(width: usize) -> Vec<crate::packed::Rgb8> {
         (0..width)
             .map(|x| {
                 let v = (x * 255 / width.max(1)) as u8;
-                rgb::RGB { r: v, g: v, b: v }
+                crate::packed::Rgb8 { r: v, g: v, b: v }
             })
             .collect()
     }
@@ -3733,10 +3775,13 @@ mod tests {
             false,
             crate::palette::PaletteSortStrategy::Luminance,
         );
-        let rgb = [rgb::RGB::new(0, 0, 0), rgb::RGB::new(104, 104, 104)];
+        let rgb = [
+            crate::packed::Rgb8::new(0, 0, 0),
+            crate::packed::Rgb8::new(104, 104, 104),
+        ];
         let rgba = [
-            rgb::RGBA::new(0, 0, 0, 255),
-            rgb::RGBA::new(104, 104, 104, 255),
+            crate::packed::Rgba8::new(0, 0, 0, 255),
+            crate::packed::Rgba8::new(104, 104, 104, 255),
         ];
         let params = DitherParams {
             width: 2,
@@ -3793,7 +3838,7 @@ mod tests {
         for y in 0..height {
             for x in 0..width {
                 let v = ((x + y) * 255 / (width + height)) as u8;
-                pixels.push(rgb::RGB { r: v, g: v, b: v });
+                pixels.push(crate::packed::Rgb8 { r: v, g: v, b: v });
             }
         }
         let weights = vec![0.5; width * height];
@@ -3824,7 +3869,7 @@ mod tests {
         for y in 0..height {
             for x in 0..width {
                 let v = ((x + y) * 255 / (width + height)) as u8;
-                pixels.push(rgb::RGB { r: v, g: v, b: v });
+                pixels.push(crate::packed::Rgb8 { r: v, g: v, b: v });
             }
         }
         let weights = vec![0.5; width * height];

@@ -26,6 +26,16 @@ fn cancelled_at(reason: enough::StopReason) -> At<QuantizeError> {
 #[derive(Debug, Clone, Error)]
 #[non_exhaustive]
 pub enum QuantizeError {
+    /// The view does not use a supported SDR RGB8 or straight RGBA8 format,
+    /// its color space requires the `color-spaces` feature, or it does not
+    /// match the palette's color space.
+    #[error(
+        "expected matching SDR RGB8 or straight RGBA8 views without HDR metadata (non-sRGB requires the `color-spaces` feature)"
+    )]
+    UnsupportedPixelFormat,
+    /// Could not allocate a tight copy of a strided view.
+    #[error("unable to allocate packed pixel storage")]
+    PackingFailed,
     /// Image dimensions cannot be zero.
     #[error("image dimensions cannot be zero")]
     ZeroDimension,
@@ -119,9 +129,7 @@ pub enum QuantizeError {
         palette_len: usize,
     },
 
-    /// The quantize was cancelled via the cooperative [`enough::Stop`] token
-    /// passed to [`quantize_with_stop`](crate::quantize_with_stop) /
-    /// [`quantize_rgba_with_stop`](crate::quantize_rgba_with_stop).
+    /// The supplied pulse or stop token cancelled the operation.
     #[error("quantize cancelled: {0:?}")]
     Cancelled(enough::StopReason),
 }

@@ -19,7 +19,7 @@ const CANCEL_STRIDE: usize = 8192;
 type AlphaHistogram = (Vec<(OKLabA, f32)>, bool);
 
 /// Exact-palette probe result: opaque-color entries plus the transparent flag.
-pub(crate) type RgbaExactPalette = (Vec<rgb::RGBA<u8>>, bool);
+pub(crate) type RgbaExactPalette = (Vec<crate::packed::Rgba8>, bool);
 
 /// A histogram entry: accumulated color, weight, and count for a quantized bucket.
 #[derive(Debug, Clone)]
@@ -72,7 +72,7 @@ fn quantize_key(lab: OKLab, bits: u32) -> u32 {
 /// For images with many duplicate colors (unique < total/4), deduplicates pixels
 /// first to reduce the number of sRGB→OKLab conversions.
 #[allow(dead_code)] // reachable via the feature-gated `_dev` module
-pub fn build_histogram(pixels: &[rgb::RGB<u8>], weights: &[f32]) -> Vec<(OKLab, f32)> {
+pub fn build_histogram(pixels: &[crate::packed::Rgb8], weights: &[f32]) -> Vec<(OKLab, f32)> {
     build_histogram_with_stop(pixels, weights, &enough::Unstoppable)
         .expect("Unstoppable::check never fails")
 }
@@ -81,7 +81,7 @@ pub fn build_histogram(pixels: &[rgb::RGB<u8>], weights: &[f32]) -> Vec<(OKLab, 
 /// `CANCEL_STRIDE` pixels inside the aggregation loops; a stopped build is
 /// discarded rather than returned partially accumulated.
 pub fn build_histogram_with_stop(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     weights: &[f32],
     stop: &dyn enough::Stop,
 ) -> Result<Vec<(OKLab, f32)>> {
@@ -160,7 +160,7 @@ pub fn build_histogram_from_labs_with_stop(
 
 /// Attempt RGB pixel deduplication. Returns Some if unique < total/4.
 fn build_histogram_dedup_rgb(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     weights: &[f32],
     stop: &dyn enough::Stop,
 ) -> Result<Option<Vec<(OKLab, f32)>>> {
@@ -201,9 +201,9 @@ fn build_histogram_dedup_rgb(
     }
 
     // Convert only unique colors to OKLab via SIMD batch
-    let unique_pixels: Vec<rgb::RGB<u8>> = weight_map
+    let unique_pixels: Vec<crate::packed::Rgb8> = weight_map
         .keys()
-        .map(|&k| rgb::RGB {
+        .map(|&k| crate::packed::Rgb8 {
             r: (k >> 16) as u8,
             g: (k >> 8) as u8,
             b: k as u8,
@@ -486,7 +486,7 @@ pub(crate) fn build_hist_at_depth(
 /// Fully transparent pixels (alpha == 0) are skipped.
 #[allow(dead_code)] // reachable via the feature-gated `_dev` module
 pub fn build_histogram_rgba(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     weights: &[f32],
 ) -> (Vec<(OKLab, f32)>, bool) {
     build_histogram_rgba_with_stop(pixels, weights, &enough::Unstoppable)
@@ -496,7 +496,7 @@ pub fn build_histogram_rgba(
 /// [`build_histogram_rgba`] with a [`stop`](enough::Stop) token. See
 /// [`build_histogram_with_stop`].
 pub fn build_histogram_rgba_with_stop(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     weights: &[f32],
     stop: &dyn enough::Stop,
 ) -> Result<(Vec<(OKLab, f32)>, bool)> {
@@ -505,7 +505,7 @@ pub fn build_histogram_rgba_with_stop(
     let mut has_transparent = false;
 
     // Collect opaque pixels and their weights
-    let mut opaque_pixels: Vec<rgb::RGB<u8>> = Vec::with_capacity(pixels.len());
+    let mut opaque_pixels: Vec<crate::packed::Rgb8> = Vec::with_capacity(pixels.len());
     let mut opaque_weights: Vec<f32> = Vec::with_capacity(pixels.len());
 
     for (chunk, weight_chunk) in pixels
@@ -518,7 +518,7 @@ pub fn build_histogram_rgba_with_stop(
                 has_transparent = true;
                 continue;
             }
-            opaque_pixels.push(rgb::RGB {
+            opaque_pixels.push(crate::packed::Rgb8 {
                 r: pixel.r,
                 g: pixel.g,
                 b: pixel.b,
@@ -535,7 +535,7 @@ pub fn build_histogram_rgba_with_stop(
 /// Build a weighted color histogram from RGBA pixels and pre-computed OKLab values.
 /// Fully transparent pixels (alpha == 0) are skipped.
 pub(crate) fn build_histogram_rgba_from_labs_with_stop(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     weights: &[f32],
     stop: &dyn enough::Stop,
@@ -683,7 +683,7 @@ impl FlatAlphaHist {
 /// Build a weighted histogram from RGBA pixels and pre-computed OKLab values
 /// with alpha as a quantizable dimension.
 pub(crate) fn build_histogram_alpha_from_labs(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
     weights: &[f32],
     stop: &dyn enough::Stop,
@@ -743,10 +743,10 @@ struct AlphaHistEntry {
 /// Uses early exit with a stack-allocated open-addressed table (zero heap
 /// allocations on the common >max_colors rejection path).
 pub(crate) fn detect_exact_palette(
-    pixels: &[rgb::RGB<u8>],
+    pixels: &[crate::packed::Rgb8],
     max_colors: usize,
     stop: &dyn enough::Stop,
-) -> Result<Option<Vec<rgb::RGB<u8>>>> {
+) -> Result<Option<Vec<crate::packed::Rgb8>>> {
     // 1024-slot open-addressed table (4 KB, L1d-resident); max_colors <= 256
     // so load factor never exceeds 25%. 24-bit RGB keys never equal u32::MAX.
     const TABLE_BITS: u32 = 10;
@@ -792,7 +792,7 @@ pub(crate) fn detect_exact_palette(
     Ok(Some(
         slice
             .iter()
-            .map(|&k| rgb::RGB {
+            .map(|&k| crate::packed::Rgb8 {
                 r: (k >> 16) as u8,
                 g: (k >> 8) as u8,
                 b: k as u8,
@@ -804,7 +804,7 @@ pub(crate) fn detect_exact_palette(
 /// Detect if an RGBA image uses at most `max_colors` unique colors (including alpha).
 /// Returns the exact palette and whether any fully-transparent pixels exist.
 pub(crate) fn detect_exact_palette_rgba(
-    pixels: &[rgb::RGBA<u8>],
+    pixels: &[crate::packed::Rgba8],
     max_colors: usize,
     stop: &dyn enough::Stop,
 ) -> Result<Option<RgbaExactPalette>> {
@@ -861,7 +861,7 @@ pub(crate) fn detect_exact_palette_rgba(
     slice.sort_unstable();
     let colors = slice
         .iter()
-        .map(|&k| rgb::RGBA {
+        .map(|&k| crate::packed::Rgba8 {
             r: (k >> 24) as u8,
             g: (k >> 16) as u8,
             b: (k >> 8) as u8,
@@ -879,7 +879,7 @@ mod tests {
     #[test]
     fn single_color_one_bucket() {
         let pixels = vec![
-            rgb::RGB {
+            crate::packed::Rgb8 {
                 r: 128,
                 g: 128,
                 b: 128
@@ -895,7 +895,7 @@ mod tests {
     #[test]
     fn weights_accumulate() {
         let pixels = vec![
-            rgb::RGB {
+            crate::packed::Rgb8 {
                 r: 128,
                 g: 128,
                 b: 128
@@ -911,8 +911,8 @@ mod tests {
     #[test]
     fn distinct_colors_separate_buckets() {
         let pixels = vec![
-            rgb::RGB { r: 0, g: 0, b: 0 },
-            rgb::RGB {
+            crate::packed::Rgb8 { r: 0, g: 0, b: 0 },
+            crate::packed::Rgb8 {
                 r: 255,
                 g: 255,
                 b: 255,
@@ -926,13 +926,13 @@ mod tests {
     #[test]
     fn rgba_skips_transparent() {
         let pixels = vec![
-            rgb::RGBA {
+            crate::packed::Rgba8 {
                 r: 128,
                 g: 128,
                 b: 128,
                 a: 255,
             },
-            rgb::RGBA {
+            crate::packed::Rgba8 {
                 r: 0,
                 g: 0,
                 b: 0,
@@ -950,7 +950,7 @@ mod tests {
         // Many pixels of the same color — centroid should be close to the input
         let lab = srgb_to_oklab(100, 150, 200);
         let pixels = vec![
-            rgb::RGB {
+            crate::packed::Rgb8 {
                 r: 100,
                 g: 150,
                 b: 200
