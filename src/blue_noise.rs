@@ -264,6 +264,13 @@ pub(crate) const BLUE_NOISE_64: [u8; 4096] = [
 
 pub(crate) const BLUE_NOISE_SIZE: usize = 64;
 
+/// Fixed-point phase step along X for Interleaved Gradient Noise (`round(0.06711056 * 2^32)`).
+pub(crate) const IGN_KX: u32 = 288_237_660;
+/// Fixed-point phase step along Y for Interleaved Gradient Noise (`round(0.00583715 * 2^32)`).
+pub(crate) const IGN_KY: u32 = 25_070_368;
+/// Fixed-point outer multiplier for Interleaved Gradient Noise (`round(52.9829189 * 2^32)`).
+const IGN_M: u64 = 227_559_903_922;
+
 /// Look up the blue noise threshold at pixel position (x, y).
 ///
 /// Returns a value in [-0.5, 0.5] suitable for ordered dithering.
@@ -272,6 +279,27 @@ pub(crate) const BLUE_NOISE_SIZE: usize = 64;
 pub(crate) fn threshold(x: usize, y: usize) -> f32 {
     let idx = (y % BLUE_NOISE_SIZE) * BLUE_NOISE_SIZE + (x % BLUE_NOISE_SIZE);
     BLUE_NOISE_64[idx] as f32 / 255.0 - 0.5
+}
+
+/// Exact fixed-point Interleaved Gradient Noise threshold in `[-0.5, 0.5)` from a precomputed phase.
+#[inline(always)]
+pub(crate) fn ign_from_phase(u: u32) -> f32 {
+    let r = (u as u64).wrapping_mul(IGN_M);
+    ((r >> 40) as u32) as f32 * (1.0 / 16_777_216.0) - 0.5
+}
+
+/// Position-deterministic Interleaved Gradient Noise threshold in `[-0.5, 0.5)`.
+///
+/// Equivalent to `fract(52.9829189 * fract(0.06711056 * x + 0.00583715 * y)) - 0.5`
+/// with zero `libm` dependency, zero LUT memory, full 24-bit precision across
+/// arbitrary coordinates, and bit-identical output on all architectures.
+#[cfg(test)]
+#[inline(always)]
+pub(crate) fn ign_threshold(x: usize, y: usize) -> f32 {
+    let u = (x as u32)
+        .wrapping_mul(IGN_KX)
+        .wrapping_add((y as u32).wrapping_mul(IGN_KY));
+    ign_from_phase(u)
 }
 
 #[cfg(test)]
@@ -315,5 +343,53 @@ mod tests {
             assert_eq!(threshold(i, 0), threshold(i + BLUE_NOISE_SIZE, 0));
             assert_eq!(threshold(0, i), threshold(0, i + BLUE_NOISE_SIZE));
         }
+    }
+
+    #[test]
+    fn ign_range_uniformity_and_determinism() {
+        let mut sum = 0.0f64;
+        let mut sum_sq = 0.0f64;
+        let n = 128 * 128;
+        for y in 0..128usize {
+            let mut u = (y as u32).wrapping_mul(IGN_KY);
+            for x in 0..128usize {
+                let t = ign_threshold(x, y);
+                assert_eq!(t.to_bits(), ign_from_phase(u).to_bits());
+                assert!(
+                    (-0.5..0.5).contains(&t),
+                    "ign_threshold({x},{y}) = {t} out of [-0.5, 0.5)"
+                );
+                sum += t as f64;
+                sum_sq += (t as f64) * (t as f64);
+                u = u.wrapping_add(IGN_KX);
+            }
+        }
+        let mean = sum / n as f64;
+        let std = (sum_sq / n as f64 - mean * mean).sqrt();
+        assert!(mean.abs() < 0.01, "IGN mean {mean:.5} too far from 0");
+        // Uniform on [-0.5, 0.5) has std = 1/sqrt(12) ≈ 0.28868
+        assert!(
+            (std - 0.28868).abs() < 0.01,
+            "IGN std {std:.5} too far from 0.28868"
+        );
+    }
+
+    #[test]
+    fn ign_large_coordinates_stay_uniform() {
+        let mut sum = 0.0f64;
+        let mut sum_sq = 0.0f64;
+        let n = 64 * 64;
+        for dy in 0..64usize {
+            for dx in 0..64usize {
+                let t = ign_threshold(10_000 + dx, 10_000 + dy);
+                assert!((-0.5..0.5).contains(&t));
+                sum += t as f64;
+                sum_sq += (t as f64) * (t as f64);
+            }
+        }
+        let mean = sum / n as f64;
+        let std = (sum_sq / n as f64 - mean * mean).sqrt();
+        assert!(mean.abs() < 0.02, "large-coord IGN mean {mean:.5}");
+        assert!((std - 0.28868).abs() < 0.02, "large-coord IGN std {std:.5}");
     }
 }

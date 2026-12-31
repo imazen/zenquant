@@ -29,6 +29,8 @@ impl Sink for Observer {
                 dither::DitherMode::Linear => "Linear",
                 dither::DitherMode::Ordered => "Ordered",
                 dither::DitherMode::FloydSteinberg => "FloydSteinberg",
+                dither::DitherMode::OrderedIgn => "OrderedIgn",
+                dither::DitherMode::FloydSteinbergIgn => "FloydSteinbergIgn",
             },
             match p.run_priority {
                 remap::RunPriority::Quality => "Quality",
@@ -56,7 +58,9 @@ fn modes(c: QuantizeConfig, d: usize) -> QuantizeConfig {
         2 => c._with_sierra_lite_dither(),
         3 => c._with_blue_noise_dither(),
         4 => c._with_linear_dither(),
-        _ => c._with_ordered_dither(),
+        5 => c._with_ordered_dither(),
+        6 => c.with_dither(crate::Dither::OrderedIgn),
+        _ => c.with_dither(crate::Dither::FloydSteinbergIgn),
     }
 }
 #[test]
@@ -76,7 +80,7 @@ fn report_observes_actual_kernel_parameters_across_full_dispatch_grid() {
         OutputFormat::WebpLossless,
     ] {
         for q in [Quality::Fast, Quality::Balanced, Quality::Best] {
-            for d in 0..6 {
+            for d in 0..8 {
                 for target in [None, Some(95.), Some(85.), Some(75.), Some(65.), Some(60.)] {
                     let mut c = modes(QuantizeConfig::new(f).with_quality(q).with_max_colors(4), d);
                     if let Some(t) = target {

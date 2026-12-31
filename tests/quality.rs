@@ -1209,3 +1209,203 @@ fn blue_noise_unaffected_by_temporal_clamping() {
         "blue noise should produce identical indices regardless of prev_indices"
     );
 }
+
+#[test]
+fn ordered_ign_dither_behavior_and_temporal_determinism() {
+    let (width, height) = (32, 32);
+    let pixels = gradient_image(width, height);
+    let rgba_bin: Vec<rgb::RGBA<u8>> = pixels
+        .iter()
+        .enumerate()
+        .map(|(i, p)| rgb::RGBA::new(p.r, p.g, p.b, if i % 13 == 0 { 0 } else { 255 }))
+        .collect();
+    let rgba_full: Vec<rgb::RGBA<u8>> = pixels
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let a = if i % 17 == 0 {
+                0
+            } else if i % 4 == 0 {
+                128
+            } else {
+                255
+            };
+            rgb::RGBA::new(p.r, p.g, p.b, a)
+        })
+        .collect();
+
+    let cfg_ign = QuantizeConfig::new(OutputFormat::Png)
+        .with_max_colors(16)
+        .with_dither(zenquant::Dither::OrderedIgn)
+        .with_compute_quality_metric(true);
+    let cfg_none = QuantizeConfig::new(OutputFormat::Png)
+        .with_max_colors(16)
+        .with_dither(zenquant::Dither::None);
+
+    let r1 = zenquant::quantize(&pixels, width, height, &cfg_ign).unwrap();
+    let r2 = zenquant::quantize(&pixels, width, height, &cfg_ign).unwrap();
+    let r_none = zenquant::quantize(&pixels, width, height, &cfg_none).unwrap();
+
+    assert_eq!(
+        r1.indices(),
+        r2.indices(),
+        "OrderedIgn must be deterministic"
+    );
+    assert_ne!(
+        r1.indices(),
+        r_none.indices(),
+        "OrderedIgn should differ from no-dither on a smooth gradient"
+    );
+    assert!(r1.mpe_score().is_some_and(|s| s.is_finite() && s > 0.0));
+
+    // Position-deterministic: remap_with_prev matches remap identically.
+    let prev: Vec<u8> = (0..width * height).map(|i| (i % 16) as u8).collect();
+    let rm1 = r1.remap(&pixels, width, height, &cfg_ign).unwrap();
+    let rm2 = r1
+        .remap_with_prev(&pixels, width, height, &cfg_ign, &prev)
+        .unwrap();
+    assert_eq!(rm1.indices(), rm2.indices());
+
+    // Binary RGBA and full-alpha RGBA with TemporalRemapper lock static regions identically.
+    for (fmt, rgba) in [
+        (OutputFormat::Gif, &rgba_bin),
+        (OutputFormat::Png, &rgba_full),
+    ] {
+        for dither in [zenquant::Dither::OrderedIgn, zenquant::Dither::BlueNoise] {
+            let cfg = QuantizeConfig::new(fmt)
+                .with_max_colors(16)
+                .with_dither(dither);
+            let q = zenquant::quantize_rgba(rgba, width, height, &cfg).unwrap();
+            let mut frame2 = rgba.clone();
+            for y in 0..height {
+                for x in (width / 2)..width {
+                    let i = y * width + x;
+                    frame2[i].r = 255 - frame2[i].r;
+                }
+            }
+            let mut temporal = q.temporal_remapper(&cfg);
+            let t1 = temporal.remap_rgba(rgba, width, height).unwrap();
+            let t2 = temporal.remap_rgba(&frame2, width, height).unwrap();
+            for y in 0..height {
+                for x in 0..(width / 2) {
+                    let i = y * width + x;
+                    assert_eq!(
+                        t1[i], t2[i],
+                        "{dither:?} static half must not shimmer at ({x},{y})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn floyd_steinberg_ign_dither_behavior_and_temporal_locking() {
+    let (width, height) = (32, 32);
+    let pixels = gradient_image(width, height);
+    let rgba_bin: Vec<rgb::RGBA<u8>> = pixels
+        .iter()
+        .enumerate()
+        .map(|(i, p)| rgb::RGBA::new(p.r, p.g, p.b, if i % 13 == 0 { 0 } else { 255 }))
+        .collect();
+    let rgba_full: Vec<rgb::RGBA<u8>> = pixels
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let a = if i % 17 == 0 {
+                0
+            } else if i % 4 == 0 {
+                128
+            } else {
+                255
+            };
+            rgb::RGBA::new(p.r, p.g, p.b, a)
+        })
+        .collect();
+
+    let cfg_fs_ign = QuantizeConfig::new(OutputFormat::Png)
+        .with_optimize_for(zenquant::OptimizeFor::Quality)
+        .with_max_colors(16)
+        .with_dither(zenquant::Dither::FloydSteinbergIgn)
+        .with_compute_quality_metric(true);
+    let cfg_fs = QuantizeConfig::new(OutputFormat::Png)
+        .with_optimize_for(zenquant::OptimizeFor::Quality)
+        .with_max_colors(16);
+    let cfg_none = QuantizeConfig::new(OutputFormat::Png)
+        .with_optimize_for(zenquant::OptimizeFor::Quality)
+        .with_max_colors(16)
+        .with_dither(zenquant::Dither::None);
+
+    let r1 = zenquant::quantize(&pixels, width, height, &cfg_fs_ign).unwrap();
+    let r2 = zenquant::quantize(&pixels, width, height, &cfg_fs_ign).unwrap();
+    let r_fs = zenquant::quantize(&pixels, width, height, &cfg_fs).unwrap();
+    let r_none = zenquant::quantize(&pixels, width, height, &cfg_none).unwrap();
+
+    assert_eq!(
+        r1.indices(),
+        r2.indices(),
+        "FloydSteinbergIgn must be deterministic"
+    );
+    assert_ne!(
+        r1.indices(),
+        r_none.indices(),
+        "FloydSteinbergIgn should differ from no-dither"
+    );
+    assert_ne!(
+        r1.indices(),
+        r_fs.indices(),
+        "FloydSteinbergIgn should perturb weights vs plain FloydSteinberg"
+    );
+    assert!(r1.mpe_score().is_some_and(|s| s.is_finite() && s > 0.0));
+
+    // TemporalRemapper locks unchanged left half across RGB, binary RGBA, and full-alpha RGBA.
+    let mut rgb_frame2 = pixels.clone();
+    for y in 0..height {
+        for x in (width / 2)..width {
+            let i = y * width + x;
+            rgb_frame2[i].r = 255 - rgb_frame2[i].r;
+        }
+    }
+    let mut temporal_rgb = r1.temporal_remapper(&cfg_fs_ign);
+    let tr1 = temporal_rgb.remap(&pixels, width, height).unwrap();
+    let tr2 = temporal_rgb.remap(&rgb_frame2, width, height).unwrap();
+    for y in 0..height {
+        for x in 0..(width / 2) {
+            let i = y * width + x;
+            assert_eq!(
+                tr1[i], tr2[i],
+                "FloydSteinbergIgn RGB static half must stay locked at ({x},{y})"
+            );
+        }
+    }
+
+    for (fmt, rgba) in [
+        (OutputFormat::Gif, &rgba_bin),
+        (OutputFormat::Png, &rgba_full),
+    ] {
+        let cfg = QuantizeConfig::new(fmt)
+            .with_optimize_for(zenquant::OptimizeFor::Quality)
+            .with_max_colors(16)
+            .with_dither(zenquant::Dither::FloydSteinbergIgn);
+        let q = zenquant::quantize_rgba(rgba, width, height, &cfg).unwrap();
+        let mut frame2 = rgba.clone();
+        for y in 0..height {
+            for x in (width / 2)..width {
+                let i = y * width + x;
+                frame2[i].r = 255 - frame2[i].r;
+            }
+        }
+        let mut temporal = q.temporal_remapper(&cfg);
+        let t1 = temporal.remap_rgba(rgba, width, height).unwrap();
+        let t2 = temporal.remap_rgba(&frame2, width, height).unwrap();
+        for y in 0..height {
+            for x in 0..(width / 2) {
+                let i = y * width + x;
+                assert_eq!(
+                    t1[i], t2[i],
+                    "FloydSteinbergIgn RGBA static half must stay locked at ({x},{y})"
+                );
+            }
+        }
+    }
+}

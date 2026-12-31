@@ -6,26 +6,26 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenquant.txt 198 lines (supported surface) | zenquant.features.txt 3 added (features: color-spaces,imgref-interop,joint,rgb-interop,std) | zenquant.internal.txt 245 lines (155 hidden + 272 excluded-feature)
+# files: zenquant.txt 206 lines (supported surface) | zenquant.features.txt 3 added (features: color-spaces,imgref-interop,joint,rgb-interop,std) | zenquant.internal.txt 254 lines (162 hidden + 274 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 2
-#   pub types (struct/enum/trait/alias)        13
+#   pub types (struct/enum/trait/alias)        14
 #   free functions                             20
-#   inherent methods                           46
+#   inherent methods                           47
 #   struct fields                              60
-#   enum variants                              38
+#   enum variants                              43
 #   re-exports                                  5
-#   trait roster entries (type × trait)        57
-#   auto-trait-complete types                   5
+#   trait roster entries (type × trait)        66
+#   auto-trait-complete types                   6
 #   auto-trait exceptions                       5
 #
 # per-module pub lines:
-#   (root)                          150
+#   (root)                          157
 #   error                            34
 
-## items (182 lines)
+## items (189 lines)
 
 pub mod zenquant
 pub use Img
@@ -66,6 +66,12 @@ pub error::QuantizeError::TooManyPixels::max: usize
 pub error::QuantizeError::TooManyPixels::pixels: usize
 pub error::QuantizeError::UnsupportedPixelFormat
 pub error::QuantizeError::ZeroDimension
+#[non_exhaustive] pub enum Dither
+pub Dither::Auto
+pub Dither::BlueNoise
+pub Dither::FloydSteinbergIgn
+pub Dither::None
+pub Dither::OrderedIgn
 #[non_exhaustive] pub enum OptimizeFor
 pub OptimizeFor::Balanced
 pub OptimizeFor::Quality
@@ -142,6 +148,7 @@ pub struct QuantizeConfig
 pub fn QuantizeConfig::new(OutputFormat) -> Self
 pub fn QuantizeConfig::validate_input(&self, usize, usize, usize) -> error::Result<()>
 pub fn QuantizeConfig::with_compute_quality_metric(self, bool) -> Self
+pub fn QuantizeConfig::with_dither(self, Dither) -> Self
 pub fn QuantizeConfig::with_kmeans_sample_cap(self, usize) -> Self
 pub fn QuantizeConfig::with_max_colors(self, u32) -> Self
 pub fn QuantizeConfig::with_max_pixels(self, core::option::Option<usize>) -> Self
@@ -210,9 +217,10 @@ pub fn quantize_with_dispatch(&[rgb::formats::rgb::Rgb<u8>], usize, usize, &Quan
 pub fn quantize_with_stop(&[rgb::formats::rgb::Rgb<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> error::Result<QuantizeResult>
 pub type Result<T> = core::result::Result<T, whereat::at::At<error::QuantizeError>> [also: error]
 
-## trait impls (10 types)
+## trait impls (11 types)
 
 DispatchError: Debug, Display, Error, Forget, Move
+Dither: Clone, Copy, Debug, Default, Eq, Forget, Hash, Move, PartialEq
 EffectiveDispatch: Clone, Debug, Forget, Move
 OptimizeFor: Clone, Copy, Debug, Default, Eq, Forget, Hash, Move, PartialEq
 OutputFormat: Clone, Copy, Debug, Eq, Forget, Hash, Move, PartialEq
@@ -225,7 +233,7 @@ error::QuantizeError: Clone, Debug, Display, Error, Forget, Move
 
 ## auto traits
 
-5 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+6 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 DispatchError: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
 EffectiveDispatch: !Freeze !Send !Unpin !UnwindSafe
 QuantizeResult: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe

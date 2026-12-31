@@ -13,19 +13,19 @@
 #   pub types (struct/enum/trait/alias)        24
 #   pub consts/statics                          3
 #   free functions                             75
-#   inherent methods                           65
+#   inherent methods                           67
 #   struct fields                              56
-#   enum variants                              34
+#   enum variants                              40
 #   re-exports                                  2
-#   trait roster entries (type × trait)        59
+#   trait roster entries (type × trait)        60
 #   auto-trait-complete types                   6
 #   auto-trait exceptions                       5
 #
 # per-module pub lines:
-#   (root)                           29
-#   _dev                             94
-#   _internals                       25
-#   dither                           26
+#   (root)                           31
+#   _dev                             96
+#   _internals                       27
+#   dither                           28
 #   histogram                        15
 #   masking                           6
 #   median_cut                        8
@@ -34,7 +34,7 @@
 #   palette                          27
 #   remap                            14
 
-## items (225 lines)
+## items (233 lines)
 
 pub const fn oklab::OKLab::new(f32, f32, f32) -> Self
 pub const fn oklab::OKLab::with_alpha(self, f32) -> oklab::OKLabA
@@ -45,11 +45,13 @@ pub enum remap::RunPriority [also: _dev::remap, _internals]
 pub fn QuantizeConfig::_with_adaptive_dither(self) -> Self
 pub fn QuantizeConfig::_with_blue_noise_dither(self) -> Self
 pub fn QuantizeConfig::_with_dither_strength(self, f32) -> Self
+pub fn QuantizeConfig::_with_floyd_steinberg_ign_dither(self) -> Self
 pub fn QuantizeConfig::_with_joint_deflate_effort(self, u32) -> Self
 pub fn QuantizeConfig::_with_joint_tolerance(self, f32) -> Self
 pub fn QuantizeConfig::_with_linear_dither(self) -> Self
 pub fn QuantizeConfig::_with_no_dither(self) -> Self
 pub fn QuantizeConfig::_with_ordered_dither(self) -> Self
+pub fn QuantizeConfig::_with_ordered_ign_dither(self) -> Self
 pub fn QuantizeConfig::_with_run_priority_compression(self) -> Self
 pub fn QuantizeConfig::_with_run_priority_quality(self) -> Self
 pub fn QuantizeConfig::_with_sierra_lite_dither(self) -> Self
@@ -174,9 +176,11 @@ pub use RGBA
 pub _dev::dither::DitherMode::Adaptive
 pub _dev::dither::DitherMode::BlueNoise
 pub _dev::dither::DitherMode::FloydSteinberg
+pub _dev::dither::DitherMode::FloydSteinbergIgn
 pub _dev::dither::DitherMode::Linear
 pub _dev::dither::DitherMode::None
 pub _dev::dither::DitherMode::Ordered
+pub _dev::dither::DitherMode::OrderedIgn
 pub _dev::dither::DitherMode::SierraLite
 pub _dev::dither::DitherParams::dither_strength: f32
 pub _dev::dither::DitherParams::height: usize
@@ -211,9 +215,11 @@ pub _dev::remap::RunPriority::Quality
 pub _internals::DitherMode::Adaptive
 pub _internals::DitherMode::BlueNoise
 pub _internals::DitherMode::FloydSteinberg
+pub _internals::DitherMode::FloydSteinbergIgn
 pub _internals::DitherMode::Linear
 pub _internals::DitherMode::None
 pub _internals::DitherMode::Ordered
+pub _internals::DitherMode::OrderedIgn
 pub _internals::DitherMode::SierraLite
 pub _internals::MpeResult::block_cols: usize
 pub _internals::MpeResult::block_rows: usize
@@ -227,9 +233,11 @@ pub _internals::RunPriority::Quality
 pub dither::DitherMode::Adaptive
 pub dither::DitherMode::BlueNoise
 pub dither::DitherMode::FloydSteinberg
+pub dither::DitherMode::FloydSteinbergIgn
 pub dither::DitherMode::Linear
 pub dither::DitherMode::None
 pub dither::DitherMode::Ordered
+pub dither::DitherMode::OrderedIgn
 pub dither::DitherMode::SierraLite
 pub dither::DitherParams::dither_strength: f32
 pub dither::DitherParams::height: usize
@@ -262,8 +270,9 @@ pub remap::RunPriority::Balanced
 pub remap::RunPriority::Compression
 pub remap::RunPriority::Quality
 
-## trait impls (14 types)
+## trait impls (15 types)
 
+Dither: TrivialClone
 OptimizeFor: TrivialClone
 OutputFormat: TrivialClone
 Quality: TrivialClone

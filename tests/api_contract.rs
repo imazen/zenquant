@@ -462,3 +462,135 @@ fn optimize_for_quality_resolves_dispatch_and_works_across_formats_and_entry_poi
     let sparse_res = quantize_rgba(&sparse, w, h, &gif_q).unwrap();
     assert_eq!(sparse_res.indices().len(), w * h);
 }
+
+#[test]
+fn dither_override_resolves_dispatch_and_works_across_paths() {
+    let (w, h) = (32usize, 32usize);
+    let rgb: Vec<RGB<u8>> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            RGB::new((x * 8) as u8, (y * 8) as u8, ((x + y) * 4) as u8)
+        })
+        .collect();
+    let rgba_full: Vec<RGBA<u8>> = rgb
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let a = if i % 19 == 0 {
+                0
+            } else if i % 5 == 0 {
+                128
+            } else {
+                255
+            };
+            RGBA::new(p.r, p.g, p.b, a)
+        })
+        .collect();
+
+    // Default Dither::Auto preserves existing format/quality dispatch.
+    assert_eq!(Dither::default(), Dither::Auto);
+    let base_cfg = QuantizeConfig::new(OutputFormat::Png).with_max_colors(32);
+    let (base_res, base_disp) =
+        quantize_with_dispatch(&rgb, w, h, &base_cfg, &enough::Unstoppable).unwrap();
+    let reset_cfg = base_cfg
+        .clone()
+        .with_dither(Dither::OrderedIgn)
+        .with_dither(Dither::Auto);
+    let (reset_res, reset_disp) =
+        quantize_with_dispatch(&rgb, w, h, &reset_cfg, &enough::Unstoppable).unwrap();
+    assert_eq!(reset_disp.dither, base_disp.dither);
+    assert_eq!(reset_res.indices(), base_res.indices());
+
+    for (dither, expected_name) in [
+        (Dither::None, "None"),
+        (Dither::OrderedIgn, "OrderedIgn"),
+        (Dither::BlueNoise, "BlueNoise"),
+        (Dither::FloydSteinbergIgn, "FloydSteinbergIgn"),
+    ] {
+        for opt in [OptimizeFor::Balanced, OptimizeFor::Quality] {
+            for q in [Quality::Fast, Quality::Balanced] {
+                let cfg = QuantizeConfig::new(OutputFormat::Png)
+                    .with_quality(q)
+                    .with_optimize_for(opt)
+                    .with_max_colors(24)
+                    .with_dither(dither)
+                    .with_compute_quality_metric(true);
+
+                let (res, disp) =
+                    quantize_with_dispatch(&rgb, w, h, &cfg, &enough::Unstoppable).unwrap();
+                assert_eq!(disp.dither, expected_name);
+                assert_eq!(res.indices().len(), w * h);
+                assert!(res.mpe_score().is_some());
+
+                let (res_rgba, disp_rgba) =
+                    quantize_rgba_with_dispatch(&rgba_full, w, h, &cfg, &enough::Unstoppable)
+                        .unwrap();
+                assert_eq!(disp_rgba.dither, expected_name);
+                assert_eq!(res_rgba.indices().len(), w * h);
+                assert!(res_rgba.mpe_score().is_some());
+                let t_idx = res_rgba.transparent_index().expect("transparent entry");
+                for (px, &idx) in rgba_full.iter().zip(res_rgba.indices()) {
+                    if px.a == 0 {
+                        assert_eq!(idx, t_idx);
+                    } else if px.a == 255 {
+                        assert_eq!(res_rgba.palette_rgba()[idx as usize][3], 255);
+                    }
+                }
+            }
+        }
+
+        // Shared palette remap + temporal remapper accept explicit Dither overrides.
+        let cfg = QuantizeConfig::new(OutputFormat::Png)
+            .with_max_colors(24)
+            .with_dither(dither);
+        let shared = build_palette(&[ImgRef::new(&rgb, w, h)], &cfg).unwrap();
+        let remapped = shared.remap(&rgb, w, h, &cfg).unwrap();
+        assert_eq!(remapped.indices().len(), w * h);
+
+        let mut temporal = remapped.temporal_remapper(&cfg);
+        let t1 = temporal.remap(&rgb, w, h).unwrap();
+        let t2 = temporal.remap(&rgb, w, h).unwrap();
+        assert_eq!(t1, t2);
+    }
+
+    // Hidden internal helpers match the public Dither variants.
+    for (cfg, expected_name) in [
+        (
+            QuantizeConfig::new(OutputFormat::Png)
+                .with_max_colors(24)
+                ._with_ordered_ign_dither(),
+            "OrderedIgn",
+        ),
+        (
+            QuantizeConfig::new(OutputFormat::Png)
+                .with_max_colors(24)
+                ._with_floyd_steinberg_ign_dither(),
+            "FloydSteinbergIgn",
+        ),
+    ] {
+        let (_, disp) = quantize_with_dispatch(&rgb, w, h, &cfg, &enough::Unstoppable).unwrap();
+        assert_eq!(disp.dither, expected_name);
+    }
+
+    #[cfg(feature = "joint")]
+    {
+        for (dither, expected_name) in [
+            (Dither::OrderedIgn, "OrderedIgn"),
+            (Dither::FloydSteinbergIgn, "FloydSteinbergIgn"),
+        ] {
+            let cfg = QuantizeConfig::new(OutputFormat::PngMinSize)
+                .with_max_colors(24)
+                .with_dither(dither);
+            let (_, disp) = quantize_with_dispatch(&rgb, w, h, &cfg, &enough::Unstoppable).unwrap();
+            assert_eq!(disp.dither, expected_name);
+        }
+
+        let reset_min_size = QuantizeConfig::new(OutputFormat::PngMinSize)
+            .with_max_colors(24)
+            .with_dither(Dither::OrderedIgn)
+            .with_dither(Dither::Auto);
+        let (_, disp) =
+            quantize_with_dispatch(&rgb, w, h, &reset_min_size, &enough::Unstoppable).unwrap();
+        assert_eq!(disp.dither, "BlueNoise");
+    }
+}

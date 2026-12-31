@@ -252,7 +252,10 @@ impl TemporalRemapper {
         );
         let run_lambda = self.effective_run_lambda(use_masking);
         let need_weights = !(self.quality_first
-            && self.effective_config.dither_mode == DitherMode::FloydSteinberg
+            && matches!(
+                self.effective_config.dither_mode,
+                DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn
+            )
             && run_lambda == 0.0);
         let weights = if need_weights {
             if use_masking {
@@ -413,7 +416,10 @@ impl TemporalRemapper {
         );
         let run_lambda = self.effective_run_lambda(use_masking);
         let need_weights = !(self.quality_first
-            && self.effective_config.dither_mode == DitherMode::FloydSteinberg
+            && matches!(
+                self.effective_config.dither_mode,
+                DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn
+            )
             && run_lambda == 0.0);
         let weights = if need_weights {
             if use_masking {
@@ -644,7 +650,8 @@ fn temporal_dither_rgb_tier(
         return Ok(());
     }
 
-    if mode == DitherMode::BlueNoise {
+    if matches!(mode, DitherMode::BlueNoise | DitherMode::OrderedIgn) {
+        let use_ign = mode == DitherMode::OrderedIgn;
         let noise_l = dither_strength * 0.15;
         let noise_ab = dither_strength * 0.06;
         for y in 0..height {
@@ -652,8 +659,20 @@ fn temporal_dither_rgb_tier(
                 check_stop(stop)?;
             }
             let row = y * width;
+            let mut ign_u = if use_ign {
+                (y as u32).wrapping_mul(blue_noise::IGN_KY)
+            } else {
+                0
+            };
             for x in 0..width {
                 let i = row + x;
+                let t = if use_ign {
+                    let v = blue_noise::ign_from_phase(ign_u);
+                    ign_u = ign_u.wrapping_add(blue_noise::IGN_KX);
+                    v
+                } else {
+                    blue_noise::threshold(x, y)
+                };
                 let orig = labs[i];
                 if let Some(prev) = prev_indices
                     && orig.distance_sq(ref_lab[i]) <= tol_sq
@@ -662,7 +681,6 @@ fn temporal_dither_rgb_tier(
                     locked_mask[i] = 1;
                     continue;
                 }
-                let t = blue_noise::threshold(x, y);
                 let noisy = OKLab::new(
                     (orig.l + t * noise_l).clamp(-0.05, 1.05),
                     (orig.a + t * noise_ab).clamp(-0.55, 0.55),
@@ -684,7 +702,11 @@ fn temporal_dither_rgb_tier(
         mode,
         DitherMode::Adaptive | DitherMode::SierraLite | DitherMode::Linear | DitherMode::Ordered
     );
-    let is_fs_quality = mode == DitherMode::FloydSteinberg;
+    let is_fs_quality = matches!(
+        mode,
+        DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn
+    );
+    let ign_jitter = mode == DitherMode::FloydSteinbergIgn;
     let use_sierra = mode == DitherMode::SierraLite;
     let linear = mode == DitherMode::Linear;
     let use_fallback =
@@ -714,6 +736,17 @@ fn temporal_dither_rgb_tier(
         let mut nr_curr_a = 0.0f32;
         let mut nr_curr_b = 0.0f32;
         let mut prev_idx_run: Option<u8> = None;
+        let mut ign_u: u32 = if ign_jitter {
+            if forward {
+                (y as u32).wrapping_mul(blue_noise::IGN_KY)
+            } else {
+                (y as u32)
+                    .wrapping_mul(blue_noise::IGN_KY)
+                    .wrapping_add(((width - 1) as u32).wrapping_mul(blue_noise::IGN_KX))
+            }
+        } else {
+            0
+        };
 
         for step in 0..width {
             let x = if forward { step } else { width - 1 - step };
@@ -811,7 +844,23 @@ fn temporal_dither_rgb_tier(
                 }
             }
 
-            let w_right = if use_sierra { 0.5 } else { 7.0 / 16.0 };
+            let ign_d = if ign_jitter {
+                let d = blue_noise::ign_from_phase(ign_u);
+                ign_u = if forward {
+                    ign_u.wrapping_add(blue_noise::IGN_KX)
+                } else {
+                    ign_u.wrapping_sub(blue_noise::IGN_KX)
+                };
+                d
+            } else {
+                0.0
+            };
+
+            let w_right = if use_sierra {
+                0.5
+            } else {
+                (7.0 + ign_d) * (1.0 / 16.0)
+            };
             carry_l = err_l * w_right;
             carry_a = err_a * w_right;
             carry_b = err_b * w_right;
@@ -832,27 +881,30 @@ fn temporal_dither_rgb_tier(
                     nr_prev_a = qa;
                     nr_prev_b = qb;
                 } else {
+                    let w_bl = (3.0 - ign_d) * (1.0 / 16.0);
+                    let w_b = (5.0 - ign_d) * (1.0 / 16.0);
+                    let w_br = (1.0 + ign_d) * (1.0 / 16.0);
                     if forward {
                         if x > 0 {
                             next_err[x - 1] = [
-                                nr_prev_l + err_l * (3.0 / 16.0),
-                                nr_prev_a + err_a * (3.0 / 16.0),
-                                nr_prev_b + err_b * (3.0 / 16.0),
+                                nr_prev_l + err_l * w_bl,
+                                nr_prev_a + err_a * w_bl,
+                                nr_prev_b + err_b * w_bl,
                             ];
                         }
                     } else if x + 1 < width {
                         next_err[x + 1] = [
-                            nr_prev_l + err_l * (3.0 / 16.0),
-                            nr_prev_a + err_a * (3.0 / 16.0),
-                            nr_prev_b + err_b * (3.0 / 16.0),
+                            nr_prev_l + err_l * w_bl,
+                            nr_prev_a + err_a * w_bl,
+                            nr_prev_b + err_b * w_bl,
                         ];
                     }
-                    nr_prev_l = nr_curr_l + err_l * (5.0 / 16.0);
-                    nr_prev_a = nr_curr_a + err_a * (5.0 / 16.0);
-                    nr_prev_b = nr_curr_b + err_b * (5.0 / 16.0);
-                    nr_curr_l = err_l * (1.0 / 16.0);
-                    nr_curr_a = err_a * (1.0 / 16.0);
-                    nr_curr_b = err_b * (1.0 / 16.0);
+                    nr_prev_l = nr_curr_l + err_l * w_b;
+                    nr_prev_a = nr_curr_a + err_a * w_b;
+                    nr_prev_b = nr_curr_b + err_b * w_b;
+                    nr_curr_l = err_l * w_br;
+                    nr_curr_a = err_a * w_br;
+                    nr_curr_b = err_b * w_br;
                 }
             }
         }
@@ -928,7 +980,8 @@ fn temporal_dither_rgba_binary_tier(
         return Ok(());
     }
 
-    if mode == DitherMode::BlueNoise {
+    if matches!(mode, DitherMode::BlueNoise | DitherMode::OrderedIgn) {
+        let use_ign = mode == DitherMode::OrderedIgn;
         let noise_l = dither_strength * 0.15;
         let noise_ab = dither_strength * 0.06;
         for y in 0..height {
@@ -936,8 +989,20 @@ fn temporal_dither_rgba_binary_tier(
                 check_stop(stop)?;
             }
             let row = y * width;
+            let mut ign_u = if use_ign {
+                (y as u32).wrapping_mul(blue_noise::IGN_KY)
+            } else {
+                0
+            };
             for x in 0..width {
                 let i = row + x;
+                let t = if use_ign {
+                    let v = blue_noise::ign_from_phase(ign_u);
+                    ign_u = ign_u.wrapping_add(blue_noise::IGN_KX);
+                    v
+                } else {
+                    blue_noise::threshold(x, y)
+                };
                 let p = pixels[i];
                 if p.a == 0 {
                     indices[i] = transparent_idx;
@@ -953,7 +1018,6 @@ fn temporal_dither_rgba_binary_tier(
                     locked_mask[i] = 1;
                     continue;
                 }
-                let t = blue_noise::threshold(x, y);
                 let noisy = OKLab::new(
                     (orig.l + t * noise_l).clamp(-0.05, 1.05),
                     (orig.a + t * noise_ab).clamp(-0.55, 0.55),
@@ -974,7 +1038,11 @@ fn temporal_dither_rgba_binary_tier(
         mode,
         DitherMode::Adaptive | DitherMode::SierraLite | DitherMode::Linear | DitherMode::Ordered
     );
-    let is_fs_quality = mode == DitherMode::FloydSteinberg;
+    let is_fs_quality = matches!(
+        mode,
+        DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn
+    );
+    let ign_jitter = mode == DitherMode::FloydSteinbergIgn;
     let use_sierra = mode == DitherMode::SierraLite;
     let linear = mode == DitherMode::Linear;
     let use_fallback =
@@ -1004,6 +1072,17 @@ fn temporal_dither_rgba_binary_tier(
         let mut nr_curr_a = 0.0f32;
         let mut nr_curr_b = 0.0f32;
         let mut prev_idx_run: Option<u8> = None;
+        let mut ign_u: u32 = if ign_jitter {
+            if forward {
+                (y as u32).wrapping_mul(blue_noise::IGN_KY)
+            } else {
+                (y as u32)
+                    .wrapping_mul(blue_noise::IGN_KY)
+                    .wrapping_add(((width - 1) as u32).wrapping_mul(blue_noise::IGN_KX))
+            }
+        } else {
+            0
+        };
 
         for step in 0..width {
             let x = if forward { step } else { width - 1 - step };
@@ -1109,7 +1188,23 @@ fn temporal_dither_rgba_binary_tier(
                 }
             }
 
-            let w_right = if use_sierra { 0.5 } else { 7.0 / 16.0 };
+            let ign_d = if ign_jitter {
+                let d = blue_noise::ign_from_phase(ign_u);
+                ign_u = if forward {
+                    ign_u.wrapping_add(blue_noise::IGN_KX)
+                } else {
+                    ign_u.wrapping_sub(blue_noise::IGN_KX)
+                };
+                d
+            } else {
+                0.0
+            };
+
+            let w_right = if use_sierra {
+                0.5
+            } else {
+                (7.0 + ign_d) * (1.0 / 16.0)
+            };
             carry_l = err_l * w_right;
             carry_a = err_a * w_right;
             carry_b = err_b * w_right;
@@ -1130,27 +1225,30 @@ fn temporal_dither_rgba_binary_tier(
                     nr_prev_a = qa;
                     nr_prev_b = qb;
                 } else {
+                    let w_bl = (3.0 - ign_d) * (1.0 / 16.0);
+                    let w_b = (5.0 - ign_d) * (1.0 / 16.0);
+                    let w_br = (1.0 + ign_d) * (1.0 / 16.0);
                     if forward {
                         if x > 0 {
                             next_err[x - 1] = [
-                                nr_prev_l + err_l * (3.0 / 16.0),
-                                nr_prev_a + err_a * (3.0 / 16.0),
-                                nr_prev_b + err_b * (3.0 / 16.0),
+                                nr_prev_l + err_l * w_bl,
+                                nr_prev_a + err_a * w_bl,
+                                nr_prev_b + err_b * w_bl,
                             ];
                         }
                     } else if x + 1 < width {
                         next_err[x + 1] = [
-                            nr_prev_l + err_l * (3.0 / 16.0),
-                            nr_prev_a + err_a * (3.0 / 16.0),
-                            nr_prev_b + err_b * (3.0 / 16.0),
+                            nr_prev_l + err_l * w_bl,
+                            nr_prev_a + err_a * w_bl,
+                            nr_prev_b + err_b * w_bl,
                         ];
                     }
-                    nr_prev_l = nr_curr_l + err_l * (5.0 / 16.0);
-                    nr_prev_a = nr_curr_a + err_a * (5.0 / 16.0);
-                    nr_prev_b = nr_curr_b + err_b * (5.0 / 16.0);
-                    nr_curr_l = err_l * (1.0 / 16.0);
-                    nr_curr_a = err_a * (1.0 / 16.0);
-                    nr_curr_b = err_b * (1.0 / 16.0);
+                    nr_prev_l = nr_curr_l + err_l * w_b;
+                    nr_prev_a = nr_curr_a + err_a * w_b;
+                    nr_prev_b = nr_curr_b + err_b * w_b;
+                    nr_curr_l = err_l * w_br;
+                    nr_curr_a = err_a * w_br;
+                    nr_curr_b = err_b * w_br;
                 }
             }
         }
@@ -1231,7 +1329,8 @@ fn temporal_dither_rgba_alpha_tier(
         return Ok(());
     }
 
-    if mode == DitherMode::BlueNoise {
+    if matches!(mode, DitherMode::BlueNoise | DitherMode::OrderedIgn) {
+        let use_ign = mode == DitherMode::OrderedIgn;
         let noise_l = dither_strength * 0.15;
         let noise_ab = dither_strength * 0.06;
         let noise_al = dither_strength * 0.10;
@@ -1240,8 +1339,20 @@ fn temporal_dither_rgba_alpha_tier(
                 check_stop(stop)?;
             }
             let row = y * width;
+            let mut ign_u = if use_ign {
+                (y as u32).wrapping_mul(blue_noise::IGN_KY)
+            } else {
+                0
+            };
             for x in 0..width {
                 let i = row + x;
+                let t = if use_ign {
+                    let v = blue_noise::ign_from_phase(ign_u);
+                    ign_u = ign_u.wrapping_add(blue_noise::IGN_KX);
+                    v
+                } else {
+                    blue_noise::threshold(x, y)
+                };
                 let p = pixels[i];
                 if p.a == 0 {
                     indices[i] = transparent_idx;
@@ -1260,7 +1371,6 @@ fn temporal_dither_rgba_alpha_tier(
                     locked_mask[i] = 1;
                     continue;
                 }
-                let t = blue_noise::threshold(x, y);
                 let noisy = OKLab::new(
                     (orig.l + t * noise_l).clamp(-0.05, 1.05),
                     (orig.a + t * noise_ab).clamp(-0.55, 0.55),
@@ -1292,6 +1402,7 @@ fn temporal_dither_rgba_alpha_tier(
         mode,
         DitherMode::Adaptive | DitherMode::SierraLite | DitherMode::Linear | DitherMode::Ordered
     );
+    let ign_jitter = mode == DitherMode::FloydSteinbergIgn;
     let use_sierra = mode == DitherMode::SierraLite;
     let linear = mode == DitherMode::Linear;
     let use_damping =
@@ -1312,6 +1423,17 @@ fn temporal_dither_rgba_alpha_tier(
         let mut carry = [0.0f32; 4];
         let mut nr_prev = [0.0f32; 4];
         let mut nr_curr = [0.0f32; 4];
+        let mut ign_u: u32 = if ign_jitter {
+            if forward {
+                (y as u32).wrapping_mul(blue_noise::IGN_KY)
+            } else {
+                (y as u32)
+                    .wrapping_mul(blue_noise::IGN_KY)
+                    .wrapping_add(((width - 1) as u32).wrapping_mul(blue_noise::IGN_KX))
+            }
+        } else {
+            0
+        };
 
         for step in 0..width {
             let x = if forward { step } else { width - 1 - step };
@@ -1393,7 +1515,23 @@ fn temporal_dither_rgba_alpha_tier(
                 }
             }
 
-            let w_right = if use_sierra { 0.5 } else { 7.0 / 16.0 };
+            let ign_d = if ign_jitter {
+                let d = blue_noise::ign_from_phase(ign_u);
+                ign_u = if forward {
+                    ign_u.wrapping_add(blue_noise::IGN_KX)
+                } else {
+                    ign_u.wrapping_sub(blue_noise::IGN_KX)
+                };
+                d
+            } else {
+                0.0
+            };
+
+            let w_right = if use_sierra {
+                0.5
+            } else {
+                (7.0 + ign_d) * (1.0 / 16.0)
+            };
             carry = [
                 err[0] * w_right,
                 err[1] * w_right,
@@ -1423,35 +1561,33 @@ fn temporal_dither_rgba_alpha_tier(
                     }
                     nr_prev = q;
                 } else {
+                    let w_bl = (3.0 - ign_d) * (1.0 / 16.0);
+                    let w_b = (5.0 - ign_d) * (1.0 / 16.0);
+                    let w_br = (1.0 + ign_d) * (1.0 / 16.0);
                     if forward {
                         if x > 0 {
                             next_err[x - 1] = [
-                                nr_prev[0] + err[0] * (3.0 / 16.0),
-                                nr_prev[1] + err[1] * (3.0 / 16.0),
-                                nr_prev[2] + err[2] * (3.0 / 16.0),
-                                nr_prev[3] + err[3] * (3.0 / 16.0),
+                                nr_prev[0] + err[0] * w_bl,
+                                nr_prev[1] + err[1] * w_bl,
+                                nr_prev[2] + err[2] * w_bl,
+                                nr_prev[3] + err[3] * w_bl,
                             ];
                         }
                     } else if x + 1 < width {
                         next_err[x + 1] = [
-                            nr_prev[0] + err[0] * (3.0 / 16.0),
-                            nr_prev[1] + err[1] * (3.0 / 16.0),
-                            nr_prev[2] + err[2] * (3.0 / 16.0),
-                            nr_prev[3] + err[3] * (3.0 / 16.0),
+                            nr_prev[0] + err[0] * w_bl,
+                            nr_prev[1] + err[1] * w_bl,
+                            nr_prev[2] + err[2] * w_bl,
+                            nr_prev[3] + err[3] * w_bl,
                         ];
                     }
                     nr_prev = [
-                        nr_curr[0] + err[0] * (5.0 / 16.0),
-                        nr_curr[1] + err[1] * (5.0 / 16.0),
-                        nr_curr[2] + err[2] * (5.0 / 16.0),
-                        nr_curr[3] + err[3] * (5.0 / 16.0),
+                        nr_curr[0] + err[0] * w_b,
+                        nr_curr[1] + err[1] * w_b,
+                        nr_curr[2] + err[2] * w_b,
+                        nr_curr[3] + err[3] * w_b,
                     ];
-                    nr_curr = [
-                        err[0] * (1.0 / 16.0),
-                        err[1] * (1.0 / 16.0),
-                        err[2] * (1.0 / 16.0),
-                        err[3] * (1.0 / 16.0),
-                    ];
+                    nr_curr = [err[0] * w_br, err[1] * w_br, err[2] * w_br, err[3] * w_br];
                 }
             }
         }
