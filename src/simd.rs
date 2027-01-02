@@ -75,44 +75,127 @@ fn fused_madd<T: F32x8Convert, const RELAXED_FUSES: bool>(
 }
 
 // ============================================================================
+// Token downcast helper for outlined per-tier SIMD kernels
+// ============================================================================
+
+/// Compile-time token downcast: LLVM folds `TypeId` equality on concrete
+/// zero-sized archmage tokens into a direct call with zero runtime branches.
+#[inline(always)]
+fn downcast_token<T: 'static, U: Copy + 'static>(token: T) -> Option<U> {
+    (&token as &dyn core::any::Any).downcast_ref::<U>().copied()
+}
+
+/// Dispatch a generic `T: F32x8Convert` call to an outlined per-tier
+/// `#[archmage::attune(_*_t, inline(never))]` function without changing caller
+/// trait bounds or emitting `__simd_inner_*` wrappers.
+macro_rules! dispatch_outlined_token {
+    (
+        $token:expr,
+        $v3:ident,
+        $neon:ident,
+        $wasm128:ident,
+        $scalar:ident,
+        $fallback:expr,
+        ($($arg:expr),* $(,)?)
+    ) => {{
+        #[cfg(target_arch = "x86_64")]
+        if let Some(t) = downcast_token::<_, archmage::X64V3Token>($token) {
+            return $v3(t, $($arg),*);
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(t) = downcast_token::<_, archmage::NeonToken>($token) {
+            return $neon(t, $($arg),*);
+        }
+        #[cfg(target_arch = "wasm32")]
+        if let Some(t) = downcast_token::<_, archmage::Wasm128Token>($token) {
+            return $wasm128(t, $($arg),*);
+        }
+        if let Some(t) = downcast_token::<_, archmage::ScalarToken>($token) {
+            return $scalar(t, $($arg),*);
+        }
+        $fallback($token, $($arg),*)
+    }};
+}
+
+// ============================================================================
 // Batch sRGB → OKLab conversion
 // ============================================================================
 
+/// Type-erased RGB/RGBA pixel slice so OKLab batch kernels compile once per tier.
+#[derive(Clone, Copy)]
+pub(crate) enum PixelSlice<'a> {
+    Rgb(&'a [crate::packed::Rgb8]),
+    Rgba(&'a [crate::packed::Rgba8]),
+}
+
+impl<'a> PixelSlice<'a> {
+    #[inline(always)]
+    fn len(self) -> usize {
+        match self {
+            Self::Rgb(s) => s.len(),
+            Self::Rgba(s) => s.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn slice(self, range: core::ops::Range<usize>) -> Self {
+        match self {
+            Self::Rgb(s) => Self::Rgb(&s[range]),
+            Self::Rgba(s) => Self::Rgba(&s[range]),
+        }
+    }
+}
+
+/// Type-erased OKLab output slice so OKLab batch kernels compile once per tier.
+enum LabOutSlice<'a> {
+    OkLab(&'a mut [OKLab]),
+    Triples(&'a mut [[f32; 3]]),
+}
+
+impl LabOutSlice<'_> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Self::OkLab(s) => s.len(),
+            Self::Triples(s) => s.len(),
+        }
+    }
+
+    #[inline(always)]
+    fn write_chunk(&mut self, offset: usize, n: usize, ls: [f32; 8], as_: [f32; 8], bs: [f32; 8]) {
+        match self {
+            Self::OkLab(out) => {
+                let dst = &mut out[offset..offset + n];
+                for i in 0..n {
+                    dst[i] = OKLab::new(ls[i], as_[i], bs[i]);
+                }
+            }
+            Self::Triples(out) => {
+                let dst = &mut out[offset..offset + n];
+                for i in 0..n {
+                    dst[i] = [ls[i], as_[i], bs[i]];
+                }
+            }
+        }
+    }
+}
+
 /// Pixel input trait for unified RGB/RGBA batch sRGB→OKLab conversion.
-pub(crate) trait SrgbPixel {
-    fn rgb(&self) -> (u8, u8, u8);
+pub(crate) trait SrgbPixel: Sized {
+    fn as_pixel_slice(pixels: &[Self]) -> PixelSlice<'_>;
 }
 
 impl SrgbPixel for crate::packed::Rgb8 {
     #[inline(always)]
-    fn rgb(&self) -> (u8, u8, u8) {
-        (self.r, self.g, self.b)
+    fn as_pixel_slice(pixels: &[Self]) -> PixelSlice<'_> {
+        PixelSlice::Rgb(pixels)
     }
 }
 
 impl SrgbPixel for crate::packed::Rgba8 {
     #[inline(always)]
-    fn rgb(&self) -> (u8, u8, u8) {
-        (self.r, self.g, self.b)
-    }
-}
-
-/// Output slot trait for unified `[f32; 3]` / `OKLab` batch writes.
-trait LabSlot {
-    fn from_lab(l: f32, a: f32, b: f32) -> Self;
-}
-
-impl LabSlot for [f32; 3] {
-    #[inline(always)]
-    fn from_lab(l: f32, a: f32, b: f32) -> Self {
-        [l, a, b]
-    }
-}
-
-impl LabSlot for OKLab {
-    #[inline(always)]
-    fn from_lab(l: f32, a: f32, b: f32) -> Self {
-        OKLab::new(l, a, b)
+    fn as_pixel_slice(pixels: &[Self]) -> PixelSlice<'_> {
+        PixelSlice::Rgba(pixels)
     }
 }
 
@@ -124,104 +207,147 @@ impl LabSlot for OKLab {
 pub(crate) fn batch_srgb_to_oklab(pixels: &[crate::packed::Rgb8], out: &mut [[f32; 3]]) {
     assert_eq!(pixels.len(), out.len());
     incant!(
-        batch_srgb_to_oklab_dispatch(pixels, out),
+        batch_srgb_to_oklab_dispatch(PixelSlice::Rgb(pixels), LabOutSlice::Triples(out)),
         [v3, neon, wasm128, scalar]
     );
 }
 
-/// Convert a slice of sRGB pixels directly to a `Vec<OKLab>` without an
-/// intermediate `Vec<[f32; 3]>` copy.
-pub(crate) fn batch_srgb_to_oklab_vec<P: SrgbPixel>(pixels: &[P]) -> Vec<OKLab> {
+fn batch_srgb_to_oklab_vec_inner(pixels: PixelSlice<'_>) -> Vec<OKLab> {
     let mut out = vec![OKLab::new(0.0, 0.0, 0.0); pixels.len()];
     incant!(
-        batch_srgb_to_oklab_dispatch(pixels, &mut out),
+        batch_srgb_to_oklab_dispatch(pixels, LabOutSlice::OkLab(&mut out)),
         [v3, neon, wasm128, scalar]
     );
     out
 }
 
-/// Keep the same eight-lane groups as a single dispatch, including the final
-/// padded tail. Initialize only the current batch so zeroing a large output
-/// cannot delay the first poll. Small inputs rely on their caller's entry poll.
-pub(crate) fn batch_oklab_with_stop<P: SrgbPixel>(
-    pixels: &[P],
+/// Convert a slice of sRGB pixels directly to a `Vec<OKLab>` without an
+/// intermediate `Vec<[f32; 3]>` copy.
+#[cfg(test)]
+#[inline]
+pub(crate) fn batch_srgb_to_oklab_vec<P: SrgbPixel>(pixels: &[P]) -> Vec<OKLab> {
+    batch_srgb_to_oklab_vec_inner(P::as_pixel_slice(pixels))
+}
+
+fn batch_oklab_with_stop_inner(
+    pixels: PixelSlice<'_>,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<OKLab>> {
     use crate::CANCEL_STRIDE;
-    if pixels.len() <= CANCEL_STRIDE || stop.live().is_none() {
-        return Ok(batch_srgb_to_oklab_vec(pixels));
+    let total = pixels.len();
+    if total <= CANCEL_STRIDE || stop.live().is_none() {
+        return Ok(batch_srgb_to_oklab_vec_inner(pixels));
     }
 
-    let mut labs = Vec::with_capacity(pixels.len());
-    for chunk in pixels.chunks(CANCEL_STRIDE) {
+    let mut labs = Vec::with_capacity(total);
+    let mut offset = 0;
+    while offset < total {
+        let end = (offset + CANCEL_STRIDE).min(total);
         crate::error::check_stop(stop)?;
         let start = labs.len();
-        labs.resize(start + chunk.len(), OKLab::new(0.0, 0.0, 0.0));
+        labs.resize(start + (end - offset), OKLab::new(0.0, 0.0, 0.0));
         let out = &mut labs[start..];
         incant!(
-            batch_srgb_to_oklab_dispatch(chunk, out),
+            batch_srgb_to_oklab_dispatch(pixels.slice(offset..end), LabOutSlice::OkLab(out)),
             [v3, neon, wasm128, scalar]
         );
+        offset = end;
     }
     Ok(labs)
 }
 
-/// Convert RGB/RGBA pixels to OKLab using the given [`ColorTransform`], polling
-/// `stop` every `CANCEL_STRIDE` pixels.
-pub(crate) fn batch_oklab_with_transform_and_stop<P: SrgbPixel>(
+/// Keep the same eight-lane groups as a single dispatch, including the final
+/// padded tail. Initialize only the current batch so zeroing a large output
+/// cannot delay the first poll. Small inputs rely on their caller's entry poll.
+#[inline]
+pub(crate) fn batch_oklab_with_stop<P: SrgbPixel>(
     pixels: &[P],
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<OKLab>> {
+    batch_oklab_with_stop_inner(P::as_pixel_slice(pixels), stop)
+}
+
+fn batch_oklab_with_transform_and_stop_inner(
+    pixels: PixelSlice<'_>,
     transform: &crate::color_space::ColorTransform,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<OKLab>> {
     #[cfg(feature = "color-spaces")]
     if let Some((lut, m1)) = transform.custom_forward() {
         use crate::CANCEL_STRIDE;
-        if pixels.len() <= CANCEL_STRIDE || stop.live().is_none() {
-            let mut out = vec![OKLab::new(0.0, 0.0, 0.0); pixels.len()];
+        let total = pixels.len();
+        if total <= CANCEL_STRIDE || stop.live().is_none() {
+            let mut out = vec![OKLab::new(0.0, 0.0, 0.0); total];
             incant!(
-                batch_custom_to_oklab_dispatch(pixels, lut, m1, &mut out),
+                batch_custom_to_oklab_dispatch(pixels, lut, m1, LabOutSlice::OkLab(&mut out)),
                 [v3, neon, wasm128, scalar]
             );
             return Ok(out);
         }
-        let mut labs = Vec::with_capacity(pixels.len());
-        for chunk in pixels.chunks(CANCEL_STRIDE) {
+        let mut labs = Vec::with_capacity(total);
+        let mut offset = 0;
+        while offset < total {
+            let end = (offset + CANCEL_STRIDE).min(total);
             crate::error::check_stop(stop)?;
             let start = labs.len();
-            labs.resize(start + chunk.len(), OKLab::new(0.0, 0.0, 0.0));
+            labs.resize(start + (end - offset), OKLab::new(0.0, 0.0, 0.0));
             let out = &mut labs[start..];
             incant!(
-                batch_custom_to_oklab_dispatch(chunk, lut, m1, out),
+                batch_custom_to_oklab_dispatch(
+                    pixels.slice(offset..end),
+                    lut,
+                    m1,
+                    LabOutSlice::OkLab(out)
+                ),
                 [v3, neon, wasm128, scalar]
             );
+            offset = end;
         }
         return Ok(labs);
     }
     let _ = transform;
-    batch_oklab_with_stop(pixels, stop)
+    batch_oklab_with_stop_inner(pixels, stop)
 }
 
-/// Uninterrupted batch conversion with a [`ColorTransform`] (for 4096-entry caches).
-pub(crate) fn batch_oklab_with_transform<P: SrgbPixel>(
+/// Convert RGB/RGBA pixels to OKLab using the given [`ColorTransform`], polling
+/// `stop` every `CANCEL_STRIDE` pixels.
+#[inline]
+pub(crate) fn batch_oklab_with_transform_and_stop<P: SrgbPixel>(
     pixels: &[P],
+    transform: &crate::color_space::ColorTransform,
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<OKLab>> {
+    batch_oklab_with_transform_and_stop_inner(P::as_pixel_slice(pixels), transform, stop)
+}
+
+fn batch_oklab_with_transform_inner(
+    pixels: PixelSlice<'_>,
     transform: &crate::color_space::ColorTransform,
 ) -> Vec<OKLab> {
     #[cfg(feature = "color-spaces")]
     if let Some((lut, m1)) = transform.custom_forward() {
         let mut out = vec![OKLab::new(0.0, 0.0, 0.0); pixels.len()];
         incant!(
-            batch_custom_to_oklab_dispatch(pixels, lut, m1, &mut out),
+            batch_custom_to_oklab_dispatch(pixels, lut, m1, LabOutSlice::OkLab(&mut out)),
             [v3, neon, wasm128, scalar]
         );
         return out;
     }
     let _ = transform;
-    batch_srgb_to_oklab_vec(pixels)
+    batch_srgb_to_oklab_vec_inner(pixels)
 }
 
-/// Convert a slice of RGB or RGBA pixels into `[L, a, b]` triples using a [`ColorTransform`].
-pub(crate) fn batch_oklab_with_transform_slice<P: SrgbPixel>(
+/// Uninterrupted batch conversion with a [`ColorTransform`] (for 4096-entry caches).
+#[inline]
+pub(crate) fn batch_oklab_with_transform<P: SrgbPixel>(
     pixels: &[P],
+    transform: &crate::color_space::ColorTransform,
+) -> Vec<OKLab> {
+    batch_oklab_with_transform_inner(P::as_pixel_slice(pixels), transform)
+}
+
+fn batch_oklab_with_transform_slice_inner(
+    pixels: PixelSlice<'_>,
     transform: &crate::color_space::ColorTransform,
     out: &mut [[f32; 3]],
 ) {
@@ -229,78 +355,177 @@ pub(crate) fn batch_oklab_with_transform_slice<P: SrgbPixel>(
     #[cfg(feature = "color-spaces")]
     if let Some((lut, m1)) = transform.custom_forward() {
         incant!(
-            batch_custom_to_oklab_dispatch(pixels, lut, m1, out),
+            batch_custom_to_oklab_dispatch(pixels, lut, m1, LabOutSlice::Triples(out)),
             [v3, neon, wasm128, scalar]
         );
         return;
     }
     let _ = transform;
     incant!(
-        batch_srgb_to_oklab_dispatch(pixels, out),
+        batch_srgb_to_oklab_dispatch(pixels, LabOutSlice::Triples(out)),
         [v3, neon, wasm128, scalar]
     );
 }
 
-#[cfg(all(feature = "color-spaces", target_arch = "x86_64"))]
-#[archmage::arcane]
-fn batch_custom_to_oklab_dispatch_v3<P: SrgbPixel, O: LabSlot>(
-    token: archmage::X64V3Token,
+/// Convert a slice of RGB or RGBA pixels into `[L, a, b]` triples using a [`ColorTransform`].
+#[inline]
+pub(crate) fn batch_oklab_with_transform_slice<P: SrgbPixel>(
     pixels: &[P],
-    lut: &[f32; 256],
-    m1: &[[f32; 3]; 3],
-    out: &mut [O],
+    transform: &crate::color_space::ColorTransform,
+    out: &mut [[f32; 3]],
 ) {
-    batch_custom_to_oklab_generic::<_, P, O, false>(token, pixels, lut, m1, out);
+    batch_oklab_with_transform_slice_inner(P::as_pixel_slice(pixels), transform, out);
 }
 
-#[cfg(all(feature = "color-spaces", target_arch = "aarch64"))]
-#[archmage::arcane]
-fn batch_custom_to_oklab_dispatch_neon<P: SrgbPixel, O: LabSlot>(
-    token: archmage::NeonToken,
-    pixels: &[P],
-    lut: &[f32; 256],
-    m1: &[[f32; 3]; 3],
-    out: &mut [O],
-) {
-    batch_custom_to_oklab_generic::<_, P, O, false>(token, pixels, lut, m1, out);
+/// Per-tier cube-root dispatch for OKLab conversion: inline hardware-FMA `cbrt`
+/// on x86_64/aarch64 (tiny and hot), outlined on Wasm128 (non-relaxed) and
+/// scalar so the software-FMA cube root emits once instead of 3x per tier.
+trait SimdCbrt: F32x8Convert {
+    fn oklab_cbrt<const RELAXED_FUSES: bool>(self, value: f32x8<Self>) -> f32x8<Self>;
+
+    #[cfg(feature = "color-spaces")]
+    fn oklab_cbrt_general<const RELAXED_FUSES: bool>(self, value: f32x8<Self>) -> f32x8<Self>;
+}
+
+#[cfg(target_arch = "x86_64")]
+impl SimdCbrt for archmage::X64V3Token {
+    #[inline(always)]
+    fn oklab_cbrt<const RELAXED_FUSES: bool>(self, value: f32x8<Self>) -> f32x8<Self> {
+        value.cbrt::<{ OKLAB_ROOT.bits() }>()
+    }
+
+    #[cfg(feature = "color-spaces")]
+    #[inline(always)]
+    fn oklab_cbrt_general<const RELAXED_FUSES: bool>(self, value: f32x8<Self>) -> f32x8<Self> {
+        value.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>()
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl SimdCbrt for archmage::NeonToken {
+    #[inline(always)]
+    fn oklab_cbrt<const RELAXED_FUSES: bool>(self, value: f32x8<Self>) -> f32x8<Self> {
+        value.cbrt::<{ OKLAB_ROOT.bits() }>()
+    }
+
+    #[cfg(feature = "color-spaces")]
+    #[inline(always)]
+    fn oklab_cbrt_general<const RELAXED_FUSES: bool>(self, value: f32x8<Self>) -> f32x8<Self> {
+        value.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl SimdCbrt for archmage::Wasm128Token {
+    #[inline(always)]
+    fn oklab_cbrt<const RELAXED_FUSES: bool>(self, value: f32x8<Self>) -> f32x8<Self> {
+        #[cfg(target_feature = "relaxed-simd")]
+        if RELAXED_FUSES {
+            return value.cbrt::<{ OKLAB_ROOT.backend_dependent().bits() }>();
+        }
+        oklab_cbrt_wasm128_t(self, value)
+    }
+
+    #[cfg(feature = "color-spaces")]
+    #[inline(always)]
+    fn oklab_cbrt_general<const RELAXED_FUSES: bool>(self, value: f32x8<Self>) -> f32x8<Self> {
+        #[cfg(target_feature = "relaxed-simd")]
+        if RELAXED_FUSES {
+            return value.cbrt::<{ OKLAB_ROOT_GENERAL.backend_dependent().bits() }>();
+        }
+        oklab_cbrt_general_wasm128_t(self, value)
+    }
+}
+
+impl SimdCbrt for archmage::ScalarToken {
+    #[inline(always)]
+    fn oklab_cbrt<const RELAXED_FUSES: bool>(self, value: f32x8<Self>) -> f32x8<Self> {
+        oklab_cbrt_scalar(value)
+    }
+
+    #[cfg(feature = "color-spaces")]
+    #[inline(always)]
+    fn oklab_cbrt_general<const RELAXED_FUSES: bool>(self, value: f32x8<Self>) -> f32x8<Self> {
+        oklab_cbrt_general_scalar(value)
+    }
 }
 
 #[cfg(all(feature = "color-spaces", target_arch = "wasm32"))]
-#[archmage::arcane]
-fn batch_custom_to_oklab_dispatch_wasm128<P: SrgbPixel, O: LabSlot>(
-    token: archmage::Wasm128Token,
-    pixels: &[P],
+#[archmage::attune(wrap, inline(never))]
+fn oklab_cbrt_general_wasm128_t(
+    _token: archmage::Wasm128Token,
+    value: f32x8<archmage::Wasm128Token>,
+) -> f32x8<archmage::Wasm128Token> {
+    value.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>()
+}
+
+#[cfg(feature = "color-spaces")]
+#[inline(never)]
+fn oklab_cbrt_general_scalar(value: f32x8<archmage::ScalarToken>) -> f32x8<archmage::ScalarToken> {
+    value.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>()
+}
+
+#[cfg(all(feature = "color-spaces", target_arch = "x86_64"))]
+#[archmage::attune(wrap, inline(never))]
+fn batch_custom_to_oklab_dispatch_v3(
+    token: archmage::X64V3Token,
+    pixels: PixelSlice<'_>,
     lut: &[f32; 256],
     m1: &[[f32; 3]; 3],
-    out: &mut [O],
+    out: LabOutSlice<'_>,
+) {
+    batch_custom_to_oklab_generic::<_, false>(token, pixels, lut, m1, out);
+}
+
+#[cfg(all(feature = "color-spaces", target_arch = "aarch64"))]
+#[archmage::attune(wrap, inline(never))]
+fn batch_custom_to_oklab_dispatch_neon(
+    token: archmage::NeonToken,
+    pixels: PixelSlice<'_>,
+    lut: &[f32; 256],
+    m1: &[[f32; 3]; 3],
+    out: LabOutSlice<'_>,
+) {
+    batch_custom_to_oklab_generic::<_, false>(token, pixels, lut, m1, out);
+}
+
+#[cfg(all(feature = "color-spaces", target_arch = "wasm32"))]
+#[archmage::attune(wrap, inline(never))]
+fn batch_custom_to_oklab_dispatch_wasm128(
+    token: archmage::Wasm128Token,
+    pixels: PixelSlice<'_>,
+    lut: &[f32; 256],
+    m1: &[[f32; 3]; 3],
+    out: LabOutSlice<'_>,
 ) {
     #[cfg(target_feature = "relaxed-simd")]
     {
         if relaxed_madd_fuses(token) {
-            batch_custom_to_oklab_generic::<_, P, O, true>(token, pixels, lut, m1, out);
+            batch_custom_to_oklab_generic::<_, true>(token, pixels, lut, m1, out);
         } else {
             batch_custom_to_oklab_dispatch_scalar(archmage::ScalarToken, pixels, lut, m1, out);
         }
     }
     #[cfg(not(target_feature = "relaxed-simd"))]
-    batch_custom_to_oklab_generic::<_, P, O, false>(token, pixels, lut, m1, out);
+    batch_custom_to_oklab_generic::<_, false>(token, pixels, lut, m1, out);
 }
 
 #[cfg(feature = "color-spaces")]
-fn batch_custom_to_oklab_dispatch_scalar<P: SrgbPixel, O: LabSlot>(
+#[inline(never)]
+fn batch_custom_to_oklab_dispatch_scalar(
     token: archmage::ScalarToken,
-    pixels: &[P],
+    pixels: PixelSlice<'_>,
     lut: &[f32; 256],
     m1: &[[f32; 3]; 3],
-    out: &mut [O],
+    out: LabOutSlice<'_>,
 ) {
-    batch_custom_to_oklab_generic::<_, P, O, false>(token, pixels, lut, m1, out);
+    batch_custom_to_oklab_generic::<_, false>(token, pixels, lut, m1, out);
 }
 
 #[cfg(feature = "color-spaces")]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn custom_to_oklab_8x<T: F32x8Convert, const RELAXED_FUSES: bool>(
+fn custom_to_oklab_8x<T: SimdCbrt, const RELAXED_FUSES: bool>(
     token: T,
     m1_00: f32x8<T>,
     m1_01: f32x8<T>,
@@ -344,26 +569,9 @@ fn custom_to_oklab_8x<T: F32x8Convert, const RELAXED_FUSES: bool>(
         fused_madd::<_, RELAXED_FUSES>(m1_21, g, m1_22 * b),
     );
 
-    #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
-    let (l, m, s) = if RELAXED_FUSES {
-        (
-            l_lin.cbrt::<{ OKLAB_ROOT_GENERAL.backend_dependent().bits() }>(),
-            m_lin.cbrt::<{ OKLAB_ROOT_GENERAL.backend_dependent().bits() }>(),
-            s_lin.cbrt::<{ OKLAB_ROOT_GENERAL.backend_dependent().bits() }>(),
-        )
-    } else {
-        (
-            l_lin.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>(),
-            m_lin.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>(),
-            s_lin.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>(),
-        )
-    };
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "relaxed-simd")))]
-    let (l, m, s) = (
-        l_lin.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>(),
-        m_lin.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>(),
-        s_lin.cbrt::<{ OKLAB_ROOT_GENERAL.bits() }>(),
-    );
+    let l = token.oklab_cbrt_general::<RELAXED_FUSES>(l_lin);
+    let m = token.oklab_cbrt_general::<RELAXED_FUSES>(m_lin);
+    let s = token.oklab_cbrt_general::<RELAXED_FUSES>(s_lin);
 
     let ok_l = fused_madd::<_, RELAXED_FUSES>(
         m2_00,
@@ -386,18 +594,14 @@ fn custom_to_oklab_8x<T: F32x8Convert, const RELAXED_FUSES: bool>(
 #[cfg(feature = "color-spaces")]
 #[inline(always)]
 #[allow(clippy::excessive_precision)]
-fn batch_custom_to_oklab_generic<
-    T: F32x8Convert,
-    P: SrgbPixel,
-    O: LabSlot,
-    const RELAXED_FUSES: bool,
->(
+fn batch_custom_to_oklab_generic<T: SimdCbrt, const RELAXED_FUSES: bool>(
     token: T,
-    pixels: &[P],
+    pixels: PixelSlice<'_>,
     lut: &[f32; 256],
     m1: &[[f32; 3]; 3],
-    out: &mut [O],
+    mut out: LabOutSlice<'_>,
 ) {
+    debug_assert_eq!(pixels.len(), out.len());
     let m2 = zenpixels_convert::oklab::OKLAB_FROM_LMS_CBRT.rows();
     let m1_00 = f32x8::splat_t(token, m1[0][0]);
     let m1_01 = f32x8::splat_t(token, m1[0][1]);
@@ -418,45 +622,63 @@ fn batch_custom_to_oklab_generic<
     let m2_21 = f32x8::splat_t(token, m2[2][1]);
     let m2_22 = f32x8::splat_t(token, m2[2][2]);
 
-    let chunks = pixels.len() / 8;
-    let remainder = pixels.len() % 8;
-    for c in 0..chunks {
-        let base = c * 8;
+    let total = pixels.len();
+    let mut offset = 0;
+    while offset + 8 <= total {
         let mut lin_r = [0.0f32; 8];
         let mut lin_g = [0.0f32; 8];
         let mut lin_b = [0.0f32; 8];
-        for i in 0..8 {
-            let (r, g, b) = pixels[base + i].rgb();
-            lin_r[i] = lut[r as usize];
-            lin_g[i] = lut[g as usize];
-            lin_b[i] = lut[b as usize];
+        match pixels {
+            PixelSlice::Rgb(s) => {
+                let chunk = &s[offset..offset + 8];
+                for i in 0..8 {
+                    lin_r[i] = lut[chunk[i].r as usize];
+                    lin_g[i] = lut[chunk[i].g as usize];
+                    lin_b[i] = lut[chunk[i].b as usize];
+                }
+            }
+            PixelSlice::Rgba(s) => {
+                let chunk = &s[offset..offset + 8];
+                for i in 0..8 {
+                    lin_r[i] = lut[chunk[i].r as usize];
+                    lin_g[i] = lut[chunk[i].g as usize];
+                    lin_b[i] = lut[chunk[i].b as usize];
+                }
+            }
         }
-        let (l_out, a_out, b_out) = custom_to_oklab_8x::<_, RELAXED_FUSES>(
+        let (ls, as_, bs) = custom_to_oklab_8x::<_, RELAXED_FUSES>(
             token, m1_00, m1_01, m1_02, m1_10, m1_11, m1_12, m1_20, m1_21, m1_22, m2_00, m2_01,
             m2_02, m2_10, m2_11, m2_12, m2_20, m2_21, m2_22, lin_r, lin_g, lin_b,
         );
-        for i in 0..8 {
-            out[base + i] = O::from_lab(l_out[i], a_out[i], b_out[i]);
-        }
+        out.write_chunk(offset, 8, ls, as_, bs);
+        offset += 8;
     }
-    if remainder > 0 {
-        let base = chunks * 8;
+    let rem = total - offset;
+    if rem > 0 {
         let mut lin_r = [0.0f32; 8];
         let mut lin_g = [0.0f32; 8];
         let mut lin_b = [0.0f32; 8];
-        for i in 0..remainder {
-            let (r, g, b) = pixels[base + i].rgb();
-            lin_r[i] = lut[r as usize];
-            lin_g[i] = lut[g as usize];
-            lin_b[i] = lut[b as usize];
+        match pixels {
+            PixelSlice::Rgb(s) => {
+                for (i, p) in s[offset..total].iter().enumerate() {
+                    lin_r[i] = lut[p.r as usize];
+                    lin_g[i] = lut[p.g as usize];
+                    lin_b[i] = lut[p.b as usize];
+                }
+            }
+            PixelSlice::Rgba(s) => {
+                for (i, p) in s[offset..total].iter().enumerate() {
+                    lin_r[i] = lut[p.r as usize];
+                    lin_g[i] = lut[p.g as usize];
+                    lin_b[i] = lut[p.b as usize];
+                }
+            }
         }
-        let (l_out, a_out, b_out) = custom_to_oklab_8x::<_, RELAXED_FUSES>(
+        let (ls, as_, bs) = custom_to_oklab_8x::<_, RELAXED_FUSES>(
             token, m1_00, m1_01, m1_02, m1_10, m1_11, m1_12, m1_20, m1_21, m1_22, m2_00, m2_01,
             m2_02, m2_10, m2_11, m2_12, m2_20, m2_21, m2_22, lin_r, lin_g, lin_b,
         );
-        for i in 0..remainder {
-            out[base + i] = O::from_lab(l_out[i], a_out[i], b_out[i]);
-        }
+        out.write_chunk(offset, rem, ls, as_, bs);
     }
 }
 
@@ -542,109 +764,129 @@ pub(crate) fn oklab_grid_labs_for(bounds: (f32, f32, f32)) -> alloc::borrow::Cow
 
 // --- Platform-specific entry points ---
 
+#[cfg(target_arch = "wasm32")]
+#[archmage::attune(wrap, inline(never))]
+fn oklab_cbrt_wasm128_t(
+    _token: archmage::Wasm128Token,
+    value: f32x8<archmage::Wasm128Token>,
+) -> f32x8<archmage::Wasm128Token> {
+    value.cbrt::<{ OKLAB_ROOT.bits() }>()
+}
+
+#[inline(never)]
+fn oklab_cbrt_scalar(value: f32x8<archmage::ScalarToken>) -> f32x8<archmage::ScalarToken> {
+    value.cbrt::<{ OKLAB_ROOT.bits() }>()
+}
+
 #[cfg(target_arch = "x86_64")]
-#[archmage::arcane]
-fn batch_srgb_to_oklab_dispatch_v3<P: SrgbPixel, O: LabSlot>(
+#[archmage::attune(wrap, inline(never))]
+fn batch_srgb_to_oklab_dispatch_v3(
     token: archmage::X64V3Token,
-    pixels: &[P],
-    out: &mut [O],
+    pixels: PixelSlice<'_>,
+    out: LabOutSlice<'_>,
 ) {
-    batch_srgb_to_oklab_generic::<_, P, O, false>(token, pixels, out);
+    batch_srgb_to_oklab_generic::<_, false>(token, pixels, out);
 }
 
 #[cfg(target_arch = "aarch64")]
-#[archmage::arcane]
-fn batch_srgb_to_oklab_dispatch_neon<P: SrgbPixel, O: LabSlot>(
+#[archmage::attune(wrap, inline(never))]
+fn batch_srgb_to_oklab_dispatch_neon(
     token: archmage::NeonToken,
-    pixels: &[P],
-    out: &mut [O],
+    pixels: PixelSlice<'_>,
+    out: LabOutSlice<'_>,
 ) {
-    batch_srgb_to_oklab_generic::<_, P, O, false>(token, pixels, out);
+    batch_srgb_to_oklab_generic::<_, false>(token, pixels, out);
 }
 
 #[cfg(target_arch = "wasm32")]
-#[archmage::arcane]
-fn batch_srgb_to_oklab_dispatch_wasm128<P: SrgbPixel, O: LabSlot>(
+#[archmage::attune(wrap, inline(never))]
+fn batch_srgb_to_oklab_dispatch_wasm128(
     token: archmage::Wasm128Token,
-    pixels: &[P],
-    out: &mut [O],
+    pixels: PixelSlice<'_>,
+    out: LabOutSlice<'_>,
 ) {
     #[cfg(target_feature = "relaxed-simd")]
     {
         if relaxed_madd_fuses(token) {
-            batch_srgb_to_oklab_generic::<_, P, O, true>(token, pixels, out);
+            batch_srgb_to_oklab_generic::<_, true>(token, pixels, out);
         } else {
             // The scalar backend uses software FMA without another probe.
             batch_srgb_to_oklab_dispatch_scalar(archmage::ScalarToken, pixels, out);
         }
     }
     #[cfg(not(target_feature = "relaxed-simd"))]
-    batch_srgb_to_oklab_generic::<_, P, O, false>(token, pixels, out);
+    batch_srgb_to_oklab_generic::<_, false>(token, pixels, out);
 }
 
-fn batch_srgb_to_oklab_dispatch_scalar<P: SrgbPixel, O: LabSlot>(
+#[inline(never)]
+fn batch_srgb_to_oklab_dispatch_scalar(
     token: archmage::ScalarToken,
-    pixels: &[P],
-    out: &mut [O],
+    pixels: PixelSlice<'_>,
+    out: LabOutSlice<'_>,
 ) {
-    batch_srgb_to_oklab_generic::<_, P, O, false>(token, pixels, out);
+    batch_srgb_to_oklab_generic::<_, false>(token, pixels, out);
 }
 
 // --- Generic SIMD implementation ---
 
 #[inline(always)]
-fn batch_srgb_to_oklab_generic<
-    T: F32x8Convert,
-    P: SrgbPixel,
-    O: LabSlot,
-    const RELAXED_FUSES: bool,
->(
+fn batch_srgb_to_oklab_generic<T: SimdCbrt, const RELAXED_FUSES: bool>(
     token: T,
-    pixels: &[P],
-    out: &mut [O],
+    pixels: PixelSlice<'_>,
+    mut out: LabOutSlice<'_>,
 ) {
-    let chunks = pixels.len() / 8;
-    let remainder = pixels.len() % 8;
-
-    for c in 0..chunks {
-        let base = c * 8;
-
-        // Scalar LUT gather: 24 lookups into sRGB→linear table
+    debug_assert_eq!(pixels.len(), out.len());
+    let total = pixels.len();
+    let mut offset = 0;
+    while offset + 8 <= total {
         let mut lin_r = [0.0f32; 8];
         let mut lin_g = [0.0f32; 8];
         let mut lin_b = [0.0f32; 8];
-        for i in 0..8 {
-            let (r, g, b) = pixels[base + i].rgb();
-            lin_r[i] = linear_srgb::default::srgb_u8_to_linear(r);
-            lin_g[i] = linear_srgb::default::srgb_u8_to_linear(g);
-            lin_b[i] = linear_srgb::default::srgb_u8_to_linear(b);
+        match pixels {
+            PixelSlice::Rgb(s) => {
+                let chunk = &s[offset..offset + 8];
+                for i in 0..8 {
+                    lin_r[i] = linear_srgb::default::srgb_u8_to_linear(chunk[i].r);
+                    lin_g[i] = linear_srgb::default::srgb_u8_to_linear(chunk[i].g);
+                    lin_b[i] = linear_srgb::default::srgb_u8_to_linear(chunk[i].b);
+                }
+            }
+            PixelSlice::Rgba(s) => {
+                let chunk = &s[offset..offset + 8];
+                for i in 0..8 {
+                    lin_r[i] = linear_srgb::default::srgb_u8_to_linear(chunk[i].r);
+                    lin_g[i] = linear_srgb::default::srgb_u8_to_linear(chunk[i].g);
+                    lin_b[i] = linear_srgb::default::srgb_u8_to_linear(chunk[i].b);
+                }
+            }
         }
-
-        let (l_out, a_out, b_out) =
-            srgb_to_oklab_8x::<_, RELAXED_FUSES>(token, lin_r, lin_g, lin_b);
-
-        for i in 0..8 {
-            out[base + i] = O::from_lab(l_out[i], a_out[i], b_out[i]);
-        }
+        let (ls, as_, bs) = srgb_to_oklab_8x::<_, RELAXED_FUSES>(token, lin_r, lin_g, lin_b);
+        out.write_chunk(offset, 8, ls, as_, bs);
+        offset += 8;
     }
-
-    // Remainder: pad to 8 and run through SIMD to keep consistent precision
-    if remainder > 0 {
-        let base = chunks * 8;
+    let rem = total - offset;
+    if rem > 0 {
         let mut lin_r = [0.0f32; 8];
         let mut lin_g = [0.0f32; 8];
         let mut lin_b = [0.0f32; 8];
-        for i in 0..remainder {
-            let (r, g, b) = pixels[base + i].rgb();
-            lin_r[i] = linear_srgb::default::srgb_u8_to_linear(r);
-            lin_g[i] = linear_srgb::default::srgb_u8_to_linear(g);
-            lin_b[i] = linear_srgb::default::srgb_u8_to_linear(b);
+        match pixels {
+            PixelSlice::Rgb(s) => {
+                for (i, p) in s[offset..total].iter().enumerate() {
+                    lin_r[i] = linear_srgb::default::srgb_u8_to_linear(p.r);
+                    lin_g[i] = linear_srgb::default::srgb_u8_to_linear(p.g);
+                    lin_b[i] = linear_srgb::default::srgb_u8_to_linear(p.b);
+                }
+            }
+            PixelSlice::Rgba(s) => {
+                for (i, p) in s[offset..total].iter().enumerate() {
+                    lin_r[i] = linear_srgb::default::srgb_u8_to_linear(p.r);
+                    lin_g[i] = linear_srgb::default::srgb_u8_to_linear(p.g);
+                    lin_b[i] = linear_srgb::default::srgb_u8_to_linear(p.b);
+                }
+            }
         }
-        let (l_out, a_out, b_out) =
-            srgb_to_oklab_8x::<_, RELAXED_FUSES>(token, lin_r, lin_g, lin_b);
-        for i in 0..remainder {
-            out[base + i] = O::from_lab(l_out[i], a_out[i], b_out[i]);
-        }
+        let (ls, as_, bs) = srgb_to_oklab_8x::<_, RELAXED_FUSES>(token, lin_r, lin_g, lin_b);
+        out.write_chunk(offset, rem, ls, as_, bs);
     }
 }
 
@@ -654,7 +896,7 @@ fn batch_srgb_to_oklab_generic<
 /// Uses fused M1 and M2 matrices and the same cube-root graph on every backend.
 #[inline(always)]
 #[allow(clippy::excessive_precision)]
-fn srgb_to_oklab_8x<T: F32x8Convert, const RELAXED_FUSES: bool>(
+fn srgb_to_oklab_8x<T: SimdCbrt, const RELAXED_FUSES: bool>(
     token: T,
     lin_r: [f32; 8],
     lin_g: [f32; 8],
@@ -675,18 +917,14 @@ fn srgb_to_oklab_8x<T: F32x8Convert, const RELAXED_FUSES: bool>(
             ),
         )
     };
-    let cube_root = |value: f32x8<T>| {
-        #[cfg(all(target_arch = "wasm32", target_feature = "relaxed-simd"))]
-        if RELAXED_FUSES {
-            return value.cbrt::<{ OKLAB_ROOT.backend_dependent().bits() }>();
-        }
-        value.cbrt::<{ OKLAB_ROOT.bits() }>()
-    };
 
     // Linear sRGB to LMS, then LMS^(1/3) to OKLab.
-    let l = cube_root(dot(r, g, b, 0.4122214708, 0.5363325363, 0.0514459929));
-    let m = cube_root(dot(r, g, b, 0.2119034982, 0.6806995451, 0.1073969566));
-    let s = cube_root(dot(r, g, b, 0.0883024619, 0.2817188376, 0.6299787005));
+    let l =
+        token.oklab_cbrt::<RELAXED_FUSES>(dot(r, g, b, 0.4122214708, 0.5363325363, 0.0514459929));
+    let m =
+        token.oklab_cbrt::<RELAXED_FUSES>(dot(r, g, b, 0.2119034982, 0.6806995451, 0.1073969566));
+    let s =
+        token.oklab_cbrt::<RELAXED_FUSES>(dot(r, g, b, 0.0883024619, 0.2817188376, 0.6299787005));
 
     let ok_l = dot(l, m, s, 0.2104542553, 0.7936177850, -0.0040720468);
     let ok_a = dot(l, m, s, 1.9779984951, -2.4285922050, 0.4505937099);
@@ -1138,7 +1376,8 @@ fn palette_nearest_generic<T: F32x8Convert, const RELAXED_FUSES: bool>(
 
 /// Exact full-palette SIMD nearest-neighbor search using an already-hoisted
 /// `#[archmage::attune]` token (avoids per-pixel runtime dispatch when the
-/// caller does not have an `nn_cache`).
+/// caller does not have an `nn_cache`). Kept inline so uncached error-diffusion
+/// loops avoid per-pixel call overhead.
 #[inline(always)]
 pub(crate) fn palette_nearest_with_token<T: F32x8Convert>(
     token: T,
@@ -1251,6 +1490,9 @@ fn update_best_from_block<T: F32x8Convert>(
 
 /// SIMD seeded nearest-neighbor search over raw `(centroids, half_min_sep_sq, nbr_blocks)`.
 /// Shared by `median_cut` k-means pixel refinement and `Palette`.
+///
+/// Kept inline inside hoisted `#[archmage::attune]` error-diffusion loops so
+/// Voronoi-miss pixels avoid per-pixel call/spill overhead.
 #[inline(always)]
 pub(crate) fn nearest_seeded_raw_simd<T: F32x8Convert>(
     token: T,
@@ -1261,17 +1503,16 @@ pub(crate) fn nearest_seeded_raw_simd<T: F32x8Convert>(
     seed: u8,
 ) -> (u8, f32) {
     let s = seed as usize;
-    let mut best_idx = seed;
     let mut best_dist = color.distance_sq(entries[s]);
     if best_dist < half_min_sep_sq[s] {
-        return (best_idx, best_dist);
+        return (seed, best_dist);
     }
-    let d_seed = best_dist;
+    let mut best_idx = seed;
     update_best_from_block(
         token,
         &blocks[s],
         color,
-        d_seed,
+        best_dist,
         &mut best_idx,
         &mut best_dist,
     );
@@ -1297,27 +1538,19 @@ pub(crate) fn nearest_seeded_simd<T: F32x8Convert>(
     )
 }
 
-/// SIMD two-seed nearest-neighbor search returning `(best_idx, best_dist_sq)`.
-///
-/// Checks the exact Voronoi ball on `seed1` BEFORE computing the secondary
-/// OKLab-cache seed, saving the float-to-int OKLab cache lookup on every
-/// Voronoi-hit pixel.
 #[inline(always)]
-pub(crate) fn nearest_seeded_oklab_fallback_simd<T: F32x8Convert>(
+fn nearest_seeded_oklab_fallback_slow_impl<T: F32x8Convert>(
     token: T,
     palette: &crate::palette::Palette,
     color: OKLab,
     seed1: u8,
+    d1_seed: f32,
 ) -> (u8, f32) {
     let entries = palette.entries_oklab();
     let half_min_sep = palette.half_min_sep_sq();
     let s1 = seed1 as usize;
     let mut best_idx = seed1;
-    let mut best_dist = color.distance_sq(entries[s1]);
-    if best_dist < half_min_sep[s1] {
-        return (best_idx, best_dist);
-    }
-    let d1_seed = best_dist;
+    let mut best_dist = d1_seed;
 
     let seed2 = palette.nearest_cached_oklab(color);
     let blocks = palette.nbr_blocks();
@@ -1355,10 +1588,30 @@ pub(crate) fn nearest_seeded_oklab_fallback_simd<T: F32x8Convert>(
     (best_idx, best_dist)
 }
 
-/// SIMD seeded top-4 search returning both indices and squared distances,
-/// pruning any neighbor whose distance strictly exceeds `max_dist_sq`.
+/// SIMD two-seed nearest-neighbor search returning `(best_idx, best_dist_sq)`.
+///
+/// Checks the exact Voronoi ball on `seed1` BEFORE computing the secondary
+/// OKLab-cache seed, saving the float-to-int OKLab cache lookup on every
+/// Voronoi-hit pixel. Kept inline in hoisted error-diffusion loops.
 #[inline(always)]
-pub(crate) fn k_nearest_seeded_dists_simd<T: F32x8Convert>(
+pub(crate) fn nearest_seeded_oklab_fallback_simd<T: F32x8Convert>(
+    token: T,
+    palette: &crate::palette::Palette,
+    color: OKLab,
+    seed1: u8,
+) -> (u8, f32) {
+    let entries = palette.entries_oklab();
+    let half_min_sep = palette.half_min_sep_sq();
+    let s1 = seed1 as usize;
+    let best_dist = color.distance_sq(entries[s1]);
+    if best_dist < half_min_sep[s1] {
+        return (seed1, best_dist);
+    }
+    nearest_seeded_oklab_fallback_slow_impl(token, palette, color, seed1, best_dist)
+}
+
+#[inline(always)]
+fn k_nearest_seeded_dists_impl<T: F32x8Convert>(
     token: T,
     palette: &crate::palette::Palette,
     color: OKLab,
@@ -1469,11 +1722,45 @@ pub(crate) fn k_nearest_seeded_dists_simd<T: F32x8Convert>(
     filled
 }
 
-/// SIMD seeded top-K (`K <= 8`) search within `max_dist_sq`, sorted by ascending
-/// distance with exact insertion-order tie-breaking matching `Palette::k_nearest_seeded`.
+#[archmage::attune(_*_t, inline(never))]
+fn k_nearest_seeded_dists_tier(
+    token: Token,
+    palette: &crate::palette::Palette,
+    color: OKLab,
+    seed: u8,
+    max_dist_sq: f32,
+    out_idx: &mut [u8],
+    out_dist: &mut [f32],
+) -> usize {
+    k_nearest_seeded_dists_impl(token, palette, color, seed, max_dist_sq, out_idx, out_dist)
+}
+
+/// SIMD seeded top-4 search returning both indices and squared distances,
+/// pruning any neighbor whose distance strictly exceeds `max_dist_sq`.
+#[inline(always)]
+pub(crate) fn k_nearest_seeded_dists_simd<T: F32x8Convert>(
+    token: T,
+    palette: &crate::palette::Palette,
+    color: OKLab,
+    seed: u8,
+    max_dist_sq: f32,
+    out_idx: &mut [u8],
+    out_dist: &mut [f32],
+) -> usize {
+    dispatch_outlined_token!(
+        token,
+        k_nearest_seeded_dists_tier_v3_t,
+        k_nearest_seeded_dists_tier_neon_t,
+        k_nearest_seeded_dists_tier_wasm128_t,
+        k_nearest_seeded_dists_tier_scalar_t,
+        k_nearest_seeded_dists_impl,
+        (palette, color, seed, max_dist_sq, out_idx, out_dist)
+    )
+}
+
 #[cfg(feature = "joint")]
 #[inline(always)]
-pub(crate) fn k_nearest_seeded_within_simd<T: F32x8Convert>(
+fn k_nearest_seeded_within_impl<T: F32x8Convert>(
     token: T,
     palette: &crate::palette::Palette,
     color: OKLab,
@@ -1549,6 +1836,42 @@ pub(crate) fn k_nearest_seeded_within_simd<T: F32x8Convert>(
         out_idx[i] = best[i].0;
     }
     filled
+}
+
+#[cfg(feature = "joint")]
+#[archmage::attune(_*_t, inline(never))]
+fn k_nearest_seeded_within_tier(
+    token: Token,
+    palette: &crate::palette::Palette,
+    color: OKLab,
+    seed: u8,
+    max_dist_sq: f32,
+    out_idx: &mut [u8],
+) -> usize {
+    k_nearest_seeded_within_impl(token, palette, color, seed, max_dist_sq, out_idx)
+}
+
+/// SIMD seeded top-K (`K <= 8`) search within `max_dist_sq`, sorted by ascending
+/// distance with exact insertion-order tie-breaking matching `Palette::k_nearest_seeded`.
+#[cfg(feature = "joint")]
+#[inline(always)]
+pub(crate) fn k_nearest_seeded_within_simd<T: F32x8Convert>(
+    token: T,
+    palette: &crate::palette::Palette,
+    color: OKLab,
+    seed: u8,
+    max_dist_sq: f32,
+    out_idx: &mut [u8],
+) -> usize {
+    dispatch_outlined_token!(
+        token,
+        k_nearest_seeded_within_tier_v3_t,
+        k_nearest_seeded_within_tier_neon_t,
+        k_nearest_seeded_within_tier_wasm128_t,
+        k_nearest_seeded_within_tier_scalar_t,
+        k_nearest_seeded_within_impl,
+        (palette, color, seed, max_dist_sq, out_idx)
+    )
 }
 
 /// 8-wide AoSoA chunk of 4D OKLabA centroids (128 bytes = 2 cache lines),
@@ -1995,26 +2318,8 @@ fn search_semi_slabs<T: F32x8Convert>(
     }
 }
 
-/// Exact SIMD 4D OKLabA nearest-neighbor search (called inside hoisted
-/// `#[archmage::attune]` loops). Matches `Palette::nearest_with_alpha` and
-/// `OKLabA::distance_sq` arithmetic and lowest-index tie-breaking bit-for-bit.
 #[inline(always)]
-pub(crate) fn nearest_alpha_simd<T: F32x8Convert>(
-    token: T,
-    pal: &PaletteSimdAlpha,
-    color: OKLab,
-    alpha: f32,
-) -> u8 {
-    nearest_alpha_seeded_simd(token, pal, color, alpha, f32::INFINITY, pal.start as u8)
-}
-
-/// Exact SIMD 4D OKLabA nearest-neighbor search seeded with an upper-bound
-/// `(init_best_d, init_best_idx)` from a known valid palette entry.
-///
-/// The tighter initial `best_d` immediately prunes distant alpha/luminance
-/// slabs while preserving bit-identical lowest-index tie-breaking.
-#[inline(always)]
-pub(crate) fn nearest_alpha_seeded_simd<T: F32x8Convert>(
+fn nearest_alpha_seeded_impl<T: F32x8Convert>(
     token: T,
     pal: &PaletteSimdAlpha,
     color: OKLab,
@@ -2058,9 +2363,10 @@ pub(crate) fn nearest_alpha_seeded_simd<T: F32x8Convert>(
         return best_idx;
     }
 
+    // Opaque queries (`alpha >= 1.0`) search opaque slabs first to establish a
+    // tight bound before semi-transparent slabs; semi-transparent queries search
+    // semi slabs first.
     if alpha >= 1.0 {
-        // Opaque query: search luminance-sorted opaque slabs first to establish
-        // a tight bound, then prune almost all semi-transparent slabs in 1 check.
         search_opaque_slabs(
             token,
             pal,
@@ -2085,8 +2391,6 @@ pub(crate) fn nearest_alpha_seeded_simd<T: F32x8Convert>(
             &mut best_idx,
         );
     } else {
-        // Semi-transparent query: search alpha-sorted semi slabs first, then
-        // skip all opaque slabs in 1 compare unless `(alpha - 1)² <= best_d`.
         search_semi_slabs(
             token,
             pal,
@@ -2115,6 +2419,61 @@ pub(crate) fn nearest_alpha_seeded_simd<T: F32x8Convert>(
     best_idx
 }
 
+#[inline(always)]
+fn nearest_alpha_opaque_impl<T: F32x8Convert>(
+    token: T,
+    pal: &PaletteSimdAlpha,
+    color: OKLab,
+) -> u8 {
+    let ql = f32x8::splat_t(token, color.l);
+    let qa = f32x8::splat_t(token, color.a);
+    let qb = f32x8::splat_t(token, color.b);
+    let mut best_d = f32::INFINITY;
+    let mut best_idx = pal.start as u8;
+    search_opaque_slabs(
+        token,
+        pal,
+        color,
+        1.0,
+        ql,
+        qa,
+        qb,
+        &mut best_d,
+        &mut best_idx,
+    );
+    best_idx
+}
+
+/// Exact SIMD 4D OKLabA nearest-neighbor search (called inside hoisted
+/// `#[archmage::attune]` loops). Matches `Palette::nearest_with_alpha` and
+/// `OKLabA::distance_sq` arithmetic and lowest-index tie-breaking bit-for-bit.
+#[inline(always)]
+pub(crate) fn nearest_alpha_simd<T: F32x8Convert>(
+    token: T,
+    pal: &PaletteSimdAlpha,
+    color: OKLab,
+    alpha: f32,
+) -> u8 {
+    nearest_alpha_seeded_simd(token, pal, color, alpha, f32::INFINITY, pal.start as u8)
+}
+
+/// Exact SIMD 4D OKLabA nearest-neighbor search seeded with an upper-bound
+/// `(init_best_d, init_best_idx)` from a known valid palette entry.
+///
+/// Kept inline inside hoisted `#[archmage::attune]` error-diffusion loops to
+/// avoid per-pixel call overhead on ARM64 and Wasm.
+#[inline(always)]
+pub(crate) fn nearest_alpha_seeded_simd<T: F32x8Convert>(
+    token: T,
+    pal: &PaletteSimdAlpha,
+    color: OKLab,
+    alpha: f32,
+    init_best_d: f32,
+    init_best_idx: u8,
+) -> u8 {
+    nearest_alpha_seeded_impl(token, pal, color, alpha, init_best_d, init_best_idx)
+}
+
 /// Exact SIMD 4D OKLabA nearest-neighbor search with opaque-pixel preservation.
 ///
 /// When `require_opaque` is true (`pixel.a == 255`) and the palette has at
@@ -2129,23 +2488,7 @@ pub(crate) fn nearest_alpha_for_pixel_simd<T: F32x8Convert>(
     require_opaque: bool,
 ) -> u8 {
     if require_opaque && !pal.opaque_chunks.is_empty() {
-        let ql = f32x8::splat_t(token, color.l);
-        let qa = f32x8::splat_t(token, color.a);
-        let qb = f32x8::splat_t(token, color.b);
-        let mut best_d = f32::INFINITY;
-        let mut best_idx = pal.start as u8;
-        search_opaque_slabs(
-            token,
-            pal,
-            color,
-            1.0,
-            ql,
-            qa,
-            qb,
-            &mut best_d,
-            &mut best_idx,
-        );
-        return best_idx;
+        return nearest_alpha_opaque_impl(token, pal, color);
     }
     nearest_alpha_simd(token, pal, color, alpha)
 }
@@ -2443,14 +2786,9 @@ fn search_semi_slabs_topk<T: F32x8Convert>(
     }
 }
 
-/// Exact SIMD 4D OKLabA K-nearest search within `max_dist_sq`, sorted by
-/// ascending distance (breaking ties by lowest palette index).
-///
-/// When `require_opaque` is true, only `opaque_chunks` are searched so opaque
-/// pixels never adopt semi-transparent palette entries.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn k_nearest_alpha_simd<T: F32x8Convert>(
+fn k_nearest_alpha_impl<T: F32x8Convert>(
     token: T,
     pal: &PaletteSimdAlpha,
     color: OKLab,
@@ -2522,6 +2860,66 @@ pub(crate) fn k_nearest_alpha_simd<T: F32x8Convert>(
     found
 }
 
+#[archmage::attune(_*_t, inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn k_nearest_alpha_tier(
+    token: Token,
+    pal: &PaletteSimdAlpha,
+    color: OKLab,
+    alpha: f32,
+    require_opaque: bool,
+    max_dist_sq: f32,
+    out_idx: &mut [u8],
+    out_dist: &mut [f32],
+) -> usize {
+    k_nearest_alpha_impl(
+        token,
+        pal,
+        color,
+        alpha,
+        require_opaque,
+        max_dist_sq,
+        out_idx,
+        out_dist,
+    )
+}
+
+/// Exact SIMD 4D OKLabA K-nearest search within `max_dist_sq`, sorted by
+/// ascending distance (breaking ties by lowest palette index).
+///
+/// When `require_opaque` is true, only `opaque_chunks` are searched so opaque
+/// pixels never adopt semi-transparent palette entries.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn k_nearest_alpha_simd<T: F32x8Convert>(
+    token: T,
+    pal: &PaletteSimdAlpha,
+    color: OKLab,
+    alpha: f32,
+    require_opaque: bool,
+    max_dist_sq: f32,
+    out_idx: &mut [u8],
+    out_dist: &mut [f32],
+) -> usize {
+    dispatch_outlined_token!(
+        token,
+        k_nearest_alpha_tier_v3_t,
+        k_nearest_alpha_tier_neon_t,
+        k_nearest_alpha_tier_wasm128_t,
+        k_nearest_alpha_tier_scalar_t,
+        k_nearest_alpha_impl,
+        (
+            pal,
+            color,
+            alpha,
+            require_opaque,
+            max_dist_sq,
+            out_idx,
+            out_dist
+        )
+    )
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
@@ -2540,7 +2938,11 @@ mod tests {
         let mut actual = [[0.0; 3]; 33];
         let mut scalar = [[0.0; 3]; 33];
         batch_srgb_to_oklab(&pixels, &mut actual);
-        batch_srgb_to_oklab_dispatch_scalar(archmage::ScalarToken, &pixels, &mut scalar);
+        batch_srgb_to_oklab_dispatch_scalar(
+            archmage::ScalarToken,
+            PixelSlice::Rgb(&pixels),
+            LabOutSlice::Triples(&mut scalar),
+        );
         assert_eq!(
             actual.map(|pixel| pixel.map(f32::to_bits)),
             scalar.map(|pixel| pixel.map(f32::to_bits)),
