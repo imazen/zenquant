@@ -9,7 +9,7 @@
 //! Defaults to CID22-512/training corpus.
 
 use butteraugli::ButteraugliParams;
-use fast_ssim2::{PixelSlice, compute_ssimulacra2};
+use fast_ssim2::{PixelFormat, PixelView, compute_ssimulacra2};
 use imgref::ImgVec;
 use rgb::RGB8;
 use std::path::PathBuf;
@@ -154,10 +154,20 @@ fn main() {
                 .collect();
 
             // SSIMULACRA2
-            let ref_img_ss =
-                PixelSlice::from(imgref::ImgRef::new(&pixels[..], width, height)).erase();
-            let test_img_ss =
-                PixelSlice::from(imgref::ImgRef::new(&quant_pixels[..], width, height)).erase();
+            let ref_img_ss = PixelView::from_bytes(
+                bytemuck::cast_slice(&pixels[..]),
+                width as u32,
+                height as u32,
+                PixelFormat::RGB8_SRGB,
+            )
+            .unwrap();
+            let test_img_ss = PixelView::from_bytes(
+                bytemuck::cast_slice(&quant_pixels[..]),
+                width as u32,
+                height as u32,
+                PixelFormat::RGB8_SRGB,
+            )
+            .unwrap();
             let ss2 = compute_ssimulacra2(&ref_img_ss, &test_img_ss).unwrap_or(f64::NAN);
 
             // Butteraugli

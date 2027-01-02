@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+### QUEUED BREAKING CHANGES
+
+- _None._
+
+## [0.3.0] - 2027-01-02
+
+### Breaking changes
+
+- Raised MSRV from Rust 1.92 to Rust 1.93.
+- With default features disabled, enable `rgb-interop` for RGB slice APIs or `imgref-interop` for both adapters. Default builds continue to expose both.
+
 ### Added
 
 - **Decoupled compute effort & size-optimization axes**:
@@ -36,18 +47,17 @@
 - Exclude `palette.transparent_index()` from ordered projection neighbor tables even for opaque RGB input, preventing transparent holes when remapping RGB frames onto an RGBA palette.
 - Prevent run-length bias in `FloydSteinbergIgn` from reinstating a salt pixel rejected by the salt guard (output changes slightly under `RunPriority::Compression`).
 - Apply the `0.05` OKLab(A) incoming error-radius clamp consistently to binary-alpha and full-alpha RGBA `FloydSteinberg` / `FloydSteinbergIgn` paths (matching RGB and preventing error runaway across sparse alpha ramps while keeping `a == 255` opaque pixels pinned to `alpha = 1.0`).
+- **Hue-salt, neutral-tint, and ordered edge-halo artifact suppression**: defaulted `OptimizeFor::Quality` to `FloydSteinbergIgn` v2, guarded cross-hue salt and neutral-chroma tint across `Balanced`, `Quality`, and `Size` (`joint`) modes, tightened ordered-dither LUT seeding and `EdgeSpanRing` boundary checks to eliminate gray halos outside crisp polygon edges, and added palette-aware artifact regression tests.
 
 ### Performance
 
-- Bit-exact pipeline speedups (measured with paired `zenbench`, runtime AVX2/FMA dispatch, no `target-cpu=native`; see `performance.md`):
+- **Wasm128 (`+simd128`) 1.5×–5.4× faster and 50–64% smaller**: added native 4-wide (`f32x4`) Wasm128 OKLab batch kernels, enabled `BackendDependent` `cbrtf` and native multiply-add on `wasm32`, outlined duplicated Wasm helpers, replaced std `quicksort` in `sort_f32_u32` with a compact insertion+heapsort, and vectorized 3-color ordered projection with overlapping SIMD tails (-20% to -27% on 4K `e2e_ordered`).
+- **Native & Wasm codegen outlining (folded from #46)**: type-erased OKLab batch conversion (`PixelSlice`/`LabOutSlice`), outlined scalar `cbrt` (`SimdCbrt`), and outlined `k_nearest_*` helpers across all SIMD tiers via zero-cost token downcasting (`0` `__simd_inner_*` shims).
+- **Bit-exact pipeline speedups** (measured with paired `zenbench`, runtime AVX2/FMA dispatch, no `target-cpu=native`; see `performance.md`):
   - `PngJoint` **2.12× faster** (-52.8%): undo-log `Predictor::feed_row_trial`, O(1) `Box<HcMatchfinder>` pointer swaps with a single reused snapshot buffer, direct-sum stack Huffman bit estimation, dead pending-row pass removal, filter-specialized scratch-reusing DP, and SIMD RGB candidate building.
   - Display P3 (`color-spaces`) **1.72× faster** (-42.0%): eliminated closures inside `#[archmage::arcane]` `batch_custom_to_oklab_generic` so all SIMD ops inline (bringing Display P3 within 1% of sRGB).
   - `OptimizeFor::Quality` **1.31× faster** (-23.5%): L-sorted AoSoA chunks with 4×`f32x8` SIMD chunk-bound bitmask pruning in 3D MacQueen k-means.
   - Small images (64×64) **1.22× faster** (-18.2%) and general RGB/RGBA **1.02–1.06× faster**: static `OnceLock` caching of the constant 4096-entry sRGB/OKLab NN grids under `std`, 2-query-at-a-time `PaletteSimd::nearest_batch`, 256-byte cache-line-split `NbrBlock` with `quarter_sep_8` half-block skipping, AoS k-means accumulators, and opaque Voronoi + seeded slab pruning in 4D alpha refinement.
-
-### QUEUED BREAKING CHANGES
-
-- With default features disabled, enable `rgb-interop` for RGB slice APIs or `imgref-interop` for both adapters. Default builds continue to expose both.
 
 ## [0.2.1] - 2026-12-20
 

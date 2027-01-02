@@ -5,7 +5,7 @@
 [![crates.io](https://img.shields.io/crates/v/zenquant?style=flat-square)](https://crates.io/crates/zenquant)
 [![docs.rs](https://img.shields.io/docsrs/zenquant/latest?style=flat-square)](https://docs.rs/zenquant/latest/zenquant/)
 [![deps.rs](https://deps.rs/crate/zenquant/latest/status.svg?style=flat-square)](https://deps.rs/crate/zenquant)
-[![MSRV](https://img.shields.io/badge/MSRV-1.92-52525b?style=flat-square)](https://github.com/imazen/zenquant/blob/main/Cargo.toml)
+[![MSRV](https://img.shields.io/badge/MSRV-1.93-52525b?style=flat-square)](https://github.com/imazen/zenquant/blob/main/Cargo.toml)
 [![codecov](https://img.shields.io/codecov/c/github/imazen/zenquant/main?style=flat-square)](https://codecov.io/gh/imazen/zenquant)
 [![crates.io downloads](https://img.shields.io/crates/d/zenquant?style=flat-square)](https://crates.io/crates/zenquant)
 <!-- crates.io:skip-end -->
@@ -20,13 +20,13 @@
 
 zenquant converts truecolor images into palettes of up to 256 colors, using perceptual masking to preserve subtle gradients and format-specific tuning to reduce indexed image size.
 
-`no_std` + `alloc` · `#![forbid(unsafe_code)]` · Rust 1.92 · x86-64, AArch64 and wasm32 SIMD · commercial or AGPL-3.0
+Pure safe-Rust · `no_std` + `alloc` · Rust 1.93 · x86-64, AArch64 and wasm32 SIMD · commercial or AGPL-3.0
 
 ## Quick start
 
 ```toml
 [dependencies]
-zenquant = "0.2.1"
+zenquant = "0.3.0"
 ```
 
 ```rust
@@ -64,7 +64,8 @@ Encoders that always supply RGBA8 can use `quantize_rgba_view`,
 binary.
 
 - **Transparency and animation.** Use `quantize_rgba` for per-entry alpha or GIF transparency. Use `build_palette_rgba` with `QuantizeResult::temporal_remapper` for shimmer-free frame remapping, and `SceneDetector` / `detect_scene_cuts_rgba` to split palettes at scene cuts.
-- **Quality and resource limits.** Pick `OptimizeFor::Balanced` (default) or `OptimizeFor::Quality` with `with_optimize_for`, set an estimated quality floor with `with_min_ssim2`, and cap input size with `with_max_pixels` (default 120 million pixels).
+- **Effort, optimization goal, and dithering.** Separate compute budget (`Effort::Fast`, `Balanced`, `Best` via `with_effort`) from output goal (`OptimizeFor::Balanced`, `Quality`, or `Size` via `with_optimize_for`), toggle PNG joint DEFLATE optimization with `with_joint(true)` (`joint` feature), or choose a dithering strategy directly with `with_dither` (`Dither::Ordered`, `OrderedFast`, `FloydSteinbergIgn`, `None`, etc.).
+- **Quality targets and resource limits.** Auto-tune to an estimated quality target with `with_target_ssim2`, enforce a floor with `with_min_ssim2`, and cap input size with `with_max_pixels` (default 120 million pixels).
 - **Errors and cancellation.** `zenquant::Result<T>` carries `whereat::At<QuantizeError>`. Use `error.error()` to inspect the variant and `error.full_trace()` to log the origin and context. The `*_with_stop` entry points accept an `enough::Stop` token and record where a stop was observed.
 
 [Usage guide and examples](https://github.com/imazen/zenquant/blob/main/docs/usage.md)
@@ -86,7 +87,7 @@ The historical March 2026 comparison measures palette quality and encoded PNG an
 
 ## AI-Generated Code Notice
 
-Developed with AI coding assistance. Review code on critical paths before production use.
+Developed with AI coding assistance. Not all code has been manually line-reviewed; review critical paths before production use.
 
 ## License & Support
 
@@ -94,16 +95,16 @@ Developed with AI coding assistance. Review code on critical paths before produc
 
 Imazen has maintained open-source imaging software since 2011. Commercial licenses and support plans help fund its continued maintenance.
 
-**Engineering & QA.** CI checks Rust 1.92 and tests across Linux, macOS, and Windows. Coverage and versioned output-parity checks run on GitHub Actions.
+**Engineering & QA.** CI checks Rust 1.93 and tests across Linux, macOS, and Windows. Coverage and versioned output-parity checks run on GitHub Actions.
 
 - **Commercial permissive ($1+).** Eligible startups and open-source projects can get a $1 license. Subscription pricing scales by organization size and includes commercial use under Apache-like terms. [Commercial license](https://github.com/imazen/zenquant/blob/main/LICENSE-COMMERCIAL) · [Pricing and 60-day trial](https://www.imazen.io/pricing)
 - **AGPL-3.0.** Use under the GNU Affero General Public License. [License text](https://github.com/imazen/zenquant/blob/main/LICENSE-AGPL3)
 
 ### Production Supply Chain
 
-- **Imazen-maintained.** `linear-srgb` and `magemath` handle color math. `archmage` and `magetypes` provide SIMD dispatch and vector types. `enough` provides cancellation, and `whereat` records error locations.
-- **External direct dependencies.** `rgb` and `imgref` provide pixel types and strided image views. `num-traits` exposes portable math backed by `libm` for `no_std`. `thiserror` and its compile-time companion `thiserror-impl` derive the error implementation.
-- **Transitive dependencies.** `bytemuck` provides pixel casts, and `safe_unaligned_simd` supplies SIMD loads and stores. The remaining dependencies support compile-time macros and platform CPU feature detection.
+- **Imazen-maintained.** `zenpixels` (plus optional `zenpixels-convert` under `color-spaces`) provides pixel views and color-space definitions. `linear-srgb` and `magemath` handle color math. `archmage` and `magetypes` provide SIMD dispatch and vector types. `how-far` and `enough` provide cooperative cancellation, and `whereat` records error locations.
+- **External direct dependencies.** `bytemuck` provides safe pixel casts. `num-traits` exposes portable math backed by `libm` for `no_std`. `thiserror` (and `thiserror-impl`) derives error implementations. Optional `rgb` and `imgref` provide slice and strided image adapters.
+- **Transitive dependencies.** `safe_unaligned_simd` supplies SIMD loads and stores; remaining transitive crates handle compile-time macros and platform CPU feature detection.
 
 ## Part of the Imazen Ecosystem
 

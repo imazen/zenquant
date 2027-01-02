@@ -37,7 +37,7 @@ pub enum Effort {
 ///
 /// Renamed to [`Effort`] because this axis controls compute budget rather than
 /// the quality-vs-size tradeoff (which is controlled by [`OptimizeFor`]).
-#[deprecated(since = "0.2.2", note = "use `Effort` instead")]
+#[deprecated(since = "0.3.0", note = "use `Effort` instead")]
 #[allow(deprecated)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -185,7 +185,7 @@ pub enum OutputFormat {
     /// (output differs slightly because `PngJoint` uses a lower legacy dither
     /// strength default of `0.3` instead of `0.7`).
     #[deprecated(
-        since = "0.2.2",
+        since = "0.3.0",
         note = "use `OutputFormat::Png` with `QuantizeConfig::with_joint(true)` or `OptimizeFor::Size` instead"
     )]
     PngJoint,
@@ -194,7 +194,7 @@ pub enum OutputFormat {
     /// `Dither::BlueNoise` at strength `0.1`, whereas `OptimizeFor::Size` uses
     /// low-strength adaptive dithering).
     #[deprecated(
-        since = "0.2.2",
+        since = "0.3.0",
         note = "use `OutputFormat::Png` with `OptimizeFor::Size` instead"
     )]
     PngMinSize,
@@ -585,7 +585,7 @@ impl QuantizeConfig {
     }
 
     /// Deprecated alias for [`Self::with_effort`].
-    #[deprecated(since = "0.2.2", note = "use `with_effort` instead")]
+    #[deprecated(since = "0.3.0", note = "use `with_effort` instead")]
     #[allow(deprecated)]
     #[must_use]
     pub fn with_quality(mut self, q: Quality) -> Self {

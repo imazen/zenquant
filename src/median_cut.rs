@@ -1353,7 +1353,7 @@ fn refine_rgba_assign_tier(
 
 /// Pixel-level k-means refinement using pre-computed OKLab values.
 ///
-/// Same as [`refine_against_pixels`] but skips the sRGB→OKLab batch conversion.
+/// Skips the sRGB→OKLab batch conversion by accepting pre-converted `labs`.
 /// The `pixels` parameter is still needed for the sRGB NN cache lookup.
 #[cfg(any(test, feature = "_dev"))]
 pub fn refine_against_pixels_from_labs(

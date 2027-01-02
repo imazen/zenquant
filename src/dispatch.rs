@@ -17,7 +17,7 @@ pub struct EffectiveDispatch {
     /// Compute effort after any target-tier override.
     pub effort: Effort,
     /// Deprecated mirror of [`Self::effort`].
-    #[deprecated(since = "0.2.2", note = "use `effort` instead")]
+    #[deprecated(since = "0.3.0", note = "use `effort` instead")]
     #[allow(deprecated)]
     pub quality: Quality,
     /// `Quality`, `Balanced` or `Compression`, after target-tier override.

@@ -180,35 +180,45 @@ match zenquant::quantize(&pixels, width, height, &config) {
 
 Quality metrics and `with_min_ssim2` enforcement also work on the `remap()` path, so you get per-frame quality measurement when using shared palettes for animation.
 
-## Quality presets and optimization target
+## Effort, optimization target, and dithering
 
 ```rust
-use zenquant::{OptimizeFor, OutputFormat, Quality, QuantizeConfig};
+use zenquant::{Dither, Effort, OptimizeFor, OutputFormat, QuantizeConfig};
 
+// Effort controls CPU budget independently of the output goal:
 // Fast uses uniform weights and histogram-level refinement.
-let config = QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Fast);
+let fast = QuantizeConfig::new(OutputFormat::Png).with_effort(Effort::Fast);
 
 // Balanced adds AQ masking and two pixel-level refinement iterations.
-let config = QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Balanced);
+let balanced = QuantizeConfig::new(OutputFormat::Png).with_effort(Effort::Balanced);
 
-// Best adds eight pixel-level refinement iterations and Viterbi DP.
-let config = QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Best);
+// Best adds eight pixel-level refinement iterations and DP / joint optimization.
+let best = QuantizeConfig::new(OutputFormat::Png).with_effort(Effort::Best);
 
-// OptimizeFor::Quality prioritizes perceptual fidelity over compressed size.
-let config = QuantizeConfig::new(OutputFormat::Png).with_optimize_for(OptimizeFor::Quality);
+// OptimizeFor selects the visual quality vs compressed size goal:
+let quality = QuantizeConfig::new(OutputFormat::Png)
+    .with_optimize_for(OptimizeFor::Quality);
+
+// OptimizeFor::Size works across Gif, Png (with `joint` at Effort::Best), and WebpLossless.
+let small = QuantizeConfig::new(OutputFormat::Png)
+    .with_effort(Effort::Best)
+    .with_optimize_for(OptimizeFor::Size);
+
+// Override the dithering algorithm directly if desired:
+let ordered = QuantizeConfig::new(OutputFormat::Png)
+    .with_dither(Dither::Ordered);
 ```
 
-When `target_ssim2` is set, it overrides the quality preset, run priority, and dither strength with auto-tuned values based on calibrated compression tier data.
+When `target_ssim2` is set, it overrides the effort preset, run priority, and dither strength with auto-tuned values based on calibrated compression tier data.
 
 ## Output formats
 
 The `OutputFormat` controls palette sorting and dither tuning for each format's compression algorithm:
 
 - **`Gif`** — LZW compression. Delta-minimize palette sort + post-remap frequency reorder. Binary transparency.
-- **`Png`** — Deflate + scanline filters. Luminance sort for spatial locality. Full alpha via tRNS.
+- **`Png`** — Deflate + scanline filters. Luminance sort for spatial locality. Full alpha via tRNS. Combine with `.with_joint(true)` or `.with_optimize_for(OptimizeFor::Size)` (with the `joint` feature) to enable the AQ-masked 2D rate-distortion DEFLATE post-pass.
 - **`WebpLossless`** — VP8L delta palette encoding. Delta-minimize sort.
-- **`PngJoint`** — like `Png`, plus an AQ-masked 2D rate-distortion post-pass that jointly picks palette indices and PNG filter types per scanline to shrink the deflate stream while keeping smooth areas intact. Requires the `joint` feature.
-- **`PngMinSize`** — minimum-file-size PNG: position-deterministic blue-noise dither at very low strength, aggressive run extension, and joint optimization. Requires the `joint` feature.
+- **`PngJoint` / `PngMinSize` (deprecated)** — legacy aliases for `OutputFormat::Png` with `with_joint(true)` or `OptimizeFor::Size` (retained for compatibility).
 
 ## Resource limits
 

@@ -8,7 +8,7 @@
 //!   cargo run --example calibrate_jpeg --release -- [image_dir] [max_images]
 
 use butteraugli::ButteraugliParams;
-use fast_ssim2::{PixelSlice, compute_ssimulacra2};
+use fast_ssim2::{PixelFormat, PixelView, compute_ssimulacra2};
 use imgref::ImgVec;
 use rgb::RGB8;
 use std::io::Cursor;
@@ -115,18 +115,20 @@ fn main() {
             .unwrap_or(f64::NAN);
 
             // SSIMULACRA2
-            let ref_img_ss = PixelSlice::from(imgref::ImgRef::new(
-                &ref_rgb[..],
-                width as usize,
-                height as usize,
-            ))
-            .erase();
-            let test_img_ss = PixelSlice::from(imgref::ImgRef::new(
-                &test_rgb[..],
-                width as usize,
-                height as usize,
-            ))
-            .erase();
+            let ref_img_ss = PixelView::from_bytes(
+                bytemuck::cast_slice(&ref_rgb[..]),
+                width,
+                height,
+                PixelFormat::RGB8_SRGB,
+            )
+            .unwrap();
+            let test_img_ss = PixelView::from_bytes(
+                bytemuck::cast_slice(&test_rgb[..]),
+                width,
+                height,
+                PixelFormat::RGB8_SRGB,
+            )
+            .unwrap();
             let ss2 = compute_ssimulacra2(&ref_img_ss, &test_img_ss).unwrap_or(f64::NAN);
 
             println!("{fname},{q},{ba:.4},{ss2:.4}");

@@ -4,7 +4,7 @@
 //!   cargo run --example lambda_sweep --release -- [image_dir] [max_images]
 
 use butteraugli::ButteraugliParams;
-use fast_ssim2::{PixelSlice, compute_ssimulacra2};
+use fast_ssim2::{PixelFormat, PixelView, compute_ssimulacra2};
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
 use imgref::ImgVec;
@@ -123,10 +123,20 @@ fn main() {
             .unwrap_or(f64::NAN);
 
             // SSIMULACRA2
-            let ref_img_ss =
-                PixelSlice::from(imgref::ImgRef::new(&ref_rgb[..], width, height)).erase();
-            let test_img_ss =
-                PixelSlice::from(imgref::ImgRef::new(&test_rgb[..], width, height)).erase();
+            let ref_img_ss = PixelView::from_bytes(
+                bytemuck::cast_slice(&ref_rgb[..]),
+                width as u32,
+                height as u32,
+                PixelFormat::RGB8_SRGB,
+            )
+            .unwrap();
+            let test_img_ss = PixelView::from_bytes(
+                bytemuck::cast_slice(&test_rgb[..]),
+                width as u32,
+                height as u32,
+                PixelFormat::RGB8_SRGB,
+            )
+            .unwrap();
             let ss2 = compute_ssimulacra2(&ref_img_ss, &test_img_ss).unwrap_or(f64::NAN);
 
             let avg_run = average_run_length(result.indices());
