@@ -372,6 +372,7 @@ impl Palette {
     /// Use when the error-adjusted pixel may have crossed a palette boundary
     /// relative to the original pixel's cache cell.
     #[inline]
+    #[cfg(feature = "_dev")]
     pub fn nearest_seeded_2(&self, color: OKLab, seed1: u8, seed2: u8) -> u8 {
         // Start with seed1
         let s1 = seed1 as usize;

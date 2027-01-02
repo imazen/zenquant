@@ -6,15 +6,35 @@
 
 ### Added
 
-- Configurable dithering via `Dither` (`Auto`, `None`, `OrderedIgn`, `BlueNoise`, `FloydSteinberg`, `FloydSteinbergIgn`) and `QuantizeConfig::with_dither`: adds exact `no_std` fixed-point Interleaved Gradient Noise ordered dithering (`OrderedIgn`) and serpentine OKLab Floyd-Steinberg with IGN weight perturbation (`FloydSteinbergIgn`) across RGB, binary-alpha RGBA, full-alpha RGBA, and `TemporalRemapper`.
+- **Decoupled compute effort & size-optimization axes**:
+  - `Effort` (`Fast`, `Balanced`, `Best`) and `QuantizeConfig::with_effort` (and `EffectiveDispatch::effort`), separating CPU budget from the quality-vs-size goal. `Quality` / `with_quality` / `EffectiveDispatch::quality` are kept as deprecated aliases.
+  - `OptimizeFor::Size` across every `OutputFormat` (`Gif`, `Png`, `WebpLossless`): low-strength adaptive dithering, greedy run-extend at `Effort::Fast`/`Balanced`, Viterbi DP at `Effort::Best`, and PNG joint DEFLATE+quantization optimization when the `joint` feature is enabled.
+  - `QuantizeConfig::with_joint(bool)` to toggle PNG joint optimization explicitly without using deprecated `OutputFormat::PngJoint` / `OutputFormat::PngMinSize`.
+- **Configurable dithering via `Dither` and `QuantizeConfig::with_dither`**:
+  - `Dither::Ordered` (3-color triangle projection) and `Dither::OrderedFast` (2-color exact projection): stateless aperiodic void-and-cluster blue-noise adaptive ordered dithering over `K = 8` precomputed OKLab(A) palette neighbors with total-order `(L, alpha, a, b, index)` threshold sorting, consistent alpha-weighted 4D projection, and `dither_strength` scaling.
+  - `Dither::OrderedIgn` (exact `no_std` fixed-point Interleaved Gradient Noise ordered dithering) and `Dither::FloydSteinbergIgn` v2 (serpentine OKLab Floyd-Steinberg with IGN weight perturbation, anisotropic chroma clamping `|L| <= 0.05` / `||(a,b)|| <= 0.025`, and `0.055` floor-guarded salt suppression).
+- **Zero-copy `zenpixels` view APIs**: quantize sRGB RGB8 and straight RGBA8 views (`quantize_view`, `quantize_rgba_view`, `quantize_view_with_dispatch`), build shared palettes (`build_palette_views`, `build_palette_rgba_views`), remap frames (`remap_view`, `remap_rgba_view`), and detect scene cuts (`detect_scene_cuts_views`) with one optional pulse. Packed views borrow the caller's pixels.
+- **Opt-in `color-spaces` feature** (backed by `zenpixels-convert`) for non-sRGB SDR parametric RGB views (Display P3, BT.2020, AdobeRGB, Linear RGB, and custom PNG `gAMA`/`cHRM`), quantizing in accurate OKLab while preserving native palette byte encoding and reporting `color_space()` on `QuantizeResult` and `TemporalRemapper`.
+
+### Changed
+
+- Replaced the legacy 64×64 blue-noise table with a genuine toroidal void-and-cluster (`VAC64`) blue-noise rank map (`Dither::BlueNoise` and `OutputFormat::PngMinSize` output changes with cleaner isotropic spectrum and zero periodic tiling artifacts).
+- `QuantizeConfig::with_target_ssim2` now resolves consistently across single-image quantization, `build_palette*`, `remap*`, and `TemporalRemapper`, and reports `EffectiveDispatch::optimize_for = OptimizeFor::Balanced` when the target tier overrides the optimization goal.
+- Partial-alpha quantization (`#37`): preserves opaque (`a == 255`) interior pixels cleanly across refinement, Viterbi/run-extend, and dithering paths (partial-alpha PNG output changes to eliminate alpha bleed into opaque regions).
+- `TemporalRemapper` now honors horizontal run-length bias and edge-aware dither maps on unlocked pixels for ordered modes (matching `remap` bit-for-bit on frame 0), caches `NeighborTable` across frames, and skips projection on locked pixels (7.7–13× faster on static 1024×1024 frames).
+
+### Deprecated
+
+- `Quality`, `QuantizeConfig::with_quality`, and `EffectiveDispatch::quality` in favor of `Effort`, `with_effort`, and `EffectiveDispatch::effort`.
+- `OutputFormat::PngJoint` and `OutputFormat::PngMinSize` in favor of `OutputFormat::Png` with `with_joint(true)` or `OptimizeFor::Size` (legacy presets retain their historical defaults).
 
 ### Fixed
 
 - **3D MacQueen k-means index-255 bug (#39 regression)**: initialize `winner_lane`/`winner_orig` from `mask.trailing_zeros()` instead of `u8::MAX` with strict `<`, restoring bit-exact updates when centroid `255` is nearest at 256 colors.
 - **`Dither::None` (`_with_no_dither`) exact nearest RGB remap**: refine the 16×16×16 `nn_cache` seed with exact Voronoi/triangle-inequality SIMD search (`nearest_exact_seeded_simd`, falling back to full SIMD scan outside `quarter_sep_16`) instead of returning the coarse grid seed directly (fixing 74% non-nearest RGB pixels and raising `Dither::None` SSIMULACRA2 on photos from ~53 to ~84). Note: `_with_no_dither` output changes to match true nearest OKLab.
+- Exclude `palette.transparent_index()` from ordered projection neighbor tables even for opaque RGB input, preventing transparent holes when remapping RGB frames onto an RGBA palette.
+- Prevent run-length bias in `FloydSteinbergIgn` from reinstating a salt pixel rejected by the salt guard (output changes slightly under `RunPriority::Compression`).
 - Apply the `0.05` OKLab(A) incoming error-radius clamp consistently to binary-alpha and full-alpha RGBA `FloydSteinberg` / `FloydSteinbergIgn` paths (matching RGB and preventing error runaway across sparse alpha ramps while keeping `a == 255` opaque pixels pinned to `alpha = 1.0`).
-- Quantize sRGB RGB8 and straight RGBA8 zenpixels views, build shared palettes, remap frames (`remap_view` / `remap_rgba_view`) and detect scene cuts with one optional pulse. Packed views borrow the caller's pixels.
-- Opt-in `color-spaces` feature (backed by `zenpixels-convert`) for non-sRGB SDR parametric RGB views (Display P3, BT.2020, AdobeRGB, Linear RGB, and custom PNG `gAMA`/`cHRM`), quantizing in accurate OKLab while preserving native palette byte encoding and reporting `color_space()` on `QuantizeResult` and `TemporalRemapper`.
 
 ### Performance
 

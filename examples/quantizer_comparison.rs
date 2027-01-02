@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use zenpng::EncodeConfig;
-use zenquant::{OptimizeFor, OutputFormat, Quality, QuantizeConfig};
+use zenquant::{Effort, OptimizeFor, OutputFormat, QuantizeConfig};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -441,14 +441,14 @@ fn run_quantizer(
     match name {
         "zq-fast" => {
             let cfg = QuantizeConfig::new(OutputFormat::Png)
-                .with_quality(Quality::Fast)
+                .with_effort(Effort::Fast)
                 .with_max_colors(256);
             let r = zenquant::quantize(pixels, width, height, &cfg).unwrap();
             Some((r.palette().to_vec(), r.indices().to_vec(), ""))
         }
         "zq-balanced" => {
             let cfg = QuantizeConfig::new(OutputFormat::Png)
-                .with_quality(Quality::Balanced)
+                .with_effort(Effort::Balanced)
                 .with_max_colors(256);
             let r = zenquant::quantize(pixels, width, height, &cfg).unwrap();
             Some((r.palette().to_vec(), r.indices().to_vec(), ""))

@@ -50,7 +50,7 @@ mod with_stop_entry_point_tests {
 
     fn refine_config(format: OutputFormat) -> QuantizeConfig {
         QuantizeConfig::new(format)
-            .with_quality(Quality::Best)
+            .with_effort(Effort::Best)
             .with_max_colors(8)
     }
 
@@ -243,7 +243,7 @@ mod with_stop_entry_point_tests {
 
         let (w, h) = (32, 32);
         let px = gradient_rgb(w, h);
-        let config = QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Fast);
+        let config = QuantizeConfig::new(OutputFormat::Png).with_effort(Effort::Fast);
         let shared = quantize(&px, w, h, &config).unwrap();
         for config in [
             config.clone()._with_ordered_dither(),
@@ -654,28 +654,30 @@ mod strided_palette_scan_tests {
             c
         };
         let configs = [
-            QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Best),
-            QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Balanced),
-            QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Fast),
+            QuantizeConfig::new(OutputFormat::Png).with_effort(Effort::Best),
+            QuantizeConfig::new(OutputFormat::Png).with_effort(Effort::Balanced),
+            QuantizeConfig::new(OutputFormat::Png).with_effort(Effort::Fast),
             QuantizeConfig::new(OutputFormat::Png).with_target_ssim2(78.0),
             QuantizeConfig::new(OutputFormat::Png).with_target_ssim2(55.0),
             with_mode(
-                QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Best),
+                QuantizeConfig::new(OutputFormat::Png).with_effort(Effort::Best),
                 dither::DitherMode::BlueNoise,
             ),
             with_mode(
-                QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Best),
+                QuantizeConfig::new(OutputFormat::Png).with_effort(Effort::Best),
                 dither::DitherMode::Ordered,
             ),
             with_mode(
-                QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Best),
+                QuantizeConfig::new(OutputFormat::Png).with_effort(Effort::Best),
                 dither::DitherMode::None,
             ),
             QuantizeConfig::new(OutputFormat::Png)
-                .with_quality(Quality::Best)
+                .with_effort(Effort::Best)
                 .with_max_colors(16),
             #[cfg(feature = "joint")]
-            QuantizeConfig::new(OutputFormat::PngJoint).with_quality(Quality::Best),
+            QuantizeConfig::new(OutputFormat::Png)
+                .with_joint(true)
+                .with_effort(Effort::Best),
         ];
 
         for (ci, cfg) in configs.iter().enumerate() {
@@ -709,7 +711,7 @@ mod strided_palette_scan_tests {
         for mode in [dither::DitherMode::Adaptive, dither::DitherMode::BlueNoise] {
             let cfg = with_mode(
                 QuantizeConfig::new(OutputFormat::Png)
-                    .with_quality(Quality::Best)
+                    .with_effort(Effort::Best)
                     .with_max_colors(32),
                 mode,
             );
@@ -740,7 +742,7 @@ mod strided_palette_scan_tests {
                 dark[y * w + x] = RGBA::new(v, v, v, 255);
             }
         }
-        let gif_cfg = QuantizeConfig::new(OutputFormat::Gif).with_quality(Quality::Best);
+        let gif_cfg = QuantizeConfig::new(OutputFormat::Gif).with_effort(Effort::Best);
         let gif_res = quantize_rgba(&dark, w, h, &gif_cfg).unwrap();
         let gif_pal = gif_res.palette_rgba();
         for y in 0..h {

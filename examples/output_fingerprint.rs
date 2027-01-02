@@ -1,6 +1,6 @@
 //! Deterministic fingerprint of quantizer output, for before/after byte
 //! comparison across a code change. Prints one hash per (image, palette size).
-use zenquant::{OptimizeFor, OutputFormat, Quality, QuantizeConfig};
+use zenquant::{Effort, OptimizeFor, OutputFormat, QuantizeConfig};
 
 fn img(w: usize, h: usize, seed: u32, kind: u32) -> Vec<rgb::RGB<u8>> {
     let mut s = seed | 1;
@@ -66,7 +66,7 @@ fn main() {
             for (fname, fmt) in [("gif", OutputFormat::Gif), ("png", OutputFormat::Png)] {
                 let cfg = QuantizeConfig::new(fmt)
                     .with_max_colors(ncol as u32)
-                    .with_quality(Quality::Best)
+                    .with_effort(Effort::Best)
                     .with_optimize_for(optimize_for);
                 let r = zenquant::quantize(&px, w, h, &cfg).expect("quantize");
                 let mut pal_bytes = Vec::new();

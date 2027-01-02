@@ -38,6 +38,8 @@ fn wide_mapping_checks_inside_forward_and_reverse_rows() {
         DitherMode::Ordered,
         DitherMode::FloydSteinberg,
         DitherMode::FloydSteinbergIgn,
+        DitherMode::OrderedAdaptive,
+        DitherMode::OrderedFast,
     ] {
         let params = DitherParams {
             width,
@@ -50,12 +52,6 @@ fn wide_mapping_checks_inside_forward_and_reverse_rows() {
             prev_indices: None,
             precomputed_labs: Some(&labs),
         };
-        // RGB and binary RGBA ordered modes first build a separate full map.
-        let extra = if matches!(mode, DitherMode::BlueNoise | DitherMode::OrderedIgn) {
-            checks
-        } else {
-            0
-        };
         let check = |result: crate::Result<Vec<u8>>| {
             let Err(error) = result else {
                 panic!("missed final chunk in {mode:?}")
@@ -65,17 +61,12 @@ fn wide_mapping_checks_inside_forward_and_reverse_rows() {
                 crate::QuantizeError::Cancelled(enough::StopReason::TimedOut)
             ));
         };
-        check(dither_image(
-            &rgb,
-            &params,
-            None,
-            &Timeout((checks + extra).into()),
-        ));
+        check(dither_image(&rgb, &params, None, &Timeout(checks.into())));
         check(dither_image_rgba(
             &rgba,
             &params,
             None,
-            &Timeout((checks + extra).into()),
+            &Timeout(checks.into()),
         ));
         check(dither_image_rgba_alpha(
             &rgba,
@@ -364,7 +355,12 @@ fn ordered_ign_and_fs_ign_produce_valid_indices_across_rgb_and_rgba() {
 
     // Binary RGBA and full-alpha RGBA (including transparent preservation & MPE).
     let t_idx = palette_alpha.transparent_index().unwrap();
-    for mode in [DitherMode::OrderedIgn, DitherMode::FloydSteinbergIgn] {
+    for mode in [
+        DitherMode::OrderedIgn,
+        DitherMode::FloydSteinbergIgn,
+        DitherMode::OrderedAdaptive,
+        DitherMode::OrderedFast,
+    ] {
         for run_priority in [RunPriority::Quality, RunPriority::Balanced] {
             let params = DitherParams {
                 width,
@@ -399,7 +395,12 @@ fn ordered_ign_and_fs_ign_produce_valid_indices_across_rgb_and_rgba() {
     }
 
     // Empty (0x0) and 1x1 edge cases.
-    for mode in [DitherMode::OrderedIgn, DitherMode::FloydSteinbergIgn] {
+    for mode in [
+        DitherMode::OrderedIgn,
+        DitherMode::FloydSteinbergIgn,
+        DitherMode::OrderedAdaptive,
+        DitherMode::OrderedFast,
+    ] {
         let empty_params = DitherParams {
             width: 0,
             height: 0,
@@ -627,5 +628,270 @@ fn dither_none_matches_bruteforce_nearest_for_rgb_binary_rgba_and_full_alpha() {
                 "full-alpha pixel {i} non-nearest: got={idx} ({d_got}) best={best_d}"
             );
         }
+    }
+}
+
+#[test]
+fn b2_ordered_projection_never_writes_transparent_index_for_opaque_rgb() {
+    use crate::palette::PaletteSortStrategy;
+
+    // Dark palette with a transparent slot at index 0 (stored as OKLab black).
+    let centroids = vec![
+        srgb_to_oklab(10, 10, 10),
+        srgb_to_oklab(28, 24, 22),
+        srgb_to_oklab(55, 45, 40),
+        srgb_to_oklab(90, 75, 65),
+        srgb_to_oklab(135, 115, 100),
+        srgb_to_oklab(180, 165, 150),
+        srgb_to_oklab(230, 225, 220),
+    ];
+    let mut pal = Palette::from_centroids_sorted(centroids, true, PaletteSortStrategy::Luminance);
+    pal.build_nn_cache();
+    let tidx = pal.transparent_index().expect("transparent slot");
+
+    let (w, h) = (128, 128);
+    let mut rgb = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let v = ((x + y) / 6).min(45) as u8;
+            rgb.push(crate::packed::Rgb8::new(v, v.saturating_sub(2), v / 2));
+        }
+    }
+    let weights = vec![1.0f32; w * h];
+    let stop = &enough::Unstoppable;
+
+    for mode in [
+        DitherMode::None,
+        DitherMode::OrderedIgn,
+        DitherMode::BlueNoise,
+        DitherMode::FloydSteinberg,
+        DitherMode::FloydSteinbergIgn,
+        DitherMode::OrderedAdaptive,
+        DitherMode::OrderedFast,
+        DitherMode::Adaptive,
+        DitherMode::Ordered,
+    ] {
+        for run_priority in [RunPriority::Quality, RunPriority::Compression] {
+            let params = DitherParams {
+                width: w,
+                height: h,
+                weights: &weights,
+                palette: &pal,
+                mode,
+                run_priority,
+                dither_strength: 1.0,
+                prev_indices: None,
+                precomputed_labs: None,
+            };
+            let idx = dither_image(&rgb, &params, None, stop).unwrap();
+            let holes = idx.iter().filter(|&&i| i == tidx).count();
+            assert_eq!(
+                holes, 0,
+                "opaque RGB remap wrote {holes} transparent holes in {mode:?} ({run_priority:?})"
+            );
+        }
+    }
+}
+
+#[test]
+fn h5_equal_luminance_alpha_ramp_does_not_flip_at_midpoint() {
+    use crate::palette::PaletteSortStrategy;
+
+    // Pure black drop shadow with equal lightness L=0 and two/three alpha stops.
+    let black = srgb_to_oklab(0, 0, 0);
+    let centroids = vec![
+        black.with_alpha(100.0 / 255.0),
+        black.with_alpha(126.0 / 255.0),
+        black.with_alpha(152.0 / 255.0),
+        black.with_alpha(1.0),
+    ];
+    let pal = Palette::from_centroids_alpha(centroids, true, PaletteSortStrategy::Luminance);
+
+    let (w, h) = (64, 64);
+    let weights = vec![1.0f32; w * h];
+    let stop = &enough::Unstoppable;
+    let below = vec![crate::packed::Rgba8::new(0, 0, 0, 112); w * h];
+    let above = vec![crate::packed::Rgba8::new(0, 0, 0, 114); w * h];
+
+    for mode in [DitherMode::OrderedFast, DitherMode::OrderedAdaptive] {
+        let params = DitherParams {
+            width: w,
+            height: h,
+            weights: &weights,
+            palette: &pal,
+            mode,
+            run_priority: RunPriority::Quality,
+            dither_strength: 1.0,
+            prev_indices: None,
+            precomputed_labs: None,
+        };
+        let i_below = dither_image_rgba_alpha(&below, &params, None, stop).unwrap();
+        let i_above = dither_image_rgba_alpha(&above, &params, None, stop).unwrap();
+        let changed = i_below
+            .iter()
+            .zip(&i_above)
+            .filter(|&(a, b)| a != b)
+            .count();
+        let frac = changed as f32 / (w * h) as f32;
+        assert!(
+            frac < 0.25,
+            "{mode:?} flipped {:.1}% of pixels across equal-L alpha midpoint (expected smooth <25%)",
+            frac * 100.0
+        );
+    }
+}
+
+#[test]
+fn h7_full_alpha_projection_cost_is_non_negative_at_low_alpha() {
+    let entries = [
+        OKLab::new(0.4, 0.0, 0.0),
+        OKLab::new(0.6, 0.0, 0.0),
+        OKLab::new(0.4, 0.2, 0.0),
+    ];
+    let entries_rgba = [[90, 90, 90, 26], [140, 140, 140, 26], [120, 60, 90, 26]];
+    let orig = OKLab::new(0.46, 0.0, 0.0);
+    let orig_a = 26.0 / 255.0; // ~0.102
+    let a0 = entries_rgba[0][3] as f32 / 255.0;
+    let w_c = 0.5 * (orig_a + a0);
+    let d0 = w_c * (orig.l - entries[0].l).powi(2);
+    let lam = 0.25f32;
+    let inv_oml = 0.5 / (1.0 - lam);
+    let n_idx = [1u8, 2, 0, 0, 0, 0, 0, 0];
+
+    let (best_c1, best_t1, _, best_cost) = adaptive_ordered::select_best_partner_alpha(
+        orig,
+        orig_a,
+        0,
+        entries[0],
+        a0,
+        w_c,
+        d0,
+        (d0 * 4.0).max(0.055 * 0.055),
+        lam,
+        inv_oml,
+        &n_idx,
+        2,
+        &entries,
+        &entries_rgba,
+    );
+    assert!(
+        best_cost >= 0.0,
+        "projected cost must never be negative at low alpha, got {best_cost}"
+    );
+    assert_eq!(best_c1, 1);
+    // Verify against direct scalar evaluation under the same w_c metric.
+    let v_l = entries[1].l - entries[0].l;
+    let v2 = w_c * v_l * v_l;
+    let e0_l = orig.l - entries[0].l;
+    let residual = w_c * (e0_l - best_t1 * v_l).powi(2);
+    let var_pen = lam * best_t1 * (1.0 - best_t1) * v2;
+    assert!((best_cost - (residual + var_pen)).abs() < 1e-7);
+}
+
+#[test]
+fn h6_fs_ign_run_bias_never_violates_salt_guard() {
+    use crate::palette::PaletteSortStrategy;
+
+    // 16-color spread palette with enough contrast to trigger FS+IGN salt guard.
+    let mut centroids = Vec::new();
+    for r in [10u8, 95, 180, 250] {
+        for g in [15u8, 125] {
+            for b in [20u8, 220] {
+                centroids.push(srgb_to_oklab(r, g, b));
+            }
+        }
+    }
+    let mut pal =
+        Palette::from_centroids_sorted(centroids.clone(), false, PaletteSortStrategy::Luminance);
+    pal.build_nn_cache();
+
+    let (w, h) = (96, 96);
+    let mut state = 0x5EED_CAFEu32;
+    let mut rgb = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let r = if (x / 8 + y / 8) % 2 == 0 {
+                20 + (state >> 26) as u8
+            } else {
+                210 + (state >> 27) as u8
+            };
+            let g = ((x * 2 + y) % 256) as u8;
+            let b = ((state >> 16) as u8).clamp(30, 225);
+            rgb.push(crate::packed::Rgb8::new(r, g, b));
+        }
+    }
+    let weights = vec![0.3f32; w * h];
+    let stop = &enough::Unstoppable;
+
+    // Compare run-bias vs no-run-bias: no pixel may violate the salt-guard bound
+    // d(orig, chosen) > max(4 * d(orig, nearest_seeded), FS_IGN_SALT_FLOOR_SQ).
+    let params = DitherParams {
+        width: w,
+        height: h,
+        weights: &weights,
+        palette: &pal,
+        mode: DitherMode::FloydSteinbergIgn,
+        run_priority: RunPriority::Compression,
+        dither_strength: 0.75,
+        prev_indices: None,
+        precomputed_labs: None,
+    };
+    let idx = dither_image(&rgb, &params, None, stop).unwrap();
+    let entries = pal.entries_oklab();
+    let mut violations = 0usize;
+    for (&p, &chosen) in rgb.iter().zip(&idx) {
+        let orig = srgb_to_oklab(p.r, p.g, p.b);
+        let d_chosen = orig.distance_sq(entries[chosen as usize]);
+        if d_chosen > FS_IGN_SALT_FLOOR_SQ {
+            let best = pal.nearest(orig);
+            let d_best = orig.distance_sq(entries[best as usize]);
+            if d_chosen > d_best * 4.0 + 1e-6 {
+                violations += 1;
+            }
+        }
+    }
+    assert_eq!(
+        violations, 0,
+        "FS+IGN with Compression run bias violated salt guard on {violations} pixels"
+    );
+}
+
+#[test]
+fn m4_ordered_projection_respects_dither_strength() {
+    let pal = make_test_palette();
+    let (w, h) = (64, 64);
+    let rgb = make_gradient(w * h);
+    let weights = vec![1.0f32; w * h];
+    let stop = &enough::Unstoppable;
+
+    for mode in [DitherMode::OrderedFast, DitherMode::OrderedAdaptive] {
+        let run = |strength: f32| {
+            let params = DitherParams {
+                width: w,
+                height: h,
+                weights: &weights,
+                palette: &pal,
+                mode,
+                run_priority: RunPriority::Quality,
+                dither_strength: strength,
+                prev_indices: None,
+                precomputed_labs: None,
+            };
+            dither_image(&rgb, &params, None, stop).unwrap()
+        };
+        let s0 = run(0.0);
+        let s05 = run(0.5);
+        let s1 = run(1.0);
+        let diff_0_1 = s0.iter().zip(&s1).filter(|&(a, b)| a != b).count();
+        let diff_0_05 = s0.iter().zip(&s05).filter(|&(a, b)| a != b).count();
+        assert!(
+            diff_0_1 > w * h / 10,
+            "{mode:?}: strength 1.0 must visibly dither vs 0.0 (diff={diff_0_1})"
+        );
+        assert!(
+            diff_0_05 > 0 && diff_0_05 < diff_0_1,
+            "{mode:?}: strength 0.5 should be intermediate (0..0.5={diff_0_05}, 0..1.0={diff_0_1})"
+        );
     }
 }

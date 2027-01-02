@@ -4,8 +4,9 @@ use alloc::vec::Vec;
 use whereat::ResultAtExt;
 
 use super::{
-    DitherParams, RowPoll, clamp_fs_in_err_3ch, clamp_fs_in_err_4ch, diffuse_err_3ch,
-    diffuse_err_4ch, load_oklab_row, load_oklaba_row,
+    DitherParams, RowPoll, clamp_fs_ign_in_err_3ch, clamp_fs_ign_in_err_4ch, clamp_fs_in_err_3ch,
+    clamp_fs_in_err_4ch, diffuse_err_3ch, diffuse_err_4ch, load_oklab_row, load_oklaba_row,
+    salt_guard_3ch, salt_guard_4ch,
 };
 use crate::blue_noise;
 use crate::metric::MpeAccumulator;
@@ -111,7 +112,11 @@ fn dither_ordered_fast_rows<
                 let in_a = (ce[1] + carry_a) * w_in;
                 let in_b = (ce[2] + carry_b) * w_in;
                 let current = if !ADAPTIVE {
-                    clamp_fs_in_err_3ch(lab, in_l, in_a, in_b)
+                    if IGN_JITTER {
+                        clamp_fs_ign_in_err_3ch(lab, in_l, in_a, in_b)
+                    } else {
+                        clamp_fs_in_err_3ch(lab, in_l, in_a, in_b)
+                    }
                 } else {
                     OKLab::new(
                         (lab.l + in_l).clamp(-0.05, 1.05),
@@ -122,13 +127,21 @@ fn dither_ordered_fast_rows<
 
                 let p = row_px[x];
                 let seed = palette.nearest_cached(p.r, p.g, p.b);
-                let (best, best_dist) =
+                let (dith_best, dith_dist) =
                     crate::simd::nearest_seeded_oklab_fallback_simd(token, palette, current, seed);
 
+                let (best, best_dist, salt_guarded) = if IGN_JITTER && !ADAPTIVE {
+                    salt_guard_3ch(
+                        token, palette, lab, current, seed, true, dith_best, dith_dist,
+                    )
+                } else {
+                    (dith_best, dith_dist, false)
+                };
+
                 let chosen = if RUN_BIAS {
-                    let threshold = run_bias * best_dist * 2.0 * (1.1 - row_w[x]);
                     let mut alt_idx = best;
-                    if let Some(prev) = prev_index {
+                    if !salt_guarded && let Some(prev) = prev_index {
+                        let threshold = run_bias * best_dist * 2.0 * (1.1 - row_w[x]);
                         let d = current.distance_sq(entries[prev as usize]);
                         if d < best_dist + threshold && d < best_dist {
                             alt_idx = prev;
@@ -143,9 +156,14 @@ fn dither_ordered_fast_rows<
                 row_idx[x] = chosen;
 
                 let chosen_lab = entries[chosen as usize];
-                let err_l = (current.l - chosen_lab.l) * dither_strength;
-                let err_a = (current.a - chosen_lab.a) * dither_strength;
-                let err_b = (current.b - chosen_lab.b) * dither_strength;
+                let err_scale = if salt_guarded {
+                    dither_strength * 0.5
+                } else {
+                    dither_strength
+                };
+                let err_l = (current.l - chosen_lab.l) * err_scale;
+                let err_a = (current.a - chosen_lab.a) * err_scale;
+                let err_b = (current.b - chosen_lab.b) * err_scale;
 
                 let (w_r, w_bl, w_b, w_br) = if IGN_JITTER {
                     blue_noise::fs_ign_weights(ign.next($forward))
@@ -407,17 +425,26 @@ fn dither_ordered_fallback_rows<
             let x = if forward { x_step } else { width - 1 - x_step };
             let idx = row_start + x;
             let p = pixels[idx];
+            let orig_lab = precomputed_labs.map_or_else(
+                || palette.transform().rgb8_to_oklab(p.r, p.g, p.b),
+                |labs| labs[idx],
+            );
             let current = if !adaptive {
-                let orig = precomputed_labs.map_or_else(
-                    || palette.transform().rgb8_to_oklab(p.r, p.g, p.b),
-                    |labs| labs[idx],
-                );
-                clamp_fs_in_err_3ch(
-                    orig,
-                    cur_row[x][0] - orig.l,
-                    cur_row[x][1] - orig.a,
-                    cur_row[x][2] - orig.b,
-                )
+                if IGN_JITTER {
+                    clamp_fs_ign_in_err_3ch(
+                        orig_lab,
+                        cur_row[x][0] - orig_lab.l,
+                        cur_row[x][1] - orig_lab.a,
+                        cur_row[x][2] - orig_lab.b,
+                    )
+                } else {
+                    clamp_fs_in_err_3ch(
+                        orig_lab,
+                        cur_row[x][0] - orig_lab.l,
+                        cur_row[x][1] - orig_lab.a,
+                        cur_row[x][2] - orig_lab.b,
+                    )
+                }
             } else {
                 OKLab::new(cur_row[x][0], cur_row[x][1], cur_row[x][2])
             };
@@ -430,10 +457,11 @@ fn dither_ordered_fallback_rows<
             // Temporal clamping
             let locked = prev_indices.is_some_and(|pi| seed == pi[idx]);
 
+            let mut salt_guarded = false;
             let chosen = if locked {
                 prev_indices.unwrap()[idx]
             } else {
-                let (best, best_dist) = if has_cache {
+                let (dith_best, dith_dist) = if has_cache {
                     crate::simd::nearest_seeded_oklab_fallback_simd(token, palette, current, seed)
                 } else {
                     let b = crate::simd::palette_nearest_with_token(
@@ -443,8 +471,16 @@ fn dither_ordered_fallback_rows<
                     );
                     (b, current.distance_sq(entries[b as usize]))
                 };
+                let (best, best_dist, guarded) = if IGN_JITTER && !adaptive {
+                    salt_guard_3ch(
+                        token, palette, orig_lab, current, seed, has_cache, dith_best, dith_dist,
+                    )
+                } else {
+                    (dith_best, dith_dist, false)
+                };
+                salt_guarded = guarded;
 
-                if run_bias > 0.0 {
+                if run_bias > 0.0 && !salt_guarded {
                     let w = weights[idx];
                     let threshold = run_bias * best_dist * 2.0 * (1.1 - w);
 
@@ -472,17 +508,18 @@ fn dither_ordered_fallback_rows<
             let chosen_lab = entries[chosen as usize];
 
             if let Some(acc) = mpe_acc.as_deref_mut() {
-                let orig_lab = precomputed_labs.map_or_else(
-                    || palette.transform().rgb8_to_oklab(p.r, p.g, p.b),
-                    |labs| labs[idx],
-                );
                 acc.accumulate_xy(x, y, orig_lab, chosen_lab, weights[idx]);
             }
 
             // Error diffusion — no damping, no dither map modulation
-            let err_l = (current.l - chosen_lab.l) * dither_strength;
-            let err_a = (current.a - chosen_lab.a) * dither_strength;
-            let err_b = (current.b - chosen_lab.b) * dither_strength;
+            let err_scale = if salt_guarded {
+                dither_strength * 0.5
+            } else {
+                dither_strength
+            };
+            let err_l = (current.l - chosen_lab.l) * err_scale;
+            let err_a = (current.a - chosen_lab.a) * err_scale;
+            let err_b = (current.b - chosen_lab.b) * err_scale;
 
             let (w_r, w_bl, w_b, w_br) = if IGN_JITTER {
                 blue_noise::fs_ign_weights(ign.next(forward))
@@ -628,17 +665,26 @@ fn dither_rgba_ordered_rows<T: magetypes::simd::backends::F32x8Convert, const IG
             }
 
             let p = pixels[idx];
+            let orig_lab = precomputed_labs.map_or_else(
+                || palette.transform().rgb8_to_oklab(p.r, p.g, p.b),
+                |labs| labs[idx],
+            );
             let current = if !adaptive {
-                let orig = precomputed_labs.map_or_else(
-                    || palette.transform().rgb8_to_oklab(p.r, p.g, p.b),
-                    |labs| labs[idx],
-                );
-                clamp_fs_in_err_3ch(
-                    orig,
-                    cur_row[x][0] - orig.l,
-                    cur_row[x][1] - orig.a,
-                    cur_row[x][2] - orig.b,
-                )
+                if IGN_JITTER {
+                    clamp_fs_ign_in_err_3ch(
+                        orig_lab,
+                        cur_row[x][0] - orig_lab.l,
+                        cur_row[x][1] - orig_lab.a,
+                        cur_row[x][2] - orig_lab.b,
+                    )
+                } else {
+                    clamp_fs_in_err_3ch(
+                        orig_lab,
+                        cur_row[x][0] - orig_lab.l,
+                        cur_row[x][1] - orig_lab.a,
+                        cur_row[x][2] - orig_lab.b,
+                    )
+                }
             } else {
                 OKLab::new(cur_row[x][0], cur_row[x][1], cur_row[x][2])
             };
@@ -650,10 +696,11 @@ fn dither_rgba_ordered_rows<T: magetypes::simd::backends::F32x8Convert, const IG
 
             let locked = prev_indices.is_some_and(|pi| seed == pi[idx]);
 
+            let mut salt_guarded = false;
             let chosen = if locked {
                 prev_indices.unwrap()[idx]
             } else {
-                let (best, best_dist) = if has_cache {
+                let (dith_best, dith_dist) = if has_cache {
                     crate::simd::nearest_seeded_oklab_fallback_simd(token, palette, current, seed)
                 } else {
                     let b = crate::simd::palette_nearest_with_token(
@@ -663,8 +710,16 @@ fn dither_rgba_ordered_rows<T: magetypes::simd::backends::F32x8Convert, const IG
                     );
                     (b, current.distance_sq(entries[b as usize]))
                 };
+                let (best, best_dist, guarded) = if IGN_JITTER && !adaptive {
+                    salt_guard_3ch(
+                        token, palette, orig_lab, current, seed, has_cache, dith_best, dith_dist,
+                    )
+                } else {
+                    (dith_best, dith_dist, false)
+                };
+                salt_guarded = guarded;
 
-                if run_bias > 0.0 {
+                if run_bias > 0.0 && !salt_guarded {
                     let w = weights[idx];
                     let threshold = run_bias * best_dist * 2.0 * (1.1 - w);
 
@@ -694,16 +749,17 @@ fn dither_rgba_ordered_rows<T: magetypes::simd::backends::F32x8Convert, const IG
             let chosen_lab = entries[chosen as usize];
 
             if let Some(acc) = mpe_acc.as_deref_mut() {
-                let orig_lab = precomputed_labs.map_or_else(
-                    || palette.transform().rgb8_to_oklab(p.r, p.g, p.b),
-                    |labs| labs[idx],
-                );
                 acc.accumulate_xy(x, y, orig_lab, chosen_lab, weights[idx]);
             }
 
-            let err_l = (current.l - chosen_lab.l) * dither_strength;
-            let err_a = (current.a - chosen_lab.a) * dither_strength;
-            let err_b = (current.b - chosen_lab.b) * dither_strength;
+            let err_scale = if salt_guarded {
+                dither_strength * 0.5
+            } else {
+                dither_strength
+            };
+            let err_l = (current.l - chosen_lab.l) * err_scale;
+            let err_a = (current.a - chosen_lab.a) * err_scale;
+            let err_b = (current.b - chosen_lab.b) * err_scale;
 
             let (w_r, w_bl, w_b, w_br) = if IGN_JITTER {
                 blue_noise::fs_ign_weights(ign.next(forward))
@@ -903,15 +959,27 @@ fn dither_rgba_alpha_ordered_rows<
             let require_opaque = pixels[idx].a == 255;
             let orig_alpha = pixels[idx].a as f32 / 255.0;
             let (current, current_alpha) = if !adaptive {
-                clamp_fs_in_err_4ch(
-                    orig_lab,
-                    orig_alpha,
-                    cur[0] - orig_lab.l,
-                    cur[1] - orig_lab.a,
-                    cur[2] - orig_lab.b,
-                    cur[3] - orig_alpha,
-                    require_opaque,
-                )
+                if IGN_JITTER {
+                    clamp_fs_ign_in_err_4ch(
+                        orig_lab,
+                        orig_alpha,
+                        cur[0] - orig_lab.l,
+                        cur[1] - orig_lab.a,
+                        cur[2] - orig_lab.b,
+                        cur[3] - orig_alpha,
+                        require_opaque,
+                    )
+                } else {
+                    clamp_fs_in_err_4ch(
+                        orig_lab,
+                        orig_alpha,
+                        cur[0] - orig_lab.l,
+                        cur[1] - orig_lab.a,
+                        cur[2] - orig_lab.b,
+                        cur[3] - orig_alpha,
+                        require_opaque,
+                    )
+                }
             } else {
                 (
                     OKLab::new(cur[0], cur[1], cur[2]),
@@ -929,18 +997,34 @@ fn dither_rgba_alpha_ordered_rows<
                 ) == pi[idx]
             });
 
+            let mut salt_guarded = false;
             let chosen = if locked {
                 prev_indices.unwrap()[idx]
             } else {
-                let best = crate::simd::nearest_alpha_for_pixel_simd(
+                let dith_best = crate::simd::nearest_alpha_for_pixel_simd(
                     token,
                     pal_alpha,
                     current,
                     current_alpha,
                     require_opaque,
                 );
+                let (best, guarded) = if IGN_JITTER && !adaptive {
+                    salt_guard_4ch(
+                        token,
+                        pal_alpha,
+                        entries,
+                        entries_rgba,
+                        orig_lab,
+                        orig_alpha,
+                        require_opaque,
+                        dith_best,
+                    )
+                } else {
+                    (dith_best, false)
+                };
+                salt_guarded = guarded;
 
-                if run_bias > 0.0 {
+                if run_bias > 0.0 && !salt_guarded {
                     let cur_laba = current.with_alpha(current_alpha);
                     let best_a = entries_rgba[best as usize][3] as f32 / 255.0;
                     let best_dist = cur_laba.distance_sq(entries[best as usize].with_alpha(best_a));
@@ -982,10 +1066,15 @@ fn dither_rgba_alpha_ordered_rows<
                 acc.accumulate_xy(x, y, orig_lab, chosen_lab, weights[idx]);
             }
 
-            let err_l = (current.l - chosen_lab.l) * dither_strength;
-            let err_a = (current.a - chosen_lab.a) * dither_strength;
-            let err_b = (current.b - chosen_lab.b) * dither_strength;
-            let err_al = (current_alpha - chosen_alpha) * dither_strength;
+            let err_scale = if salt_guarded {
+                dither_strength * 0.5
+            } else {
+                dither_strength
+            };
+            let err_l = (current.l - chosen_lab.l) * err_scale;
+            let err_a = (current.a - chosen_lab.a) * err_scale;
+            let err_b = (current.b - chosen_lab.b) * err_scale;
+            let err_al = (current_alpha - chosen_alpha) * err_scale;
 
             let (w_r, w_bl, w_b, w_br) = if IGN_JITTER {
                 blue_noise::fs_ign_weights(ign.next(forward))

@@ -6,7 +6,12 @@ use alloc::vec;
 
 use super::{POLL_PIXELS, transparent_sentinel};
 use crate::blue_noise;
-use crate::dither::{DitherMode, clamp_fs_in_err_3ch, clamp_fs_in_err_4ch};
+use crate::dither::{
+    DitherMode, NeighborTable3ch, NeighborTableAlpha, apply_ordered_run_bias_3ch,
+    apply_ordered_run_bias_rgba_alpha, clamp_fs_ign_in_err_3ch, clamp_fs_ign_in_err_4ch,
+    clamp_fs_in_err_3ch, clamp_fs_in_err_4ch, compute_dither_map_row, project_pixel_3ch,
+    project_pixel_rgba_alpha, salt_guard_3ch, salt_guard_4ch,
+};
 use crate::error::{Result, check_stop};
 use crate::oklab::OKLab;
 use crate::packed::Pixel3ch;
@@ -21,6 +26,7 @@ pub(super) fn temporal_dither_rgb_tier(
     labs: &[OKLab],
     weights: &[f32],
     palette: &Palette,
+    nbrs_3ch: Option<&NeighborTable3ch>,
     width: usize,
     height: usize,
     mode: DitherMode,
@@ -39,6 +45,7 @@ pub(super) fn temporal_dither_rgb_tier(
         labs,
         weights,
         palette,
+        nbrs_3ch,
         width,
         height,
         mode,
@@ -61,6 +68,7 @@ pub(super) fn temporal_dither_rgba_binary_tier(
     labs: &[OKLab],
     weights: &[f32],
     palette: &Palette,
+    nbrs_3ch: Option<&NeighborTable3ch>,
     width: usize,
     height: usize,
     mode: DitherMode,
@@ -79,6 +87,7 @@ pub(super) fn temporal_dither_rgba_binary_tier(
         labs,
         weights,
         palette,
+        nbrs_3ch,
         width,
         height,
         mode,
@@ -95,12 +104,16 @@ pub(super) fn temporal_dither_rgba_binary_tier(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn temporal_dither_3ch<T: magetypes::simd::backends::F32x8Convert, P: Pixel3ch>(
+fn temporal_dither_3ch<
+    T: magetypes::simd::backends::F32x8Convert,
+    P: Pixel3ch + crate::simd::SrgbPixel,
+>(
     token: T,
     pixels: &[P],
     labs: &[OKLab],
     weights: &[f32],
     palette: &Palette,
+    nbrs_3ch: Option<&NeighborTable3ch>,
     width: usize,
     height: usize,
     mode: DitherMode,
@@ -155,16 +168,61 @@ fn temporal_dither_3ch<T: magetypes::simd::backends::F32x8Convert, P: Pixel3ch>(
         return Ok(());
     }
 
+    if matches!(mode, DitherMode::OrderedAdaptive | DitherMode::OrderedFast) {
+        let nbrs = nbrs_3ch.expect("NeighborTable3ch must be built for ordered projection modes");
+        if mode == DitherMode::OrderedAdaptive {
+            return temporal_proj_ordered_3ch::<_, _, true>(
+                token,
+                pixels,
+                labs,
+                weights,
+                palette,
+                nbrs,
+                width,
+                height,
+                run_bias,
+                dither_strength,
+                prev_indices,
+                tol_sq,
+                ref_lab,
+                locked_mask,
+                indices,
+                poll_stride,
+                stop,
+            );
+        }
+        return temporal_proj_ordered_3ch::<_, _, false>(
+            token,
+            pixels,
+            labs,
+            weights,
+            palette,
+            nbrs,
+            width,
+            height,
+            run_bias,
+            dither_strength,
+            prev_indices,
+            tol_sq,
+            ref_lab,
+            locked_mask,
+            indices,
+            poll_stride,
+            stop,
+        );
+    }
+
     if matches!(mode, DitherMode::BlueNoise | DitherMode::OrderedIgn) {
         if mode == DitherMode::OrderedIgn {
             return temporal_ordered_3ch::<_, _, true>(
                 token,
                 pixels,
                 labs,
+                weights,
                 palette,
-                transparent_idx,
                 width,
                 height,
+                run_bias,
                 dither_strength,
                 prev_indices,
                 tol_sq,
@@ -179,10 +237,11 @@ fn temporal_dither_3ch<T: magetypes::simd::backends::F32x8Convert, P: Pixel3ch>(
             token,
             pixels,
             labs,
+            weights,
             palette,
-            transparent_idx,
             width,
             height,
+            run_bias,
             dither_strength,
             prev_indices,
             tol_sq,
@@ -243,18 +302,20 @@ fn temporal_dither_3ch<T: magetypes::simd::backends::F32x8Convert, P: Pixel3ch>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn temporal_ordered_3ch<
+fn temporal_proj_ordered_3ch<
     T: magetypes::simd::backends::F32x8Convert,
     P: Pixel3ch,
-    const USE_IGN: bool,
+    const THREE_COL: bool,
 >(
     token: T,
     pixels: &[P],
     labs: &[OKLab],
+    weights: &[f32],
     palette: &Palette,
-    transparent_idx: u8,
+    nbrs: &NeighborTable3ch,
     width: usize,
     height: usize,
+    run_bias: f32,
     dither_strength: f32,
     prev_indices: Option<&[u8]>,
     tol_sq: f32,
@@ -264,6 +325,104 @@ fn temporal_ordered_3ch<
     poll_stride: usize,
     stop: &dyn enough::Stop,
 ) -> Result<()> {
+    let transparent_index = palette.transparent_index();
+    let transparent_idx = transparent_index.unwrap_or(0);
+    let entries = palette.entries_oklab();
+    let has_cache = palette.has_nn_cache();
+
+    for y in 0..height {
+        if y % poll_stride == 0 {
+            check_stop(stop)?;
+        }
+        let row = y * width;
+        let mut prev_index: Option<u8> = None;
+        for x in 0..width {
+            let i = row + x;
+            let p = pixels[i];
+            if p.is_transparent() {
+                indices[i] = transparent_idx;
+                ref_lab[i] = transparent_sentinel();
+                locked_mask[i] = u8::from(prev_indices.is_some_and(|pr| pr[i] == transparent_idx));
+                prev_index = Some(transparent_idx);
+                continue;
+            }
+            let orig = labs[i];
+            if let Some(prev) = prev_indices
+                && orig.distance_sq(ref_lab[i]) <= tol_sq
+            {
+                let chosen = prev[i];
+                indices[i] = chosen;
+                locked_mask[i] = 1;
+                prev_index = Some(chosen);
+                continue;
+            }
+            let (c0, d0) = if has_cache {
+                let (r, g, b) = p.rgb();
+                let seed = palette.nearest_cached(r, g, b);
+                simd::nearest_seeded_simd(token, palette, orig, seed)
+            } else {
+                let c = simd::palette_nearest_with_token(token, palette.simd_layout(), orig);
+                (c, orig.distance_sq(entries[c as usize]))
+            };
+            let best = project_pixel_3ch::<_, THREE_COL>(
+                token,
+                x,
+                y,
+                orig,
+                c0,
+                d0,
+                entries,
+                nbrs,
+                dither_strength,
+            );
+            let w = if run_bias > 0.0 { weights[i] } else { 1.0 };
+            let chosen = apply_ordered_run_bias_3ch(
+                orig,
+                best,
+                prev_index,
+                transparent_index,
+                entries,
+                run_bias,
+                w,
+            );
+            indices[i] = chosen;
+            ref_lab[i] = orig;
+            locked_mask[i] = 0;
+            prev_index = Some(chosen);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn temporal_ordered_3ch<
+    T: magetypes::simd::backends::F32x8Convert,
+    P: Pixel3ch,
+    const USE_IGN: bool,
+>(
+    token: T,
+    pixels: &[P],
+    labs: &[OKLab],
+    weights: &[f32],
+    palette: &Palette,
+    width: usize,
+    height: usize,
+    run_bias: f32,
+    dither_strength: f32,
+    prev_indices: Option<&[u8]>,
+    tol_sq: f32,
+    ref_lab: &mut [OKLab],
+    locked_mask: &mut [u8],
+    indices: &mut [u8],
+    poll_stride: usize,
+    stop: &dyn enough::Stop,
+) -> Result<()> {
+    let transparent_index = palette.transparent_index();
+    let transparent_idx = transparent_index.unwrap_or(0);
+    let entries = palette.entries_oklab();
+    let has_cache = palette.has_nn_cache();
+    let mut dither_map_row = vec![1.0f32; width];
     let noise_l = dither_strength * 0.15;
     let noise_ab = dither_strength * 0.06;
     for y in 0..height {
@@ -271,6 +430,8 @@ fn temporal_ordered_3ch<
             check_stop(stop)?;
         }
         let row = y * width;
+        let mut row_map_ready = false;
+        let mut prev_index: Option<u8> = None;
         let mut ign = blue_noise::IgnRow::new(y, width, true);
         for x in 0..width {
             let i = row + x;
@@ -282,6 +443,7 @@ fn temporal_ordered_3ch<
                 indices[i] = transparent_idx;
                 ref_lab[i] = transparent_sentinel();
                 locked_mask[i] = 1;
+                prev_index = Some(transparent_idx);
                 continue;
             }
             let orig = labs[i];
@@ -291,26 +453,48 @@ fn temporal_ordered_3ch<
                 if USE_IGN {
                     ign.advance(true);
                 }
-                indices[i] = prev[i];
+                let chosen = prev[i];
+                indices[i] = chosen;
                 locked_mask[i] = 1;
+                prev_index = Some(chosen);
                 continue;
             }
-            let t = if USE_IGN {
+            if !row_map_ready {
+                compute_dither_map_row(token, labs, width, height, y, &mut dither_map_row);
+                row_map_ready = true;
+            }
+            let raw_t = if USE_IGN {
                 ign.next(true)
             } else {
                 blue_noise::threshold(x, y)
             };
+            let t = raw_t * dither_map_row[x];
             let noisy = OKLab::new(
                 (orig.l + t * noise_l).clamp(-0.05, 1.05),
                 (orig.a + t * noise_ab).clamp(-0.55, 0.55),
                 (orig.b + t * noise_ab).clamp(-0.55, 0.55),
             );
-            let (r, g, b) = p.rgb();
-            let seed = palette.nearest_cached(r, g, b);
-            let (chosen, _) = simd::nearest_seeded_oklab_fallback_simd(token, palette, noisy, seed);
+            let best = if has_cache {
+                let (r, g, b) = p.rgb();
+                let seed = palette.nearest_cached(r, g, b);
+                simd::nearest_seeded_oklab_fallback_simd(token, palette, noisy, seed).0
+            } else {
+                simd::palette_nearest_with_token(token, palette.simd_layout(), noisy)
+            };
+            let w = if run_bias > 0.0 { weights[i] } else { 1.0 };
+            let chosen = apply_ordered_run_bias_3ch(
+                noisy,
+                best,
+                prev_index,
+                transparent_index,
+                entries,
+                run_bias,
+                w,
+            );
             indices[i] = chosen;
             ref_lab[i] = orig;
             locked_mask[i] = 0;
+            prev_index = Some(chosen);
         }
     }
     Ok(())
@@ -413,7 +597,11 @@ fn temporal_diffuse_3ch<
                     let in_a = (ce[1] + carry_a) * w_in;
                     let in_b = (ce[2] + carry_b) * w_in;
                     let current = if is_fs_quality {
-                        clamp_fs_in_err_3ch(orig, in_l, in_a, in_b)
+                        if IGN_JITTER {
+                            clamp_fs_ign_in_err_3ch(orig, in_l, in_a, in_b)
+                        } else {
+                            clamp_fs_in_err_3ch(orig, in_l, in_a, in_b)
+                        }
                     } else {
                         OKLab::new(
                             (orig.l + in_l).clamp(-0.05, 1.05),
@@ -427,24 +615,35 @@ fn temporal_diffuse_3ch<
                     let (dithered_best, dithered_dist) =
                         simd::nearest_seeded_oklab_fallback_simd(token, palette, current, seed);
 
-                    let (best, best_dist) = if use_fallback {
+                    let (best, best_dist, salt_guarded) = if IGN_JITTER && is_fs_quality {
+                        salt_guard_3ch(
+                            token,
+                            palette,
+                            orig,
+                            current,
+                            seed,
+                            true,
+                            dithered_best,
+                            dithered_dist,
+                        )
+                    } else if use_fallback {
                         let d_dith = orig.distance_sq(entries[dithered_best as usize]);
                         if d_dith < half_min_sep[dithered_best as usize] {
-                            (dithered_best, dithered_dist)
+                            (dithered_best, dithered_dist, false)
                         } else {
                             let (undith, d_undith) =
                                 simd::nearest_seeded_simd(token, palette, orig, seed);
                             if dithered_best == undith || d_dith <= d_undith * 4.0 {
-                                (dithered_best, dithered_dist)
+                                (dithered_best, dithered_dist, false)
                             } else {
-                                (undith, current.distance_sq(entries[undith as usize]))
+                                (undith, current.distance_sq(entries[undith as usize]), false)
                             }
                         }
                     } else {
-                        (dithered_best, dithered_dist)
+                        (dithered_best, dithered_dist, false)
                     };
 
-                    let c = if run_bias > 0.0 {
+                    let c = if run_bias > 0.0 && !salt_guarded {
                         let w = weights[i];
                         let threshold = run_bias * best_dist * 2.0 * (1.1 - w);
                         let mut alt = best;
@@ -464,11 +663,16 @@ fn temporal_diffuse_3ch<
                     ref_lab[i] = orig;
                     locked_mask[i] = 0;
                     let cl = entries[c as usize];
+                    let err_scale = if salt_guarded {
+                        dither_strength * 0.5
+                    } else {
+                        dither_strength
+                    };
                     (
                         c,
-                        (current.l - cl.l) * dither_strength,
-                        (current.a - cl.a) * dither_strength,
-                        (current.b - cl.b) * dither_strength,
+                        (current.l - cl.l) * err_scale,
+                        (current.a - cl.a) * err_scale,
+                        (current.b - cl.b) * err_scale,
                     )
                 }
             };
@@ -562,9 +766,11 @@ pub(super) fn temporal_dither_rgba_alpha_tier(
     weights: &[f32],
     palette: &Palette,
     pal_alpha: &PaletteSimdAlpha,
+    nbrs_alpha: Option<&NeighborTableAlpha>,
     width: usize,
     height: usize,
     mode: DitherMode,
+    run_bias: f32,
     dither_strength: f32,
     prev_indices: Option<&[u8]>,
     tol: f32,
@@ -615,16 +821,69 @@ pub(super) fn temporal_dither_rgba_alpha_tier(
         return Ok(());
     }
 
+    if matches!(mode, DitherMode::OrderedAdaptive | DitherMode::OrderedFast) {
+        let nbrs =
+            nbrs_alpha.expect("NeighborTableAlpha must be built for ordered projection modes");
+        if mode == DitherMode::OrderedAdaptive {
+            return temporal_proj_ordered_rgba_alpha::<_, true>(
+                token,
+                pixels,
+                labs,
+                weights,
+                palette,
+                pal_alpha,
+                nbrs,
+                width,
+                height,
+                run_bias,
+                dither_strength,
+                prev_indices,
+                tol,
+                tol_sq,
+                ref_lab,
+                ref_alpha,
+                locked_mask,
+                indices,
+                poll_stride,
+                stop,
+            );
+        }
+        return temporal_proj_ordered_rgba_alpha::<_, false>(
+            token,
+            pixels,
+            labs,
+            weights,
+            palette,
+            pal_alpha,
+            nbrs,
+            width,
+            height,
+            run_bias,
+            dither_strength,
+            prev_indices,
+            tol,
+            tol_sq,
+            ref_lab,
+            ref_alpha,
+            locked_mask,
+            indices,
+            poll_stride,
+            stop,
+        );
+    }
+
     if matches!(mode, DitherMode::BlueNoise | DitherMode::OrderedIgn) {
         if mode == DitherMode::OrderedIgn {
             return temporal_ordered_rgba_alpha::<_, true>(
                 token,
                 pixels,
                 labs,
+                weights,
+                palette,
                 pal_alpha,
-                transparent_idx,
                 width,
                 height,
+                run_bias,
                 dither_strength,
                 prev_indices,
                 tol,
@@ -641,10 +900,12 @@ pub(super) fn temporal_dither_rgba_alpha_tier(
             token,
             pixels,
             labs,
+            weights,
+            palette,
             pal_alpha,
-            transparent_idx,
             width,
             height,
+            run_bias,
             dither_strength,
             prev_indices,
             tol,
@@ -709,14 +970,20 @@ pub(super) fn temporal_dither_rgba_alpha_tier(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn temporal_ordered_rgba_alpha<T: magetypes::simd::backends::F32x8Convert, const USE_IGN: bool>(
+fn temporal_proj_ordered_rgba_alpha<
+    T: magetypes::simd::backends::F32x8Convert,
+    const THREE_COL: bool,
+>(
     token: T,
     pixels: &[crate::packed::Rgba8],
     labs: &[OKLab],
+    weights: &[f32],
+    palette: &Palette,
     pal_alpha: &PaletteSimdAlpha,
-    transparent_idx: u8,
+    nbrs: &NeighborTableAlpha,
     width: usize,
     height: usize,
+    run_bias: f32,
     dither_strength: f32,
     prev_indices: Option<&[u8]>,
     tol: f32,
@@ -728,6 +995,104 @@ fn temporal_ordered_rgba_alpha<T: magetypes::simd::backends::F32x8Convert, const
     poll_stride: usize,
     stop: &dyn enough::Stop,
 ) -> Result<()> {
+    let transparent_index = palette.transparent_index();
+    let transparent_idx = transparent_index.unwrap_or(0);
+    let entries = palette.entries_oklab();
+    let entries_rgba = palette.entries_rgba();
+
+    for y in 0..height {
+        if y % poll_stride == 0 {
+            check_stop(stop)?;
+        }
+        let row = y * width;
+        let mut prev_index: Option<u8> = None;
+        for x in 0..width {
+            let i = row + x;
+            let p = pixels[i];
+            if p.a == 0 {
+                indices[i] = transparent_idx;
+                ref_lab[i] = transparent_sentinel();
+                ref_alpha[i] = 0.0;
+                locked_mask[i] = u8::from(prev_indices.is_some_and(|pr| pr[i] == transparent_idx));
+                prev_index = Some(transparent_idx);
+                continue;
+            }
+            let orig = labs[i];
+            let orig_a = p.a as f32 / 255.0;
+            if let Some(prev) = prev_indices
+                && orig.distance_sq(ref_lab[i]) <= tol_sq
+                && (orig_a - ref_alpha[i]).abs() <= tol
+            {
+                let chosen = prev[i];
+                indices[i] = chosen;
+                locked_mask[i] = 1;
+                prev_index = Some(chosen);
+                continue;
+            }
+            let req_opaque = p.a == 255;
+            let c0 = simd::nearest_alpha_for_pixel_simd(token, pal_alpha, orig, orig_a, req_opaque);
+            let best = project_pixel_rgba_alpha::<THREE_COL>(
+                x,
+                y,
+                orig,
+                orig_a,
+                req_opaque,
+                c0,
+                entries,
+                entries_rgba,
+                nbrs,
+                dither_strength,
+            );
+            let w = if run_bias > 0.0 { weights[i] } else { 1.0 };
+            let chosen = apply_ordered_run_bias_rgba_alpha(
+                orig.with_alpha(orig_a),
+                req_opaque,
+                best,
+                prev_index,
+                transparent_index,
+                entries,
+                entries_rgba,
+                run_bias,
+                w,
+            );
+            indices[i] = chosen;
+            ref_lab[i] = orig;
+            ref_alpha[i] = orig_a;
+            locked_mask[i] = 0;
+            prev_index = Some(chosen);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn temporal_ordered_rgba_alpha<T: magetypes::simd::backends::F32x8Convert, const USE_IGN: bool>(
+    token: T,
+    pixels: &[crate::packed::Rgba8],
+    labs: &[OKLab],
+    weights: &[f32],
+    palette: &Palette,
+    pal_alpha: &PaletteSimdAlpha,
+    width: usize,
+    height: usize,
+    run_bias: f32,
+    dither_strength: f32,
+    prev_indices: Option<&[u8]>,
+    tol: f32,
+    tol_sq: f32,
+    ref_lab: &mut [OKLab],
+    ref_alpha: &mut [f32],
+    locked_mask: &mut [u8],
+    indices: &mut [u8],
+    poll_stride: usize,
+    stop: &dyn enough::Stop,
+) -> Result<()> {
+    let transparent_index = palette.transparent_index();
+    let transparent_idx = transparent_index.unwrap_or(0);
+    let entries = palette.entries_oklab();
+    let entries_rgba = palette.entries_rgba();
+    let mut dither_map_row = vec![1.0f32; width];
     let noise_l = dither_strength * 0.15;
     let noise_ab = dither_strength * 0.06;
     let noise_al = dither_strength * 0.10;
@@ -736,6 +1101,8 @@ fn temporal_ordered_rgba_alpha<T: magetypes::simd::backends::F32x8Convert, const
             check_stop(stop)?;
         }
         let row = y * width;
+        let mut row_map_ready = false;
+        let mut prev_index: Option<u8> = None;
         let mut ign = blue_noise::IgnRow::new(y, width, true);
         for x in 0..width {
             let i = row + x;
@@ -748,6 +1115,7 @@ fn temporal_ordered_rgba_alpha<T: magetypes::simd::backends::F32x8Convert, const
                 ref_lab[i] = transparent_sentinel();
                 ref_alpha[i] = 0.0;
                 locked_mask[i] = 1;
+                prev_index = Some(transparent_idx);
                 continue;
             }
             let orig = labs[i];
@@ -759,15 +1127,22 @@ fn temporal_ordered_rgba_alpha<T: magetypes::simd::backends::F32x8Convert, const
                 if USE_IGN {
                     ign.advance(true);
                 }
-                indices[i] = prev[i];
+                let chosen = prev[i];
+                indices[i] = chosen;
                 locked_mask[i] = 1;
+                prev_index = Some(chosen);
                 continue;
             }
-            let t = if USE_IGN {
+            if !row_map_ready {
+                compute_dither_map_row(token, labs, width, height, y, &mut dither_map_row);
+                row_map_ready = true;
+            }
+            let raw_t = if USE_IGN {
                 ign.next(true)
             } else {
                 blue_noise::threshold(x, y)
             };
+            let t = raw_t * dither_map_row[x];
             let noisy = OKLab::new(
                 (orig.l + t * noise_l).clamp(-0.05, 1.05),
                 (orig.a + t * noise_ab).clamp(-0.55, 0.55),
@@ -779,17 +1154,30 @@ fn temporal_ordered_rgba_alpha<T: magetypes::simd::backends::F32x8Convert, const
             } else {
                 (orig_a + t * noise_al).clamp(0.0, 1.0)
             };
-            let chosen = simd::nearest_alpha_for_pixel_simd(
+            let best = simd::nearest_alpha_for_pixel_simd(
                 token,
                 pal_alpha,
                 noisy,
                 noisy_a,
                 require_opaque,
             );
+            let w = if run_bias > 0.0 { weights[i] } else { 1.0 };
+            let chosen = apply_ordered_run_bias_rgba_alpha(
+                noisy.with_alpha(noisy_a),
+                require_opaque,
+                best,
+                prev_index,
+                transparent_index,
+                entries,
+                entries_rgba,
+                run_bias,
+                w,
+            );
             indices[i] = chosen;
             ref_lab[i] = orig;
             ref_alpha[i] = orig_a;
             locked_mask[i] = 0;
+            prev_index = Some(chosen);
         }
     }
     Ok(())
@@ -893,7 +1281,27 @@ fn temporal_diffuse_rgba_alpha<
                     let in_b = (ce[2] + carry[2]) * w_in;
                     let in_al = (ce[3] + carry[3]) * w_in;
                     let (current, cur_al) = if is_fs_quality {
-                        clamp_fs_in_err_4ch(orig, orig_a, in_l, in_a, in_b, in_al, require_opaque)
+                        if IGN_JITTER {
+                            clamp_fs_ign_in_err_4ch(
+                                orig,
+                                orig_a,
+                                in_l,
+                                in_a,
+                                in_b,
+                                in_al,
+                                require_opaque,
+                            )
+                        } else {
+                            clamp_fs_in_err_4ch(
+                                orig,
+                                orig_a,
+                                in_l,
+                                in_a,
+                                in_b,
+                                in_al,
+                                require_opaque,
+                            )
+                        }
                     } else {
                         (
                             OKLab::new(
@@ -909,26 +1317,45 @@ fn temporal_diffuse_rgba_alpha<
                         )
                     };
 
-                    let c = simd::nearest_alpha_for_pixel_simd(
+                    let dith_c = simd::nearest_alpha_for_pixel_simd(
                         token,
                         pal_alpha,
                         current,
                         cur_al,
                         require_opaque,
                     );
+                    let (c, salt_guarded) = if IGN_JITTER && is_fs_quality {
+                        salt_guard_4ch(
+                            token,
+                            pal_alpha,
+                            entries,
+                            entries_rgba,
+                            orig,
+                            orig_a,
+                            require_opaque,
+                            dith_c,
+                        )
+                    } else {
+                        (dith_c, false)
+                    };
                     ref_lab[i] = orig;
                     ref_alpha[i] = orig_a;
                     locked_mask[i] = 0;
 
                     let cl = entries[c as usize];
                     let cal = entries_rgba[c as usize][3] as f32 / 255.0;
+                    let err_scale = if salt_guarded {
+                        dither_strength * 0.5
+                    } else {
+                        dither_strength
+                    };
                     (
                         c,
                         [
-                            (current.l - cl.l) * dither_strength,
-                            (current.a - cl.a) * dither_strength,
-                            (current.b - cl.b) * dither_strength,
-                            (cur_al - cal) * dither_strength,
+                            (current.l - cl.l) * err_scale,
+                            (current.a - cl.a) * err_scale,
+                            (current.b - cl.b) * err_scale,
+                            (cur_al - cal) * err_scale,
                         ],
                     )
                 }

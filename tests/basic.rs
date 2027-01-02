@@ -1,4 +1,4 @@
-use zenquant::{ImgRef, OutputFormat, Quality, QuantizeConfig, QuantizeError};
+use zenquant::{Effort, ImgRef, OutputFormat, QuantizeConfig, QuantizeError};
 
 #[test]
 fn smoke_test_rgb() {
@@ -74,7 +74,7 @@ fn all_config_modes() {
         for rp in ["quality", "balanced", "compression"] {
             let mut config = QuantizeConfig::new(OutputFormat::Png)
                 .with_max_colors(8)
-                .with_quality(Quality::Balanced);
+                .with_effort(Effort::Balanced);
             config = match dither_mode {
                 "none" => config._with_no_dither(),
                 "blue_noise" => config._with_blue_noise_dither(),
@@ -230,7 +230,7 @@ fn low_quality_no_refinement() {
         .collect();
 
     let config = QuantizeConfig::new(OutputFormat::Png)
-        .with_quality(Quality::Fast)
+        .with_effort(Effort::Fast)
         .with_max_colors(16);
     let result = zenquant::quantize(&pixels, 16, 16, &config).unwrap();
     assert!(result.palette_len() <= 16);

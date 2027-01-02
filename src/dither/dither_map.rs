@@ -1,13 +1,15 @@
+#[cfg(test)]
 extern crate alloc;
+#[cfg(test)]
 use alloc::vec::Vec;
 
+#[cfg(test)]
 use super::{POLL_PIXELS, RowPoll};
 use crate::oklab::OKLab;
 
-///
-/// Pixels near edges (high contrast to neighbors) get reduced dither strength
-/// to prevent error diffusion from bleeding across color boundaries. Smooth
-/// areas keep full dither strength for clean gradient rendering.
+/// Reference full-image edge-aware dither map (used by unit tests to verify
+/// parity against the streaming L1-resident SIMD [`compute_dither_map_row`]).
+#[cfg(test)]
 pub(super) fn compute_dither_map(
     lab_buf: &[OKLab],
     width: usize,
@@ -118,7 +120,7 @@ pub(super) fn compute_dither_map(
 /// Compute one row of the edge-aware dither map directly from `&[OKLab]` into
 /// an L1-resident scratch buffer using hoisted `f32x8` SIMD on interior pixels.
 #[inline(always)]
-pub(super) fn compute_dither_map_row<T: magetypes::simd::backends::F32x8Convert>(
+pub(crate) fn compute_dither_map_row<T: magetypes::simd::backends::F32x8Convert>(
     token: T,
     labs: &[OKLab],
     width: usize,

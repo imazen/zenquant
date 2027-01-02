@@ -1,5 +1,6 @@
 //! Run this target with --no-default-features to exercise the native storage
 //! types in a library build without either interop adapter.
+#![allow(deprecated)]
 use zenquant::{
     how_far::{Stop, StopOnly, StopReason},
     zenpixels::{PixelFormat, PixelView},
@@ -331,15 +332,15 @@ fn non_srgb_color_spaces_quantize_remap_and_enforce_matching_spaces() {
     let configs = [
         QuantizeConfig::new(OutputFormat::Png)
             .with_max_colors(16)
-            .with_quality(Quality::Best)
+            .with_effort(Effort::Best)
             .with_compute_quality_metric(true),
         QuantizeConfig::new(OutputFormat::Png)
             .with_max_colors(16)
-            .with_quality(Quality::Balanced)
+            .with_effort(Effort::Balanced)
             .with_compute_quality_metric(true),
         QuantizeConfig::new(OutputFormat::Png)
             .with_max_colors(16)
-            .with_quality(Quality::Fast)
+            .with_effort(Effort::Fast)
             .with_compute_quality_metric(true),
         QuantizeConfig::new(OutputFormat::Png)
             .with_max_colors(16)

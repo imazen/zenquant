@@ -3,7 +3,7 @@
 //! Usage:
 //!   cargo run --example compare_images --release -- [image_dir] [output_dir] [max_images]
 
-use zenquant::{OutputFormat, Quality, QuantizeConfig};
+use zenquant::{Effort, OutputFormat, QuantizeConfig};
 
 fn codec_corpus_dir() -> std::path::PathBuf {
     let dir = std::path::PathBuf::from(
@@ -70,7 +70,7 @@ fn main() {
         eprintln!("Processing {stem} ({w}x{h})...");
 
         // zenquant balanced
-        let config_bal = QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Balanced);
+        let config_bal = QuantizeConfig::new(OutputFormat::Png).with_effort(Effort::Balanced);
         let zq60 = zenquant::quantize(&pixels, w, h, &config_bal).unwrap();
 
         // zenquant best quality

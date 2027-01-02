@@ -87,9 +87,18 @@ pub enum DitherMode {
     /// blue noise on smooth gradients.
     OrderedIgn,
     /// Unattenuated serpentine OKLab Floyd-Steinberg with Interleaved Gradient
-    /// Noise weight perturbation (Ulichney 1987, exact `16/16` error sum) to
-    /// break worm and checkerboard limit cycles without hurting exact pixels.
+    /// Noise weight perturbation (Ulichney 1987, exact `16/16` error sum),
+    /// anisotropic OKLab chroma clamping, and floor-guarded salt suppression.
     FloydSteinbergIgn,
+    /// Stateless aperiodic void-and-cluster blue-noise adaptive ordered
+    /// dithering using 3-color triangle projection over `K = 8` precomputed
+    /// OKLab palette neighbors (luminance-sorted thresholds, zero temporal
+    /// flicker, zero IGN lattice).
+    OrderedAdaptive,
+    /// Fast stateless aperiodic void-and-cluster blue-noise adaptive ordered
+    /// dithering using 2-color exact projection over `K = 8` precomputed OKLab
+    /// palette neighbors.
+    OrderedFast,
 }
 
 /// 2-row L1-resident 3-channel error diffusion kernel (horizontal in `cur_row`,
@@ -501,11 +510,135 @@ pub struct DitherParams<'a> {
     pub precomputed_labs: Option<&'a [OKLab]>,
 }
 
-/// Apply serpentine Floyd-Steinberg error diffusion with AQ modulation.
-///
-/// `dither_strength` controls the fraction of quantization error to diffuse
 /// Incoming OKLab error-radius cap (`0.05` radius) for unattenuated Floyd-Steinberg modes.
 pub(crate) const MAX_FS_IN_ERR_SQ: f32 = 0.0025;
+
+/// Anisotropic OKLab incoming-error caps for [`DitherMode::FloydSteinbergIgn`] v2:
+/// full `0.05` luminance range for smooth gradient dithering, tighter `0.025`
+/// chroma circle to suppress chromatic salt spikes.
+pub(crate) const MAX_FS_IGN_IN_ERR_L: f32 = 0.05;
+pub(crate) const MAX_FS_IGN_IN_ERR_C: f32 = 0.025;
+pub(crate) const MAX_FS_IGN_IN_ERR_C_SQ: f32 = MAX_FS_IGN_IN_ERR_C * MAX_FS_IGN_IN_ERR_C;
+
+/// Additive floor (`0.055^2`) for [`DitherMode::FloydSteinbergIgn`] v2's
+/// relative jump guard (`d_dith > max(4 * d_orig, floor_sq)`). Pixels whose
+/// dithered color stays within `0.055` OKLab of the source skip the second
+/// nearest-palette lookup entirely (zero dead zone on smooth ramps).
+pub(crate) const FS_IGN_SALT_FLOOR_SQ: f32 = 0.055 * 0.055;
+
+/// Floor-guarded salt protection for [`DitherMode::FloydSteinbergIgn`] v2 (3-channel).
+///
+/// Returns `(chosen_idx, dist_to_current, salt_guarded)`. Callers must skip
+/// run-length bias when `salt_guarded` is true so a rejected salt pixel cannot
+/// be reinstated, and scale diffused error by `0.5`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn salt_guard_3ch<T: magetypes::simd::backends::F32x8Convert>(
+    token: T,
+    palette: &Palette,
+    orig: OKLab,
+    current: OKLab,
+    seed: u8,
+    has_cache: bool,
+    dith_best: u8,
+    dith_dist: f32,
+) -> (u8, f32, bool) {
+    let entries = palette.entries_oklab();
+    let d_dith = orig.distance_sq(entries[dith_best as usize]);
+    if d_dith <= FS_IGN_SALT_FLOOR_SQ {
+        return (dith_best, dith_dist, false);
+    }
+    let (orig_idx, d_orig) = if has_cache {
+        crate::simd::nearest_seeded_simd(token, palette, orig, seed)
+    } else {
+        let b = crate::simd::palette_nearest_with_token(token, palette.simd_layout(), orig);
+        (b, orig.distance_sq(entries[b as usize]))
+    };
+    if dith_best == orig_idx || d_dith <= d_orig * 4.0 {
+        (dith_best, dith_dist, false)
+    } else {
+        (
+            orig_idx,
+            current.distance_sq(entries[orig_idx as usize]),
+            true,
+        )
+    }
+}
+
+/// Floor-guarded salt protection for [`DitherMode::FloydSteinbergIgn`] v2 (full-alpha RGBA).
+///
+/// Returns `(chosen_idx, salt_guarded)`. Callers must skip run-length bias when
+/// `salt_guarded` is true and scale diffused error by `0.5`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn salt_guard_4ch<T: magetypes::simd::backends::F32x8Convert>(
+    token: T,
+    pal_alpha: &crate::simd::PaletteSimdAlpha,
+    entries: &[OKLab],
+    entries_rgba: &[[u8; 4]],
+    orig: OKLab,
+    orig_a: f32,
+    require_opaque: bool,
+    dith_best: u8,
+) -> (u8, bool) {
+    let q_orig = orig.with_alpha(orig_a);
+    let da_dith = entries_rgba[dith_best as usize][3] as f32 / 255.0;
+    let d_dith = q_orig.distance_sq(entries[dith_best as usize].with_alpha(da_dith));
+    if d_dith <= FS_IGN_SALT_FLOOR_SQ {
+        return (dith_best, false);
+    }
+    let orig_idx =
+        crate::simd::nearest_alpha_for_pixel_simd(token, pal_alpha, orig, orig_a, require_opaque);
+    let da_orig = entries_rgba[orig_idx as usize][3] as f32 / 255.0;
+    let d_orig = q_orig.distance_sq(entries[orig_idx as usize].with_alpha(da_orig));
+    if dith_best == orig_idx || d_dith <= d_orig * 4.0 {
+        (dith_best, false)
+    } else {
+        (orig_idx, true)
+    }
+}
+
+/// Clamp incoming 3D OKLab error anisotropically (`|L| <= 0.05`, `||(a,b)|| <= 0.025`).
+#[inline(always)]
+pub(crate) fn clamp_fs_ign_in_err_3ch(
+    orig: OKLab,
+    in_l: f32,
+    mut in_a: f32,
+    mut in_b: f32,
+) -> OKLab {
+    let clamped_l = in_l.clamp(-MAX_FS_IGN_IN_ERR_L, MAX_FS_IGN_IN_ERR_L);
+    let c2 = in_a * in_a + in_b * in_b;
+    if c2 > MAX_FS_IGN_IN_ERR_C_SQ {
+        let s = MAX_FS_IGN_IN_ERR_C / c2.sqrt();
+        in_a *= s;
+        in_b *= s;
+    }
+    OKLab::new(
+        (orig.l + clamped_l).clamp(-0.05, 1.05),
+        (orig.a + in_a).clamp(-0.55, 0.55),
+        (orig.b + in_b).clamp(-0.55, 0.55),
+    )
+}
+
+/// Clamp incoming 4D OKLabA error anisotropically (`|L| <= 0.05`, `||(a,b)|| <= 0.025`,
+/// `|alpha| <= 0.05`). Pins alpha to `1.0` when `require_opaque` is true.
+#[inline(always)]
+pub(crate) fn clamp_fs_ign_in_err_4ch(
+    orig: OKLab,
+    orig_alpha: f32,
+    in_l: f32,
+    in_a: f32,
+    in_b: f32,
+    in_al: f32,
+    require_opaque: bool,
+) -> (OKLab, f32) {
+    let lab = clamp_fs_ign_in_err_3ch(orig, in_l, in_a, in_b);
+    if require_opaque {
+        return (lab, 1.0);
+    }
+    let clamped_al = in_al.clamp(-MAX_FS_IGN_IN_ERR_L, MAX_FS_IGN_IN_ERR_L);
+    (lab, (orig_alpha + clamped_al).clamp(0.0, 1.0))
+}
 
 /// Clamp incoming 3D OKLab diffused error to radius `0.05` and apply gamut bounds.
 #[inline(always)]
@@ -566,6 +699,7 @@ pub(crate) fn clamp_fs_in_err_4ch(
 }
 
 mod adaptive;
+mod adaptive_ordered;
 mod dither_map;
 mod floyd_steinberg;
 mod ordered;
@@ -573,6 +707,11 @@ mod remap;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use adaptive_ordered::{
+    NeighborTable3ch, NeighborTableAlpha, apply_ordered_run_bias_3ch,
+    apply_ordered_run_bias_rgba_alpha, project_pixel_3ch, project_pixel_rgba_alpha,
+};
+pub(crate) use dither_map::compute_dither_map_row;
 pub(crate) use remap::{exact_remap_rgb, exact_remap_rgba};
 
 /// Apply serpentine Floyd-Steinberg error diffusion with AQ modulation.
@@ -612,6 +751,14 @@ pub fn dither_image(
         }
         DitherMode::OrderedIgn => {
             ordered::dither_image_ordered_noise::<_, true>(pixels, params, mpe_acc, stop).at()
+        }
+        DitherMode::OrderedAdaptive => {
+            adaptive_ordered::dither_image_proj_ordered::<_, true>(pixels, params, mpe_acc, stop)
+                .at()
+        }
+        DitherMode::OrderedFast => {
+            adaptive_ordered::dither_image_proj_ordered::<_, false>(pixels, params, mpe_acc, stop)
+                .at()
         }
         DitherMode::Ordered | DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn => {
             floyd_steinberg::dither_image_ordered(
@@ -664,6 +811,14 @@ pub fn dither_image_rgba(
         }
         DitherMode::OrderedIgn => {
             ordered::dither_image_ordered_noise::<_, true>(pixels, params, mpe_acc, stop).at()
+        }
+        DitherMode::OrderedAdaptive => {
+            adaptive_ordered::dither_image_proj_ordered::<_, true>(pixels, params, mpe_acc, stop)
+                .at()
+        }
+        DitherMode::OrderedFast => {
+            adaptive_ordered::dither_image_proj_ordered::<_, false>(pixels, params, mpe_acc, stop)
+                .at()
         }
         DitherMode::Ordered | DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn => {
             floyd_steinberg::dither_image_rgba_ordered(
@@ -725,6 +880,16 @@ pub fn dither_image_rgba_alpha(
         DitherMode::OrderedIgn => {
             ordered::dither_image_rgba_alpha_blue_noise::<true>(pixels, params, mpe_acc, stop).at()
         }
+        DitherMode::OrderedAdaptive => {
+            adaptive_ordered::dither_image_rgba_alpha_proj_ordered::<true>(
+                pixels, params, mpe_acc, stop,
+            )
+            .at()
+        }
+        DitherMode::OrderedFast => adaptive_ordered::dither_image_rgba_alpha_proj_ordered::<false>(
+            pixels, params, mpe_acc, stop,
+        )
+        .at(),
         DitherMode::Ordered | DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn => {
             floyd_steinberg::dither_image_rgba_alpha_ordered(
                 pixels,

@@ -7,7 +7,7 @@
 //! Run calibration to refresh values:
 //!   cargo test --test regress -- calibrate --nocapture
 
-use zenquant::{OutputFormat, Quality, QuantizeConfig};
+use zenquant::{Effort, OutputFormat, QuantizeConfig};
 
 // ============================================================================
 // Synthetic test images (always available, deterministic)
@@ -107,12 +107,12 @@ fn check_rgb(
     pixels: &[rgb::RGB<u8>],
     width: usize,
     height: usize,
-    quality: Quality,
+    quality: Effort,
     max_colors: u32,
     baseline: &Baseline,
 ) {
     let config = QuantizeConfig::new(OutputFormat::Png)
-        .with_quality(quality)
+        .with_effort(quality)
         .with_max_colors(max_colors)
         .with_compute_quality_metric(true);
 
@@ -163,12 +163,12 @@ fn check_rgba(
     pixels: &[rgb::RGBA<u8>],
     width: usize,
     height: usize,
-    quality: Quality,
+    quality: Effort,
     max_colors: u32,
     baseline: &Baseline,
 ) {
     let config = QuantizeConfig::new(OutputFormat::Png)
-        .with_quality(quality)
+        .with_effort(quality)
         .with_max_colors(max_colors)
         .with_compute_quality_metric(true);
 
@@ -230,9 +230,9 @@ fn calibrate() {
     ];
 
     let presets = [
-        ("fast", Quality::Fast),
-        ("balanced", Quality::Balanced),
-        ("best", Quality::Best),
+        ("fast", Effort::Fast),
+        ("balanced", Effort::Balanced),
+        ("best", Effort::Best),
     ];
 
     let color_counts = [16u32, 256];
@@ -242,7 +242,7 @@ fn calibrate() {
         for &(preset_name, quality) in &presets {
             for &max_colors in &color_counts {
                 let config = QuantizeConfig::new(OutputFormat::Png)
-                    .with_quality(quality)
+                    .with_effort(quality)
                     .with_max_colors(max_colors)
                     .with_compute_quality_metric(true);
 
@@ -262,7 +262,7 @@ fn calibrate() {
     let rgba_pixels = rgba_gradient(128, 128);
     for &(preset_name, quality) in &presets {
         let config = QuantizeConfig::new(OutputFormat::Png)
-            .with_quality(quality)
+            .with_effort(quality)
             .with_max_colors(256)
             .with_compute_quality_metric(true);
 
@@ -285,7 +285,7 @@ fn regress_gradient_64_fast_16c() {
         &gradient_image(64, 64),
         64,
         64,
-        Quality::Fast,
+        Effort::Fast,
         16,
         &Baseline {
             name: "gradient_64/fast/16c",
@@ -302,7 +302,7 @@ fn regress_gradient_64_fast_256c() {
         &gradient_image(64, 64),
         64,
         64,
-        Quality::Fast,
+        Effort::Fast,
         256,
         &Baseline {
             name: "gradient_64/fast/256c",
@@ -319,7 +319,7 @@ fn regress_gradient_64_balanced_16c() {
         &gradient_image(64, 64),
         64,
         64,
-        Quality::Balanced,
+        Effort::Balanced,
         16,
         &Baseline {
             name: "gradient_64/balanced/16c",
@@ -336,7 +336,7 @@ fn regress_gradient_64_balanced_256c() {
         &gradient_image(64, 64),
         64,
         64,
-        Quality::Balanced,
+        Effort::Balanced,
         256,
         &Baseline {
             name: "gradient_64/balanced/256c",
@@ -353,7 +353,7 @@ fn regress_gradient_64_best_16c() {
         &gradient_image(64, 64),
         64,
         64,
-        Quality::Best,
+        Effort::Best,
         16,
         &Baseline {
             name: "gradient_64/best/16c",
@@ -370,7 +370,7 @@ fn regress_gradient_64_best_256c() {
         &gradient_image(64, 64),
         64,
         64,
-        Quality::Best,
+        Effort::Best,
         256,
         &Baseline {
             name: "gradient_64/best/256c",
@@ -389,7 +389,7 @@ fn regress_gradient_256_fast_16c() {
         &gradient_image(256, 256),
         256,
         256,
-        Quality::Fast,
+        Effort::Fast,
         16,
         &Baseline {
             name: "gradient_256/fast/16c",
@@ -406,7 +406,7 @@ fn regress_gradient_256_fast_256c() {
         &gradient_image(256, 256),
         256,
         256,
-        Quality::Fast,
+        Effort::Fast,
         256,
         &Baseline {
             name: "gradient_256/fast/256c",
@@ -423,7 +423,7 @@ fn regress_gradient_256_balanced_256c() {
         &gradient_image(256, 256),
         256,
         256,
-        Quality::Balanced,
+        Effort::Balanced,
         256,
         &Baseline {
             name: "gradient_256/balanced/256c",
@@ -440,7 +440,7 @@ fn regress_gradient_256_best_256c() {
         &gradient_image(256, 256),
         256,
         256,
-        Quality::Best,
+        Effort::Best,
         256,
         &Baseline {
             name: "gradient_256/best/256c",
@@ -461,7 +461,7 @@ fn regress_noise_64_fast_16c() {
         &noisy_image(64, 64),
         64,
         64,
-        Quality::Fast,
+        Effort::Fast,
         16,
         &Baseline {
             name: "noise_64/fast/16c",
@@ -478,7 +478,7 @@ fn regress_noise_64_balanced_16c() {
         &noisy_image(64, 64),
         64,
         64,
-        Quality::Balanced,
+        Effort::Balanced,
         16,
         &Baseline {
             name: "noise_64/balanced/16c",
@@ -495,7 +495,7 @@ fn regress_noise_64_best_16c() {
         &noisy_image(64, 64),
         64,
         64,
-        Quality::Best,
+        Effort::Best,
         16,
         &Baseline {
             name: "noise_64/best/16c",
@@ -512,7 +512,7 @@ fn regress_noise_256_fast_16c() {
         &noisy_image(256, 256),
         256,
         256,
-        Quality::Fast,
+        Effort::Fast,
         16,
         &Baseline {
             name: "noise_256/fast/16c",
@@ -529,7 +529,7 @@ fn regress_noise_256_balanced_16c() {
         &noisy_image(256, 256),
         256,
         256,
-        Quality::Balanced,
+        Effort::Balanced,
         16,
         &Baseline {
             name: "noise_256/balanced/16c",
@@ -546,7 +546,7 @@ fn regress_noise_256_best_16c() {
         &noisy_image(256, 256),
         256,
         256,
-        Quality::Best,
+        Effort::Best,
         16,
         &Baseline {
             name: "noise_256/best/16c",
@@ -567,7 +567,7 @@ fn regress_hue_sweep_fast_16c() {
         &hue_sweep_image(128, 128),
         128,
         128,
-        Quality::Fast,
+        Effort::Fast,
         16,
         &Baseline {
             name: "hue_sweep/fast/16c",
@@ -584,7 +584,7 @@ fn regress_hue_sweep_fast_256c() {
         &hue_sweep_image(128, 128),
         128,
         128,
-        Quality::Fast,
+        Effort::Fast,
         256,
         &Baseline {
             name: "hue_sweep/fast/256c",
@@ -601,7 +601,7 @@ fn regress_hue_sweep_balanced_16c() {
         &hue_sweep_image(128, 128),
         128,
         128,
-        Quality::Balanced,
+        Effort::Balanced,
         16,
         &Baseline {
             name: "hue_sweep/balanced/16c",
@@ -618,7 +618,7 @@ fn regress_hue_sweep_balanced_256c() {
         &hue_sweep_image(128, 128),
         128,
         128,
-        Quality::Balanced,
+        Effort::Balanced,
         256,
         &Baseline {
             name: "hue_sweep/balanced/256c",
@@ -635,7 +635,7 @@ fn regress_hue_sweep_best_16c() {
         &hue_sweep_image(128, 128),
         128,
         128,
-        Quality::Best,
+        Effort::Best,
         16,
         &Baseline {
             name: "hue_sweep/best/16c",
@@ -652,7 +652,7 @@ fn regress_hue_sweep_best_256c() {
         &hue_sweep_image(128, 128),
         128,
         128,
-        Quality::Best,
+        Effort::Best,
         256,
         &Baseline {
             name: "hue_sweep/best/256c",
@@ -673,7 +673,7 @@ fn regress_rgba_gradient_fast_256c() {
         &rgba_gradient(128, 128),
         128,
         128,
-        Quality::Fast,
+        Effort::Fast,
         256,
         &Baseline {
             name: "rgba_gradient/fast/256c",
@@ -690,7 +690,7 @@ fn regress_rgba_gradient_balanced_256c() {
         &rgba_gradient(128, 128),
         128,
         128,
-        Quality::Balanced,
+        Effort::Balanced,
         256,
         &Baseline {
             name: "rgba_gradient/balanced/256c",
@@ -707,7 +707,7 @@ fn regress_rgba_gradient_best_256c() {
         &rgba_gradient(128, 128),
         128,
         128,
-        Quality::Best,
+        Effort::Best,
         256,
         &Baseline {
             name: "rgba_gradient/best/256c",
@@ -729,7 +729,7 @@ fn more_colors_means_lower_mpe() {
 
     for max_colors in [8, 16, 32, 64, 128, 256] {
         let config = QuantizeConfig::new(OutputFormat::Png)
-            .with_quality(Quality::Balanced)
+            .with_effort(Effort::Balanced)
             .with_max_colors(max_colors)
             .with_compute_quality_metric(true);
 
@@ -749,9 +749,9 @@ fn higher_quality_means_lower_or_equal_mpe() {
     let pixels = noisy_image(128, 128);
 
     let mut scores = Vec::new();
-    for quality in [Quality::Fast, Quality::Balanced, Quality::Best] {
+    for quality in [Effort::Fast, Effort::Balanced, Effort::Best] {
         let config = QuantizeConfig::new(OutputFormat::Png)
-            .with_quality(quality)
+            .with_effort(quality)
             .with_max_colors(32)
             .with_compute_quality_metric(true);
 

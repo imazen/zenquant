@@ -26,14 +26,14 @@ use alloc::vec::Vec;
 use num_traits::Float;
 use whereat::{ResultAtExt, at};
 
-use crate::dither::DitherMode;
+use crate::dither::{DitherMode, NeighborTable3ch, NeighborTableAlpha};
 use crate::error::{QuantizeError, Result, check_stop};
 use crate::masking;
 use crate::oklab::OKLab;
 use crate::palette::Palette;
 use crate::remap;
 use crate::simd::{self, PaletteSimdAlpha};
-use crate::{Quality, QuantizeConfig, QuantizeTuning, resolve_config};
+use crate::{QuantizeConfig, ResolvedConfig};
 
 /// Default OKLab Euclidean distance threshold (~1.3 sRGB steps) for locking
 /// static and near-static pixels across frames.
@@ -85,10 +85,10 @@ fn transparent_sentinel() -> OKLab {
 pub struct TemporalRemapper {
     palette: Palette,
     pal_alpha: Option<PaletteSimdAlpha>,
+    nbrs_3ch: Option<NeighborTable3ch>,
+    nbrs_alpha: Option<NeighborTableAlpha>,
     config: QuantizeConfig,
-    effective_config: QuantizeConfig,
-    tuning: QuantizeTuning,
-    quality_first: bool,
+    resolved: ResolvedConfig,
     has_full_alpha: bool,
     tolerance: f32,
 
@@ -108,21 +108,28 @@ pub struct TemporalRemapper {
 
 impl TemporalRemapper {
     pub(crate) fn from_palette(source_palette: &Palette, config: &QuantizeConfig) -> Self {
-        let (effective_config, tuning, _needs_metric, quality_first) = resolve_config(config);
+        let resolved = ResolvedConfig::from_config(config);
         let mut pal = source_palette.clone();
         if !pal.has_nn_cache() {
             pal.build_nn_cache();
         }
         let has_full_alpha = pal.entries_rgba().iter().any(|e| e[3] > 0 && e[3] < 255);
         let pal_alpha = has_full_alpha.then(|| PaletteSimdAlpha::from_palette(&pal));
+        let uses_proj_ordered = matches!(
+            resolved.dither_mode,
+            DitherMode::OrderedAdaptive | DitherMode::OrderedFast
+        );
+        let nbrs_3ch = uses_proj_ordered.then(|| NeighborTable3ch::build(&pal));
+        let nbrs_alpha =
+            (uses_proj_ordered && has_full_alpha).then(|| NeighborTableAlpha::build(&pal));
 
         Self {
             palette: pal,
             pal_alpha,
+            nbrs_3ch,
+            nbrs_alpha,
             config: config.clone(),
-            effective_config,
-            tuning,
-            quality_first,
+            resolved,
             has_full_alpha,
             tolerance: DEFAULT_TEMPORAL_TOLERANCE,
             width: 0,
@@ -244,14 +251,11 @@ impl TemporalRemapper {
                 .at()?;
         check_stop(stop)?;
 
-        let use_masking = matches!(
-            self.effective_config.quality,
-            Quality::Balanced | Quality::Best
-        );
-        let run_lambda = self.effective_run_lambda(use_masking);
-        let need_weights = !(self.quality_first
+        let use_masking = self.resolved.use_masking;
+        let run_lambda = self.resolved.run_lambda;
+        let need_weights = !(self.resolved.quality_first
             && matches!(
-                self.effective_config.resolved_dither_mode(),
+                self.resolved.dither_mode,
                 DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn
             )
             && run_lambda == 0.0);
@@ -287,11 +291,12 @@ impl TemporalRemapper {
                 &labs,
                 &weights,
                 &self.palette,
+                self.nbrs_3ch.as_ref(),
                 width,
                 height,
-                self.effective_config.resolved_dither_mode(),
-                self.effective_config.run_priority.bias(),
-                self.tuning.dither_strength,
+                self.resolved.dither_mode,
+                self.resolved.run_priority.bias(),
+                self.resolved.dither_strength,
                 prev_idx_slice,
                 tol_sq,
                 &mut self.staging_ref_lab,
@@ -304,7 +309,7 @@ impl TemporalRemapper {
 
         if run_lambda > 0.0 {
             let locked = same_dims.then_some(self.locked_mask.as_slice());
-            if matches!(self.effective_config.quality, Quality::Best) {
+            if self.resolved.use_viterbi {
                 remap::viterbi_refine_locked_with_labs(
                     pixels,
                     &labs,
@@ -408,14 +413,11 @@ impl TemporalRemapper {
                 .at()?;
         check_stop(stop)?;
 
-        let use_masking = matches!(
-            self.effective_config.quality,
-            Quality::Balanced | Quality::Best
-        );
-        let run_lambda = self.effective_run_lambda(use_masking);
-        let need_weights = !(self.quality_first
+        let use_masking = self.resolved.use_masking;
+        let run_lambda = self.resolved.run_lambda;
+        let need_weights = !(self.resolved.quality_first
             && matches!(
-                self.effective_config.resolved_dither_mode(),
+                self.resolved.dither_mode,
                 DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn
             )
             && run_lambda == 0.0);
@@ -465,10 +467,12 @@ impl TemporalRemapper {
                     &weights,
                     &self.palette,
                     pal_alpha,
+                    self.nbrs_alpha.as_ref(),
                     width,
                     height,
-                    self.effective_config.resolved_dither_mode(),
-                    self.tuning.dither_strength,
+                    self.resolved.dither_mode,
+                    self.resolved.run_priority.bias(),
+                    self.resolved.dither_strength,
                     prev_idx_slice,
                     tol,
                     tol_sq,
@@ -487,11 +491,12 @@ impl TemporalRemapper {
                     &labs,
                     &weights,
                     &self.palette,
+                    self.nbrs_3ch.as_ref(),
                     width,
                     height,
-                    self.effective_config.resolved_dither_mode(),
-                    self.effective_config.run_priority.bias(),
-                    self.tuning.dither_strength,
+                    self.resolved.dither_mode,
+                    self.resolved.run_priority.bias(),
+                    self.resolved.dither_strength,
                     prev_idx_slice,
                     tol_sq,
                     &mut self.staging_ref_lab,
@@ -505,7 +510,7 @@ impl TemporalRemapper {
 
         if run_lambda > 0.0 {
             let locked = same_dims.then_some(self.locked_mask.as_slice());
-            if matches!(self.effective_config.quality, Quality::Best) {
+            if self.resolved.use_viterbi {
                 remap::viterbi_refine_rgba_locked_with_labs(
                     pixels,
                     &labs,
@@ -579,21 +584,6 @@ impl TemporalRemapper {
         }
         check_stop(stop)?;
         Ok(expected)
-    }
-
-    fn effective_run_lambda(&self, use_masking: bool) -> f32 {
-        if use_masking {
-            self.config
-                .viterbi_lambda
-                .unwrap_or(match self.effective_config.run_priority {
-                    remap::RunPriority::Quality => 0.0,
-                    remap::RunPriority::Balanced => 0.01,
-                    remap::RunPriority::Compression => 0.02,
-                })
-                * self.tuning.viterbi_lambda_scale
-        } else {
-            self.config.viterbi_lambda.unwrap_or(0.0)
-        }
     }
 }
 

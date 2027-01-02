@@ -1,4 +1,5 @@
 use super::*;
+use crate::QuantizeConfig;
 use alloc::{format, vec::Vec};
 #[derive(Default)]
 struct Observer {
@@ -8,8 +9,8 @@ struct Observer {
     joint: Option<f32>,
 }
 impl Sink for Observer {
-    fn resolved(&mut self, c: &QuantizeConfig, t: &QuantizeTuning) {
-        self.capture.resolved(c, t);
+    fn resolved(&mut self, r: &ResolvedConfig) {
+        self.capture.resolved(r);
     }
     fn exact(&mut self) {
         self.capture.exact();
@@ -31,6 +32,8 @@ impl Sink for Observer {
                 dither::DitherMode::FloydSteinberg => "FloydSteinberg",
                 dither::DitherMode::OrderedIgn => "OrderedIgn",
                 dither::DitherMode::FloydSteinbergIgn => "FloydSteinbergIgn",
+                dither::DitherMode::OrderedAdaptive => "OrderedAdaptive",
+                dither::DitherMode::OrderedFast => "OrderedFast",
             },
             match p.run_priority {
                 remap::RunPriority::Quality => "Quality",
@@ -61,10 +64,13 @@ fn modes(c: QuantizeConfig, d: usize) -> QuantizeConfig {
         5 => c._with_ordered_dither(),
         6 => c.with_dither(crate::Dither::OrderedIgn),
         7 => c.with_dither(crate::Dither::FloydSteinberg),
-        _ => c.with_dither(crate::Dither::FloydSteinbergIgn),
+        8 => c.with_dither(crate::Dither::FloydSteinbergIgn),
+        9 => c.with_dither(crate::Dither::Ordered),
+        _ => c.with_dither(crate::Dither::OrderedFast),
     }
 }
 #[test]
+#[allow(deprecated)]
 fn report_observes_actual_kernel_parameters_across_full_dispatch_grid() {
     let pixels: Vec<_> = (0..128)
         .map(|i| rgb::RGBA::new((i * 17) as u8, (i * 53) as u8, (i * 101) as u8, 255))
@@ -80,10 +86,10 @@ fn report_observes_actual_kernel_parameters_across_full_dispatch_grid() {
         OutputFormat::Gif,
         OutputFormat::WebpLossless,
     ] {
-        for q in [Quality::Fast, Quality::Balanced, Quality::Best] {
-            for d in 0..9 {
+        for e in [Effort::Fast, Effort::Balanced, Effort::Best] {
+            for d in 0..11 {
                 for target in [None, Some(95.), Some(85.), Some(75.), Some(65.), Some(60.)] {
-                    let mut c = modes(QuantizeConfig::new(f).with_quality(q).with_max_colors(4), d);
+                    let mut c = modes(QuantizeConfig::new(f).with_effort(e).with_max_colors(4), d);
                     if let Some(t) = target {
                         c = c.with_target_ssim2(t);
                     }
@@ -131,7 +137,7 @@ fn report_observes_actual_kernel_parameters_across_full_dispatch_grid() {
                         assert_eq!(report.run_lambda, observed.run.map_or(0., |(l, _)| l));
                         assert!(!report.joint_deflate_effort_used);
                         assert_eq!(report.metric, target.is_some());
-                        if q == Quality::Fast && d == 1 && target.is_none() {
+                        if e == Effort::Fast && d == 1 && target.is_none() {
                             assert_eq!(report.dither, "Ordered");
                         }
                         if let Some(t) = target {
@@ -155,6 +161,7 @@ fn report_observes_actual_kernel_parameters_across_full_dispatch_grid() {
     }
 }
 #[test]
+#[allow(deprecated)]
 fn exact_palette_bypass_and_target_strength_scaling_are_explicit() {
     let pixels = alloc::vec![rgb::RGBA::new(1,2,3,255);8];
     let c = QuantizeConfig::new(OutputFormat::PngJoint)
@@ -166,10 +173,70 @@ fn exact_palette_bypass_and_target_strength_scaling_are_explicit() {
     assert_eq!(r.dither_strength, 0.3);
     assert_eq!(r.kmeans_iterations, 0);
     assert_eq!(r.run_refinement, None);
+    assert_eq!(r.effort, Effort::Fast);
     assert_eq!(format!("{:?}", r.quality), "Fast");
 }
 
 #[test]
+fn optimize_for_size_and_with_joint_are_orthogonal() {
+    let pixels: Vec<_> = (0..128)
+        .map(|i| rgb::RGBA::new((i * 17) as u8, (i * 53) as u8, (i * 101) as u8, 255))
+        .collect();
+    // Png + OptimizeFor::Size selects low-strength Adaptive + Compression + joint (when enabled)
+    let c_png_size = QuantizeConfig::new(OutputFormat::Png)
+        .with_optimize_for(OptimizeFor::Size)
+        .with_max_colors(4);
+    let (_, r_png) =
+        crate::quantize_rgba_with_dispatch(&pixels, 16, 8, &c_png_size, &enough::Unstoppable)
+            .unwrap();
+    assert_eq!(r_png.optimize_for, OptimizeFor::Size);
+    assert_eq!(r_png.dither, "Adaptive");
+    assert_eq!(r_png.dither_strength, 0.15);
+    assert_eq!(r_png.run_priority, "Compression");
+    assert_eq!(r_png.run_refinement, Some("viterbi"));
+    assert!(r_png.run_lambda > 0.0);
+    assert_eq!(r_png.joint_used, cfg!(feature = "joint"));
+
+    // Effort::Fast + OptimizeFor::Size keeps fast run-extend active (never drops run_lambda to 0)
+    let (_, r_fast) = crate::quantize_rgba_with_dispatch(
+        &pixels,
+        16,
+        8,
+        &c_png_size.clone().with_effort(Effort::Fast),
+        &enough::Unstoppable,
+    )
+    .unwrap();
+    assert_eq!(r_fast.dither, "Ordered");
+    assert_eq!(r_fast.run_refinement, Some("run-extend"));
+    assert!(r_fast.run_lambda > 0.0);
+
+    // Explicit with_joint(false) disables joint even under OptimizeFor::Size
+    let (_, r_no_joint) = crate::quantize_rgba_with_dispatch(
+        &pixels,
+        16,
+        8,
+        &c_png_size.clone().with_joint(false),
+        &enough::Unstoppable,
+    )
+    .unwrap();
+    assert!(!r_no_joint.joint_used);
+
+    // Gif + OptimizeFor::Size works cleanly without PNG joint
+    let c_gif_size = QuantizeConfig::new(OutputFormat::Gif)
+        .with_optimize_for(OptimizeFor::Size)
+        .with_max_colors(4);
+    let (_, r_gif) =
+        crate::quantize_rgba_with_dispatch(&pixels, 16, 8, &c_gif_size, &enough::Unstoppable)
+            .unwrap();
+    assert_eq!(r_gif.optimize_for, OptimizeFor::Size);
+    assert_eq!(r_gif.dither, "Adaptive");
+    assert_eq!(r_gif.dither_strength, 0.2);
+    assert_eq!(r_gif.run_priority, "Compression");
+    assert!(!r_gif.joint_used);
+}
+
+#[test]
+#[allow(deprecated)]
 fn quality_floor_failure_retains_actual_dispatch_but_early_error_does_not() {
     let p: Vec<_> = (0..128)
         .map(|i| rgb::RGBA::new((i * 17) as u8, (i * 53) as u8, (i * 101) as u8, 255))

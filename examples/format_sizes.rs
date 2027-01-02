@@ -1,6 +1,6 @@
 //! Compare file sizes across PNG, GIF, WebP for all three quantizers.
 
-use zenquant::{OutputFormat, Quality, QuantizeConfig};
+use zenquant::{Effort, OutputFormat, QuantizeConfig};
 
 fn codec_corpus_dir() -> std::path::PathBuf {
     let dir = std::path::PathBuf::from(
@@ -61,10 +61,10 @@ fn main() {
 
         // zenquant balanced — quantize once per FORMAT for proper sort strategy
         let s60 = {
-            let png_cfg = QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Balanced);
-            let gif_cfg = QuantizeConfig::new(OutputFormat::Gif).with_quality(Quality::Balanced);
+            let png_cfg = QuantizeConfig::new(OutputFormat::Png).with_effort(Effort::Balanced);
+            let gif_cfg = QuantizeConfig::new(OutputFormat::Gif).with_effort(Effort::Balanced);
             let webp_cfg =
-                QuantizeConfig::new(OutputFormat::WebpLossless).with_quality(Quality::Balanced);
+                QuantizeConfig::new(OutputFormat::WebpLossless).with_effort(Effort::Balanced);
             let png_r = zenquant::quantize(&pixels, w, h, &png_cfg).unwrap();
             let gif_r = zenquant::quantize(&pixels, w, h, &gif_cfg).unwrap();
             let webp_r = zenquant::quantize(&pixels, w, h, &webp_cfg).unwrap();
