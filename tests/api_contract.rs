@@ -371,7 +371,7 @@ fn optimize_for_quality_resolves_dispatch_and_works_across_formats_and_entry_poi
             let (res, disp) =
                 quantize_with_dispatch(&rgb, w, h, &cfg, &enough::Unstoppable).unwrap();
             assert_eq!(disp.optimize_for, OptimizeFor::Quality);
-            assert_eq!(disp.dither, "FloydSteinberg");
+            assert_eq!(disp.dither, "FloydSteinbergIgn");
             assert_eq!(disp.dither_strength, 0.75);
             assert_eq!(disp.run_priority, "Quality");
             assert_eq!(disp.run_lambda, 0.0);
@@ -382,7 +382,7 @@ fn optimize_for_quality_resolves_dispatch_and_works_across_formats_and_entry_poi
             let (res_rgba, disp_rgba) =
                 quantize_rgba_with_dispatch(&rgba_full, w, h, &cfg, &enough::Unstoppable).unwrap();
             assert_eq!(disp_rgba.optimize_for, OptimizeFor::Quality);
-            assert_eq!(disp_rgba.dither, "FloydSteinberg");
+            assert_eq!(disp_rgba.dither, "FloydSteinbergIgn");
             assert_eq!(disp_rgba.dither_strength, 0.75);
             assert!(res_rgba.palette_rgba().len() <= 32);
             let t_idx = res_rgba.transparent_index().expect("transparent entry");
@@ -434,7 +434,7 @@ fn optimize_for_quality_resolves_dispatch_and_works_across_formats_and_entry_poi
             .with_max_colors(32);
         let (_, disp) =
             quantize_with_dispatch(&rgb, w, h, &min_size_override, &enough::Unstoppable).unwrap();
-        assert_eq!(disp.dither, "FloydSteinberg");
+        assert_eq!(disp.dither, "FloydSteinbergIgn");
         assert_eq!(disp.dither_strength, 0.75);
     }
 

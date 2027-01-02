@@ -20,6 +20,7 @@ use whereat::ResultAtExt;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::dither::is_disallowed_substitute_color;
 use crate::joint_predict::{Predictor, PredictorSnapshot};
 use crate::oklab::OKLab;
 use crate::palette::Palette;
@@ -262,24 +263,48 @@ fn build_candidates_rgba_alpha_tier(
                 counts[i] = 1;
                 continue;
             }
+            // Keep nearest entry `best_idx[0]` unconditionally; drop substitutes
+            // that would inject cross-hue, hue-orthogonal, or neutral-tint salt.
+            let orig = pixel_oklab[i];
+            let p0 = entries[best_idx[0] as usize];
             let d_min = best_dists[0];
-            indices[i][..count].copy_from_slice(&best_idx[..count]);
-            for c in 0..count {
-                q_costs[i][c] = w * (best_dists[c] - d_min).max(0.0);
+            let filter_hue = entries.len() > 16 && pa > 0.25;
+            let mut kept = 1usize;
+            indices[i][0] = best_idx[0];
+            q_costs[i][0] = 0.0;
+            for c in 1..count {
+                let ci = best_idx[c];
+                let ca_u8 = entries_rgba[ci as usize][3];
+                if filter_hue
+                    && ca_u8 > 64
+                    && is_disallowed_substitute_color(orig, p0, entries[ci as usize])
+                {
+                    continue;
+                }
+                indices[i][kept] = ci;
+                q_costs[i][kept] = w * (best_dists[c] - d_min).max(0.0);
+                kept += 1;
             }
+            count = kept;
             if !indices[i][..count].contains(&seed) {
-                let sa = entries_rgba[seed as usize][3] as f32 / 255.0;
-                let d_seed = pixel_oklab[i]
-                    .with_alpha(pa)
-                    .distance_sq(entries[seed as usize].with_alpha(sa));
-                let q_seed = w * (d_seed - d_min).max(0.0);
-                if count < MAX_CANDIDATES {
-                    indices[i][count] = seed;
-                    q_costs[i][count] = q_seed;
-                    count += 1;
-                } else {
-                    indices[i][MAX_CANDIDATES - 1] = seed;
-                    q_costs[i][MAX_CANDIDATES - 1] = q_seed;
+                let seed_a_u8 = entries_rgba[seed as usize][3];
+                let seed_bad = filter_hue
+                    && seed_a_u8 > 64
+                    && is_disallowed_substitute_color(orig, p0, entries[seed as usize]);
+                if !seed_bad {
+                    let sa = seed_a_u8 as f32 / 255.0;
+                    let d_seed = orig
+                        .with_alpha(pa)
+                        .distance_sq(entries[seed as usize].with_alpha(sa));
+                    let q_seed = w * (d_seed - d_min).max(0.0);
+                    if count < MAX_CANDIDATES {
+                        indices[i][count] = seed;
+                        q_costs[i][count] = q_seed;
+                        count += 1;
+                    } else {
+                        indices[i][MAX_CANDIDATES - 1] = seed;
+                        q_costs[i][MAX_CANDIDATES - 1] = q_seed;
+                    }
                 }
             }
             counts[i] = count as u8;
@@ -340,13 +365,30 @@ fn build_candidates_rgb_tier(
                 counts[i] = 1;
                 continue;
             }
+            // Keep nearest entry `buf[0]` unconditionally; drop substitutes
+            // that would inject cross-hue, hue-orthogonal, or neutral-tint salt.
+            let orig = pixel_oklab[i];
+            let p0 = entries[buf[0] as usize];
             let d_min = dists[0];
-            indices[i][..count].copy_from_slice(&buf[..count]);
-            for c in 0..count {
-                q_costs[i][c] = w * (dists[c] - d_min).max(0.0);
+            let filter_hue = entries.len() > 16;
+            let mut kept = 1usize;
+            indices[i][0] = buf[0];
+            q_costs[i][0] = 0.0;
+            for c in 1..count {
+                let ci = buf[c];
+                if filter_hue && is_disallowed_substitute_color(orig, p0, entries[ci as usize]) {
+                    continue;
+                }
+                indices[i][kept] = ci;
+                q_costs[i][kept] = w * (dists[c] - d_min).max(0.0);
+                kept += 1;
             }
-            if !indices[i][..count].contains(&seed) {
-                let d_seed = pixel_oklab[i].distance_sq(entries[seed as usize]);
+            count = kept;
+            if !indices[i][..count].contains(&seed)
+                && (!filter_hue
+                    || !is_disallowed_substitute_color(orig, p0, entries[seed as usize]))
+            {
+                let d_seed = orig.distance_sq(entries[seed as usize]);
                 let q_seed = w * (d_seed - d_min).max(0.0);
                 if count < MAX_CANDIDATES {
                     indices[i][count] = seed;

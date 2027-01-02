@@ -5,8 +5,8 @@ use whereat::ResultAtExt;
 
 use super::{
     DitherParams, RowPoll, clamp_fs_ign_in_err_3ch, clamp_fs_ign_in_err_4ch, clamp_fs_in_err_3ch,
-    clamp_fs_in_err_4ch, diffuse_err_3ch, diffuse_err_4ch, load_oklab_row, load_oklaba_row,
-    salt_guard_3ch, salt_guard_4ch,
+    clamp_fs_in_err_4ch, diffuse_err_3ch, diffuse_err_4ch, is_flat_exact_pixel, load_oklab_row,
+    load_oklaba_row, salt_guard_3ch, salt_guard_4ch,
 };
 use crate::blue_noise;
 use crate::metric::MpeAccumulator;
@@ -127,36 +127,51 @@ fn dither_ordered_fast_rows<
 
                 let p = row_px[x];
                 let seed = palette.nearest_cached(p.r, p.g, p.b);
-                let (dith_best, dith_dist) =
-                    crate::simd::nearest_seeded_oklab_fallback_simd(token, palette, current, seed);
+                let flat_exact = IGN_JITTER
+                    && !ADAPTIVE
+                    && is_flat_exact_pixel(row_px, x, lab, entries[seed as usize]);
 
-                let (best, best_dist, salt_guarded) = if IGN_JITTER && !ADAPTIVE {
-                    salt_guard_3ch(
-                        token, palette, lab, current, seed, true, dith_best, dith_dist,
-                    )
-                } else {
-                    (dith_best, dith_dist, false)
-                };
-
-                let chosen = if RUN_BIAS {
-                    let mut alt_idx = best;
-                    if !salt_guarded && let Some(prev) = prev_index {
-                        let threshold = run_bias * best_dist * 2.0 * (1.1 - row_w[x]);
-                        let d = current.distance_sq(entries[prev as usize]);
-                        if d < best_dist + threshold && d < best_dist {
-                            alt_idx = prev;
-                        }
+                let (chosen, salt_guarded) = if flat_exact {
+                    if RUN_BIAS {
+                        prev_index = Some(seed);
                     }
-                    prev_index = Some(alt_idx);
-                    alt_idx
+                    (seed, false)
                 } else {
-                    best
+                    let (dith_best, dith_dist) = crate::simd::nearest_seeded_oklab_fallback_simd(
+                        token, palette, current, seed,
+                    );
+
+                    let (best, best_dist, salt_guarded) = if IGN_JITTER && !ADAPTIVE {
+                        salt_guard_3ch(
+                            token, palette, lab, current, seed, true, dith_best, dith_dist,
+                        )
+                    } else {
+                        (dith_best, dith_dist, false)
+                    };
+
+                    let chosen = if RUN_BIAS {
+                        let mut alt_idx = best;
+                        if !salt_guarded && let Some(prev) = prev_index {
+                            let threshold = run_bias * best_dist * 2.0 * (1.1 - row_w[x]);
+                            let d = current.distance_sq(entries[prev as usize]);
+                            if d < best_dist + threshold && d < best_dist {
+                                alt_idx = prev;
+                            }
+                        }
+                        prev_index = Some(alt_idx);
+                        alt_idx
+                    } else {
+                        best
+                    };
+                    (chosen, salt_guarded)
                 };
 
                 row_idx[x] = chosen;
 
                 let chosen_lab = entries[chosen as usize];
-                let err_scale = if salt_guarded {
+                let err_scale = if flat_exact {
+                    0.0
+                } else if salt_guarded {
                     dither_strength * 0.5
                 } else {
                     dither_strength
@@ -456,10 +471,18 @@ fn dither_ordered_fallback_rows<
 
             // Temporal clamping
             let locked = prev_indices.is_some_and(|pi| seed == pi[idx]);
+            let row_px = &pixels[row_start..row_start + width];
+            let flat_exact = !locked
+                && IGN_JITTER
+                && !adaptive
+                && has_cache
+                && is_flat_exact_pixel(row_px, x, orig_lab, entries[seed as usize]);
 
             let mut salt_guarded = false;
             let chosen = if locked {
                 prev_indices.unwrap()[idx]
+            } else if flat_exact {
+                seed
             } else {
                 let (dith_best, dith_dist) = if has_cache {
                     crate::simd::nearest_seeded_oklab_fallback_simd(token, palette, current, seed)
@@ -512,7 +535,9 @@ fn dither_ordered_fallback_rows<
             }
 
             // Error diffusion — no damping, no dither map modulation
-            let err_scale = if salt_guarded {
+            let err_scale = if flat_exact {
+                0.0
+            } else if salt_guarded {
                 dither_strength * 0.5
             } else {
                 dither_strength
@@ -695,10 +720,18 @@ fn dither_rgba_ordered_rows<T: magetypes::simd::backends::F32x8Convert, const IG
             };
 
             let locked = prev_indices.is_some_and(|pi| seed == pi[idx]);
+            let row_px = &pixels[row_start..row_start + width];
+            let flat_exact = !locked
+                && IGN_JITTER
+                && !adaptive
+                && has_cache
+                && is_flat_exact_pixel(row_px, x, orig_lab, entries[seed as usize]);
 
             let mut salt_guarded = false;
             let chosen = if locked {
                 prev_indices.unwrap()[idx]
+            } else if flat_exact {
+                seed
             } else {
                 let (dith_best, dith_dist) = if has_cache {
                     crate::simd::nearest_seeded_oklab_fallback_simd(token, palette, current, seed)
@@ -752,7 +785,9 @@ fn dither_rgba_ordered_rows<T: magetypes::simd::backends::F32x8Convert, const IG
                 acc.accumulate_xy(x, y, orig_lab, chosen_lab, weights[idx]);
             }
 
-            let err_scale = if salt_guarded {
+            let err_scale = if flat_exact {
+                0.0
+            } else if salt_guarded {
                 dither_strength * 0.5
             } else {
                 dither_strength

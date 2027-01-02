@@ -142,8 +142,10 @@ pub enum Dither {
     FloydSteinberg,
     /// Serpentine OKLab Floyd-Steinberg error diffusion with Interleaved
     /// Gradient Noise weight perturbation (Ulichney 1987, exact `16/16` error
-    /// sum), anisotropic OKLab chroma clamping, and floor-guarded salt
-    /// suppression (`0.055` OKLab floor).
+    /// sum), incoming chroma clamping, floor-guarded salt suppression (`0.055`
+    /// OKLab floor), and hue-perpendicular / cross-hue speckle protection.
+    ///
+    /// Selected by default under [`OptimizeFor::Quality`] with [`Dither::Auto`].
     FloydSteinbergIgn,
     /// Stateless aperiodic void-and-cluster blue-noise adaptive ordered
     /// dithering using 3-color triangle projection over `K = 8` precomputed
@@ -285,7 +287,7 @@ impl ResolvedConfig {
             };
 
         let dither_mode = match config.dither_mode {
-            None if quality_first => dither::DitherMode::FloydSteinberg,
+            None if quality_first => dither::DitherMode::FloydSteinbergIgn,
             None if config.output_format == OutputFormat::PngMinSize => {
                 dither::DitherMode::BlueNoise
             }

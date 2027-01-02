@@ -7,10 +7,11 @@ use alloc::vec;
 use super::{POLL_PIXELS, transparent_sentinel};
 use crate::blue_noise;
 use crate::dither::{
-    DitherMode, NeighborTable3ch, NeighborTableAlpha, apply_ordered_run_bias_3ch,
-    apply_ordered_run_bias_rgba_alpha, clamp_fs_ign_in_err_3ch, clamp_fs_ign_in_err_4ch,
-    clamp_fs_in_err_3ch, clamp_fs_in_err_4ch, compute_dither_map_row, project_pixel_3ch,
-    project_pixel_rgba_alpha, salt_guard_3ch, salt_guard_4ch,
+    DitherMode, EdgeSpanRing, NeighborTable3ch, NeighborTableAlpha, adaptive_fallback_3ch,
+    apply_ordered_run_bias_3ch, apply_ordered_run_bias_rgba_alpha, clamp_fs_ign_in_err_3ch,
+    clamp_fs_ign_in_err_4ch, clamp_fs_in_err_3ch, clamp_fs_in_err_4ch, compute_dither_map_row,
+    is_flat_exact_pixel, project_pixel_3ch, project_pixel_rgba_alpha, salt_guard_3ch,
+    salt_guard_4ch,
 };
 use crate::error::{Result, check_stop};
 use crate::oklab::OKLab;
@@ -106,7 +107,7 @@ pub(super) fn temporal_dither_rgba_binary_tier(
 #[inline(always)]
 fn temporal_dither_3ch<
     T: magetypes::simd::backends::F32x8Convert,
-    P: Pixel3ch + crate::simd::SrgbPixel,
+    P: Pixel3ch + crate::simd::SrgbPixel + PartialEq,
 >(
     token: T,
     pixels: &[P],
@@ -329,10 +330,14 @@ fn temporal_proj_ordered_3ch<
     let transparent_idx = transparent_index.unwrap_or(0);
     let entries = palette.entries_oklab();
     let has_cache = palette.has_nn_cache();
+    let mut edge_ring = EdgeSpanRing::new(labs, width, height);
 
     for y in 0..height {
         if y % poll_stride == 0 {
             check_stop(stop)?;
+        }
+        if dither_strength > 0.0 {
+            edge_ring.prepare_row(token, labs, y);
         }
         let row = y * width;
         let mut prev_index: Option<u8> = None;
@@ -359,22 +364,27 @@ fn temporal_proj_ordered_3ch<
             let (c0, d0) = if has_cache {
                 let (r, g, b) = p.rgb();
                 let seed = palette.nearest_cached(r, g, b);
-                simd::nearest_seeded_simd(token, palette, orig, seed)
+                simd::nearest_exact_seeded_with_dist_simd(token, palette, orig, seed)
             } else {
                 let c = simd::palette_nearest_with_token(token, palette.simd_layout(), orig);
                 (c, orig.distance_sq(entries[c as usize]))
             };
-            let best = project_pixel_3ch::<_, THREE_COL>(
-                token,
-                x,
-                y,
-                orig,
-                c0,
-                d0,
-                entries,
-                nbrs,
-                dither_strength,
-            );
+            let best = if d0 < 1e-7 || dither_strength <= 0.0 {
+                c0
+            } else {
+                let eff_strength = dither_strength * edge_ring.scale_at(x);
+                project_pixel_3ch::<_, THREE_COL>(
+                    token,
+                    x,
+                    y,
+                    orig,
+                    c0,
+                    d0,
+                    entries,
+                    nbrs,
+                    eff_strength,
+                )
+            };
             let w = if run_bias > 0.0 { weights[i] } else { 1.0 };
             let chosen = apply_ordered_run_bias_3ch(
                 orig,
@@ -504,7 +514,7 @@ fn temporal_ordered_3ch<
 #[inline(always)]
 fn temporal_diffuse_3ch<
     T: magetypes::simd::backends::F32x8Convert,
-    P: Pixel3ch,
+    P: Pixel3ch + PartialEq,
     const IGN_JITTER: bool,
 >(
     token: T,
@@ -528,7 +538,6 @@ fn temporal_diffuse_3ch<
     stop: &dyn enough::Stop,
 ) -> Result<()> {
     let entries = palette.entries_oklab();
-    let half_min_sep = palette.half_min_sep_sq();
     let adaptive = matches!(
         mode,
         DitherMode::Adaptive | DitherMode::SierraLite | DitherMode::Linear | DitherMode::Ordered
@@ -612,38 +621,44 @@ fn temporal_diffuse_3ch<
 
                     let (r, g, b) = p.rgb();
                     let seed = palette.nearest_cached(r, g, b);
-                    let (dithered_best, dithered_dist) =
-                        simd::nearest_seeded_oklab_fallback_simd(token, palette, current, seed);
-
-                    let (best, best_dist, salt_guarded) = if IGN_JITTER && is_fs_quality {
-                        salt_guard_3ch(
-                            token,
-                            palette,
-                            orig,
-                            current,
-                            seed,
-                            true,
-                            dithered_best,
-                            dithered_dist,
-                        )
-                    } else if use_fallback {
-                        let d_dith = orig.distance_sq(entries[dithered_best as usize]);
-                        if d_dith < half_min_sep[dithered_best as usize] {
-                            (dithered_best, dithered_dist, false)
-                        } else {
-                            let (undith, d_undith) =
-                                simd::nearest_seeded_simd(token, palette, orig, seed);
-                            if dithered_best == undith || d_dith <= d_undith * 4.0 {
-                                (dithered_best, dithered_dist, false)
-                            } else {
-                                (undith, current.distance_sq(entries[undith as usize]), false)
-                            }
-                        }
+                    let row_px = &pixels[row_start..row_start + width];
+                    let flat_exact = IGN_JITTER
+                        && is_fs_quality
+                        && is_flat_exact_pixel(row_px, x, orig, entries[seed as usize]);
+                    let (best, best_dist, salt_guarded) = if flat_exact {
+                        (seed, 0.0, false)
                     } else {
-                        (dithered_best, dithered_dist, false)
+                        let (dithered_best, dithered_dist) =
+                            simd::nearest_seeded_oklab_fallback_simd(token, palette, current, seed);
+
+                        if IGN_JITTER && is_fs_quality {
+                            salt_guard_3ch(
+                                token,
+                                palette,
+                                orig,
+                                current,
+                                seed,
+                                true,
+                                dithered_best,
+                                dithered_dist,
+                            )
+                        } else if use_fallback {
+                            adaptive_fallback_3ch(
+                                token,
+                                palette,
+                                orig,
+                                current,
+                                seed,
+                                true,
+                                dithered_best,
+                                dithered_dist,
+                            )
+                        } else {
+                            (dithered_best, dithered_dist, false)
+                        }
                     };
 
-                    let c = if run_bias > 0.0 && !salt_guarded {
+                    let c = if run_bias > 0.0 && !salt_guarded && !flat_exact {
                         let w = weights[i];
                         let threshold = run_bias * best_dist * 2.0 * (1.1 - w);
                         let mut alt = best;
@@ -663,7 +678,9 @@ fn temporal_diffuse_3ch<
                     ref_lab[i] = orig;
                     locked_mask[i] = 0;
                     let cl = entries[c as usize];
-                    let err_scale = if salt_guarded {
+                    let err_scale = if flat_exact {
+                        0.0
+                    } else if salt_guarded {
                         dither_strength * 0.5
                     } else {
                         dither_strength
@@ -999,10 +1016,14 @@ fn temporal_proj_ordered_rgba_alpha<
     let transparent_idx = transparent_index.unwrap_or(0);
     let entries = palette.entries_oklab();
     let entries_rgba = palette.entries_rgba();
+    let mut edge_ring = EdgeSpanRing::new(labs, width, height);
 
     for y in 0..height {
         if y % poll_stride == 0 {
             check_stop(stop)?;
+        }
+        if dither_strength > 0.0 {
+            edge_ring.prepare_row(token, labs, y);
         }
         let row = y * width;
         let mut prev_index: Option<u8> = None;
@@ -1031,6 +1052,11 @@ fn temporal_proj_ordered_rgba_alpha<
             }
             let req_opaque = p.a == 255;
             let c0 = simd::nearest_alpha_for_pixel_simd(token, pal_alpha, orig, orig_a, req_opaque);
+            let eff_strength = if dither_strength > 0.0 {
+                dither_strength * edge_ring.scale_at(x)
+            } else {
+                0.0
+            };
             let best = project_pixel_rgba_alpha::<THREE_COL>(
                 x,
                 y,
@@ -1041,7 +1067,7 @@ fn temporal_proj_ordered_rgba_alpha<
                 entries,
                 entries_rgba,
                 nbrs,
-                dither_strength,
+                eff_strength,
             );
             let w = if run_bias > 0.0 { weights[i] } else { 1.0 };
             let chosen = apply_ordered_run_bias_rgba_alpha(

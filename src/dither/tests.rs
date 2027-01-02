@@ -895,3 +895,274 @@ fn m4_ordered_projection_respects_dither_strength() {
         );
     }
 }
+
+#[test]
+fn fs_ign_blocks_cross_hue_green_speckles_on_warm_skin() {
+    use crate::palette::PaletteSortStrategy;
+
+    // Warm peach skin palette entries plus nearby mint-green background entries
+    // (mirrors portrait skin sitting on the boundary of a green backdrop).
+    let skin_a = [239u8, 192, 170];
+    let skin_b = [226u8, 187, 170];
+    let skin_c = [215u8, 168, 146];
+    let mint_a = [200u8, 210, 202];
+    let mint_b = [207u8, 216, 209];
+    let mint_c = [193u8, 199, 184];
+    let centroids: Vec<OKLab> = [skin_a, skin_b, skin_c, mint_a, mint_b, mint_c]
+        .into_iter()
+        .map(|[r, g, b]| srgb_to_oklab(r, g, b))
+        .collect();
+    let mut pal = Palette::from_centroids_sorted(centroids, false, PaletteSortStrategy::Luminance);
+    pal.build_nn_cache();
+
+    // Pale pinkish-warm cheek patch slightly cooler than skin_a/skin_b so
+    // unguarded error diffusion accumulates negative `a` error toward mint green.
+    let (w, h) = (64, 64);
+    let mut rgb = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let r = 228u8.saturating_add((x % 5) as u8);
+            let g = 194u8.saturating_add((y % 4) as u8);
+            let b = 183u8.saturating_add(((x + y) % 3) as u8);
+            rgb.push(crate::packed::Rgb8::new(r, g, b));
+        }
+    }
+    let weights = vec![1.0f32; w * h];
+    let stop = &enough::Unstoppable;
+
+    let params_ign = DitherParams {
+        width: w,
+        height: h,
+        weights: &weights,
+        palette: &pal,
+        mode: DitherMode::FloydSteinbergIgn,
+        run_priority: RunPriority::Quality,
+        dither_strength: 0.75,
+        prev_indices: None,
+        precomputed_labs: None,
+    };
+    let idx_ign = dither_image(&rgb, &params_ign, None, stop).unwrap();
+    let entries_rgb = pal.entries_rgba();
+    let green_speckles = idx_ign
+        .iter()
+        .filter(|&&i| {
+            let c = entries_rgb[i as usize];
+            c[1] > c[0]
+        })
+        .count();
+    assert_eq!(
+        green_speckles, 0,
+        "FS+IGN must not emit cross-hue green speckles on warm skin (got {green_speckles})"
+    );
+
+    // Same check on full-alpha RGBA path.
+    let rgba: Vec<crate::packed::Rgba8> = rgb
+        .iter()
+        .map(|p| crate::packed::Rgba8::new(p.r, p.g, p.b, 255))
+        .collect();
+    let pal_rgba_centroids: Vec<crate::oklab::OKLabA> =
+        [skin_a, skin_b, skin_c, mint_a, mint_b, mint_c]
+            .into_iter()
+            .map(|[r, g, b]| srgb_to_oklab(r, g, b).with_alpha(1.0))
+            .collect();
+    let pal_rgba =
+        Palette::from_centroids_alpha(pal_rgba_centroids, false, PaletteSortStrategy::Luminance);
+    let params_rgba = DitherParams {
+        width: w,
+        height: h,
+        weights: &weights,
+        palette: &pal_rgba,
+        mode: DitherMode::FloydSteinbergIgn,
+        run_priority: RunPriority::Quality,
+        dither_strength: 0.75,
+        prev_indices: None,
+        precomputed_labs: None,
+    };
+    let idx_rgba = dither_image_rgba_alpha(&rgba, &params_rgba, None, stop).unwrap();
+    let entries_rgba = pal_rgba.entries_rgba();
+    let green_rgba = idx_rgba
+        .iter()
+        .filter(|&&i| {
+            let c = entries_rgba[i as usize];
+            c[1] > c[0]
+        })
+        .count();
+    assert_eq!(
+        green_rgba, 0,
+        "FS+IGN RGBA must not emit cross-hue green speckles on warm skin (got {green_rgba})"
+    );
+}
+
+#[test]
+fn ordered_projection_attenuates_sharp_edge_ringing_halos() {
+    use crate::palette::PaletteSortStrategy;
+
+    // Sharp black polygon on pure white background with a 2 px ringing halo
+    // (RGB 253) right outside the polygon border, plus an off-white palette
+    // entry (247, 248, 248) that unguarded ordered dithering would scatter
+    // onto the white background.
+    let centroids: Vec<OKLab> = [
+        [10u8, 10, 10],
+        [120, 120, 120],
+        [235, 226, 233],
+        [247, 248, 248],
+        [255, 255, 255],
+    ]
+    .into_iter()
+    .map(|[r, g, b]| srgb_to_oklab(r, g, b))
+    .collect();
+    let mut pal = Palette::from_centroids_sorted(centroids, false, PaletteSortStrategy::Luminance);
+    pal.build_nn_cache();
+
+    let (w, h) = (32, 32);
+    let mut rgb = vec![crate::packed::Rgb8::new(255, 255, 255); w * h];
+    for y in 0..h {
+        for x in 0..w {
+            if x < 14 {
+                rgb[y * w + x] = crate::packed::Rgb8::new(10, 10, 10);
+            } else if x == 14 || x == 15 {
+                // 1-2 px ringing halo outside the dark polygon edge.
+                rgb[y * w + x] = crate::packed::Rgb8::new(253, 253, 253);
+            }
+        }
+    }
+    let weights = vec![1.0f32; w * h];
+    let stop = &enough::Unstoppable;
+    let entries_rgb = pal.entries_rgba();
+
+    for mode in [DitherMode::OrderedAdaptive, DitherMode::OrderedFast] {
+        let params = DitherParams {
+            width: w,
+            height: h,
+            weights: &weights,
+            palette: &pal,
+            mode,
+            run_priority: RunPriority::Quality,
+            dither_strength: 1.0,
+            prev_indices: None,
+            precomputed_labs: None,
+        };
+        let idx = dither_image(&rgb, &params, None, stop).unwrap();
+        let mut halo_gray = 0usize;
+        for y in 0..h {
+            for x in [14usize, 15] {
+                if entries_rgb[idx[y * w + x] as usize][0] < 255 {
+                    halo_gray += 1;
+                }
+            }
+        }
+        assert_eq!(
+            halo_gray, 0,
+            "{mode:?} emitted {halo_gray} detached gray halo pixels outside sharp polygon edge"
+        );
+    }
+}
+
+#[test]
+fn fs_ign_and_ordered_find_exact_nearest_past_16_lut_neighbors() {
+    use crate::palette::PaletteSortStrategy;
+
+    // 20 closely spaced mint-green background entries clustered around the
+    // 5-bit RGB LUT cell center of [243, 208, 192] (i.e. [244, 212, 196]),
+    // pushing the true nearest warm skin highlight [239, 192, 170] past the
+    // 16-neighbor NbrBlock of the LUT seed.
+    let mut centroids: Vec<OKLab> = Vec::new();
+    for i in 0..20u8 {
+        let r = 198 + (i % 5) * 3;
+        let g = 212 + ((i / 5) % 4) * 3;
+        let b = 204 + (i % 4) * 3;
+        centroids.push(srgb_to_oklab(r, g, b));
+    }
+    centroids.push(srgb_to_oklab(239, 192, 170));
+    centroids.push(srgb_to_oklab(226, 187, 170));
+
+    let mut pal = Palette::from_centroids_sorted(centroids, false, PaletteSortStrategy::Luminance);
+    pal.build_nn_cache();
+
+    let (w, h) = (32, 32);
+    let rgb = vec![crate::packed::Rgb8::new(243, 208, 192); w * h];
+    let weights = vec![1.0f32; w * h];
+    let stop = &enough::Unstoppable;
+    let entries_rgb = pal.entries_rgba();
+
+    for mode in [
+        DitherMode::FloydSteinbergIgn,
+        DitherMode::OrderedAdaptive,
+        DitherMode::OrderedFast,
+    ] {
+        let params = DitherParams {
+            width: w,
+            height: h,
+            weights: &weights,
+            palette: &pal,
+            mode,
+            run_priority: RunPriority::Quality,
+            dither_strength: 0.75,
+            prev_indices: None,
+            precomputed_labs: None,
+        };
+        let idx = dither_image(&rgb, &params, None, stop).unwrap();
+        let mint_dots = idx
+            .iter()
+            .filter(|&&i| {
+                let c = entries_rgb[i as usize];
+                c[1] > c[0]
+            })
+            .count();
+        assert_eq!(
+            mint_dots, 0,
+            "{mode:?} emitted {mint_dots} mint-green nose-tip pixels past 16-neighbor LUT block"
+        );
+    }
+}
+
+#[test]
+fn fs_ign_blocks_perp_hue_red_measles_on_warm_cheek() {
+    use crate::palette::PaletteSortStrategy;
+
+    // Warm golden-tan cheek palette stops (slightly cooler than source) plus
+    // rose/lip-red entries that unguarded FS error diffusion otherwise sprays
+    // onto the cheek as magenta-red measles.
+    let centroids: Vec<OKLab> = [
+        [154u8, 105, 84],
+        [176, 117, 89],
+        [144, 91, 72],
+        [166, 77, 73],
+        [204, 99, 93],
+        [213, 112, 108],
+    ]
+    .into_iter()
+    .map(|[r, g, b]| srgb_to_oklab(r, g, b))
+    .collect();
+    let mut pal = Palette::from_centroids_sorted(centroids, false, PaletteSortStrategy::Luminance);
+    pal.build_nn_cache();
+
+    let (w, h) = (48, 48);
+    let rgb = vec![crate::packed::Rgb8::new(164, 98, 68); w * h];
+    let weights = vec![1.0f32; w * h];
+    let stop = &enough::Unstoppable;
+    let params = DitherParams {
+        width: w,
+        height: h,
+        weights: &weights,
+        palette: &pal,
+        mode: DitherMode::FloydSteinbergIgn,
+        run_priority: RunPriority::Quality,
+        dither_strength: 0.75,
+        prev_indices: None,
+        precomputed_labs: None,
+    };
+    let idx = dither_image(&rgb, &params, None, stop).unwrap();
+    let entries_rgb = pal.entries_rgba();
+    let lip_red_dots = idx
+        .iter()
+        .filter(|&&i| {
+            let c = entries_rgb[i as usize];
+            c == [166, 77, 73, 255] || c == [204, 99, 93, 255] || c == [213, 112, 108, 255]
+        })
+        .count();
+    assert_eq!(
+        lip_red_dots, 0,
+        "FS+IGN emitted {lip_red_dots} lip-red measles dots on warm golden-tan cheek"
+    );
+}

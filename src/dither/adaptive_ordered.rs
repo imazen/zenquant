@@ -22,7 +22,9 @@ use magetypes::simd::backends::F32x8Convert;
 use magetypes::simd::generic::f32x8;
 use whereat::ResultAtExt;
 
-use super::{DitherParams, RowPoll};
+use super::{
+    DitherParams, RowPoll, is_cross_hue_jump, is_perp_hue_candidate, is_perp_hue_violated,
+};
 use crate::blue_noise;
 use crate::metric::MpeAccumulator;
 use crate::oklab::{OKLab, OKLabA};
@@ -30,6 +32,336 @@ use crate::packed::Pixel3ch;
 use crate::palette::Palette;
 
 const K: usize = 8;
+
+/// Squared 5×5 local OKLab span thresholds for edge/halo dither attenuation.
+///
+/// Below `EDGE_SPAN_LO_SQ` (`0.12²`), local color varies smoothly so spatial
+/// ordered dithering averages cleanly (`scale = 1.0`). Above `EDGE_SPAN_HI_SQ`
+/// (`0.24²`), the pixel sits on a sharp high-contrast edge or within a 2 px
+/// ringing halo where spatial dithering cannot average and would otherwise
+/// inject detached edge speckles (`scale = 0.0`).
+const EDGE_SPAN_LO_SQ: f32 = 0.12 * 0.12;
+const EDGE_SPAN_HI_SQ: f32 = 0.24 * 0.24;
+const INV_EDGE_SPAN_RANGE: f32 = 1.0 / (EDGE_SPAN_HI_SQ - EDGE_SPAN_LO_SQ);
+
+/// Reject ordered-dither partner `pi` when it would introduce a cross-hue
+/// speckle (e.g. mint-green on warm skin), tint a neutral edge pixel with a
+/// saturated color (e.g. gray border → tan), or drop a clearly saturated pixel
+/// to neutral gray while `p0` already preserves chroma. Zero `sqrt` calls.
+#[inline(always)]
+fn is_disallowed_partner_color(orig: OKLab, p0: OKLab, pi: OKLab) -> bool {
+    let dai = orig.a - pi.a;
+    let dbi = orig.b - pi.b;
+    let dc_pi = dai * dai + dbi * dbi;
+    let da0 = orig.a - p0.a;
+    let db0 = orig.b - p0.b;
+    let dc0 = da0 * da0 + db0 * db0;
+
+    if is_cross_hue_jump(orig, pi, dc_pi) && dc_pi > dc0 * 2.25 {
+        return true;
+    }
+    if is_perp_hue_candidate(orig, pi) && is_perp_hue_violated(orig, p0, pi, dc0, dc_pi) {
+        return true;
+    }
+
+    let c_orig_sq = orig.a * orig.a + orig.b * orig.b;
+    let c_p0_sq = p0.a * p0.a + p0.b * p0.b;
+    let c_pi_sq = pi.a * pi.a + pi.b * pi.b;
+
+    // Neutral source & neutral nearest entry: do not mix in a saturated color.
+    if c_orig_sq < 0.012 * 0.012 && c_p0_sq < 0.016 * 0.016 && c_pi_sq > 0.028 * 0.028 {
+        return true;
+    }
+
+    // Clearly chromatic source & chromatic nearest entry: do not drop to neutral gray
+    // when the chroma error is much worse than `p0`.
+    if c_orig_sq > 0.035 * 0.035
+        && c_p0_sq > 0.025 * 0.025
+        && c_pi_sq < 0.012 * 0.012
+        && dc_pi > 0.030 * 0.030
+        && dc_pi > dc0 * 2.25
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Separable 5×5 local OKLab-span ring buffer in SoA layout (`5 * 6 * width`
+/// floats) with 8-wide SIMD horizontal and vertical passes.
+///
+/// Precomputes the full row of edge-attenuation factors `row_scale[0..width]`
+/// once per row in `prepare_row`, so the hot pixel loop only reads one `f32`.
+/// Uses pure IEEE-754 `min`/`max`/`+`/`-`/`*` (no FMA) for bit-exact parity
+/// across all SIMD tiers.
+pub(crate) struct EdgeSpanRing {
+    width: usize,
+    height: usize,
+    /// Flat SoA storage: slot `s` occupies `[s * 6 * width .. (s + 1) * 6 * width]`,
+    /// laid out as `[min_l, max_l, min_a, max_a, min_b, max_b]` each of length `width`.
+    buf: Vec<f32>,
+    /// Padded 1-row SoA scratch (`width + 4` per channel) for branchless SIMD 5-tap horizontal pass.
+    pad_l: Vec<f32>,
+    pad_a: Vec<f32>,
+    pad_b: Vec<f32>,
+    /// Precomputed per-pixel edge-attenuation scale in `[0.0, 1.0]` for the active row.
+    row_scale: Vec<f32>,
+    /// Which source row index is currently stored in each of the 5 ring slots.
+    loaded_y: [usize; 5],
+}
+
+impl EdgeSpanRing {
+    pub(crate) fn new(_labs: &[OKLab], width: usize, height: usize) -> Self {
+        let pad_len = if width > 0 { width + 4 } else { 0 };
+        Self {
+            width,
+            height,
+            buf: vec![0.0f32; 5 * 6 * width],
+            pad_l: vec![0.0f32; pad_len],
+            pad_a: vec![0.0f32; pad_len],
+            pad_b: vec![0.0f32; pad_len],
+            row_scale: vec![1.0f32; width],
+            loaded_y: [usize::MAX; 5],
+        }
+    }
+
+    /// Ensure ring slots hold clamped source rows `[y-2 ..= y+2]` and compute
+    /// `row_scale[0..width]` for row `y` using 8-wide SIMD.
+    #[inline(always)]
+    pub(crate) fn prepare_row<T: F32x8Convert>(&mut self, token: T, labs: &[OKLab], y: usize) {
+        let w = self.width;
+        if w == 0 || self.height == 0 {
+            return;
+        }
+        let max_y = self.height - 1;
+        for offset in 0..5usize {
+            let src_y = (y + offset).saturating_sub(2).min(max_y);
+            let slot = src_y % 5;
+            if self.loaded_y[slot] != src_y {
+                self.fill_horiz_row(token, &labs[src_y * w..(src_y + 1) * w], slot);
+                self.loaded_y[slot] = src_y;
+            }
+        }
+        self.compute_vertical_scale(token, y);
+    }
+
+    #[inline(always)]
+    fn fill_horiz_channel<T: F32x8Convert>(
+        token: T,
+        pad: &[f32],
+        dst_min: &mut [f32],
+        dst_max: &mut [f32],
+    ) {
+        let w = dst_min.len();
+        let mut x = 0usize;
+        while x + 8 <= w {
+            let v0 = f32x8::load_t(token, <&[f32; 8]>::try_from(&pad[x..x + 8]).unwrap());
+            let v1 = f32x8::load_t(token, <&[f32; 8]>::try_from(&pad[x + 1..x + 9]).unwrap());
+            let v2 = f32x8::load_t(token, <&[f32; 8]>::try_from(&pad[x + 2..x + 10]).unwrap());
+            let v3 = f32x8::load_t(token, <&[f32; 8]>::try_from(&pad[x + 3..x + 11]).unwrap());
+            let v4 = f32x8::load_t(token, <&[f32; 8]>::try_from(&pad[x + 4..x + 12]).unwrap());
+            let mn = v0.min(v1).min(v2).min(v3).min(v4);
+            let mx = v0.max(v1).max(v2).max(v3).max(v4);
+            dst_min[x..x + 8].copy_from_slice(&mn.to_array());
+            dst_max[x..x + 8].copy_from_slice(&mx.to_array());
+            x += 8;
+        }
+        while x < w {
+            let a = pad[x];
+            let b = pad[x + 1];
+            let c = pad[x + 2];
+            let d = pad[x + 3];
+            let e = pad[x + 4];
+            dst_min[x] = a.min(b).min(c).min(d).min(e);
+            dst_max[x] = a.max(b).max(c).max(d).max(e);
+            x += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn fill_horiz_row<T: F32x8Convert>(&mut self, token: T, src: &[OKLab], slot: usize) {
+        let w = self.width;
+        let first = src[0];
+        let last = src[w - 1];
+        self.pad_l[0] = first.l;
+        self.pad_l[1] = first.l;
+        self.pad_a[0] = first.a;
+        self.pad_a[1] = first.a;
+        self.pad_b[0] = first.b;
+        self.pad_b[1] = first.b;
+        for (i, &p) in src.iter().enumerate() {
+            self.pad_l[i + 2] = p.l;
+            self.pad_a[i + 2] = p.a;
+            self.pad_b[i + 2] = p.b;
+        }
+        self.pad_l[w + 2] = last.l;
+        self.pad_l[w + 3] = last.l;
+        self.pad_a[w + 2] = last.a;
+        self.pad_a[w + 3] = last.a;
+        self.pad_b[w + 2] = last.b;
+        self.pad_b[w + 3] = last.b;
+
+        let base = slot * 6 * w;
+        let (s_min_l, rest) = self.buf[base..base + 6 * w].split_at_mut(w);
+        let (s_max_l, rest) = rest.split_at_mut(w);
+        let (s_min_a, rest) = rest.split_at_mut(w);
+        let (s_max_a, rest) = rest.split_at_mut(w);
+        let (s_min_b, s_max_b) = rest.split_at_mut(w);
+
+        Self::fill_horiz_channel(token, &self.pad_l, s_min_l, s_max_l);
+        Self::fill_horiz_channel(token, &self.pad_a, s_min_a, s_max_a);
+        Self::fill_horiz_channel(token, &self.pad_b, s_min_b, s_max_b);
+    }
+
+    #[inline(always)]
+    fn compute_vertical_scale<T: F32x8Convert>(&mut self, token: T, y: usize) {
+        let w = self.width;
+        let max_y = self.height - 1;
+        let s0 = (y.saturating_sub(2).min(max_y) % 5) * 6 * w;
+        let s1 = (y.saturating_sub(1).min(max_y) % 5) * 6 * w;
+        let s2 = (y.min(max_y) % 5) * 6 * w;
+        let s3 = ((y + 1).min(max_y) % 5) * 6 * w;
+        let s4 = ((y + 2).min(max_y) % 5) * 6 * w;
+
+        let buf = &self.buf;
+        let l0_mn = &buf[s0..s0 + w];
+        let l0_mx = &buf[s0 + w..s0 + 2 * w];
+        let a0_mn = &buf[s0 + 2 * w..s0 + 3 * w];
+        let a0_mx = &buf[s0 + 3 * w..s0 + 4 * w];
+        let b0_mn = &buf[s0 + 4 * w..s0 + 5 * w];
+        let b0_mx = &buf[s0 + 5 * w..s0 + 6 * w];
+
+        let l1_mn = &buf[s1..s1 + w];
+        let l1_mx = &buf[s1 + w..s1 + 2 * w];
+        let a1_mn = &buf[s1 + 2 * w..s1 + 3 * w];
+        let a1_mx = &buf[s1 + 3 * w..s1 + 4 * w];
+        let b1_mn = &buf[s1 + 4 * w..s1 + 5 * w];
+        let b1_mx = &buf[s1 + 5 * w..s1 + 6 * w];
+
+        let l2_mn = &buf[s2..s2 + w];
+        let l2_mx = &buf[s2 + w..s2 + 2 * w];
+        let a2_mn = &buf[s2 + 2 * w..s2 + 3 * w];
+        let a2_mx = &buf[s2 + 3 * w..s2 + 4 * w];
+        let b2_mn = &buf[s2 + 4 * w..s2 + 5 * w];
+        let b2_mx = &buf[s2 + 5 * w..s2 + 6 * w];
+
+        let l3_mn = &buf[s3..s3 + w];
+        let l3_mx = &buf[s3 + w..s3 + 2 * w];
+        let a3_mn = &buf[s3 + 2 * w..s3 + 3 * w];
+        let a3_mx = &buf[s3 + 3 * w..s3 + 4 * w];
+        let b3_mn = &buf[s3 + 4 * w..s3 + 5 * w];
+        let b3_mx = &buf[s3 + 5 * w..s3 + 6 * w];
+
+        let l4_mn = &buf[s4..s4 + w];
+        let l4_mx = &buf[s4 + w..s4 + 2 * w];
+        let a4_mn = &buf[s4 + 2 * w..s4 + 3 * w];
+        let a4_mx = &buf[s4 + 3 * w..s4 + 4 * w];
+        let b4_mn = &buf[s4 + 4 * w..s4 + 5 * w];
+        let b4_mx = &buf[s4 + 5 * w..s4 + 6 * w];
+
+        let hi_v = f32x8::splat_t(token, EDGE_SPAN_HI_SQ);
+        let inv_v = f32x8::splat_t(token, INV_EDGE_SPAN_RANGE);
+        let zero_v = f32x8::splat_t(token, 0.0);
+        let one_v = f32x8::splat_t(token, 1.0);
+
+        let mut x = 0usize;
+        while x + 8 <= w {
+            macro_rules! span5 {
+                ($r0n:expr, $r1n:expr, $r2n:expr, $r3n:expr, $r4n:expr, $r0x:expr, $r1x:expr, $r2x:expr, $r3x:expr, $r4x:expr) => {{
+                    let mn = f32x8::load_t(token, <&[f32; 8]>::try_from(&$r0n[x..x + 8]).unwrap())
+                        .min(f32x8::load_t(
+                            token,
+                            <&[f32; 8]>::try_from(&$r1n[x..x + 8]).unwrap(),
+                        ))
+                        .min(f32x8::load_t(
+                            token,
+                            <&[f32; 8]>::try_from(&$r2n[x..x + 8]).unwrap(),
+                        ))
+                        .min(f32x8::load_t(
+                            token,
+                            <&[f32; 8]>::try_from(&$r3n[x..x + 8]).unwrap(),
+                        ))
+                        .min(f32x8::load_t(
+                            token,
+                            <&[f32; 8]>::try_from(&$r4n[x..x + 8]).unwrap(),
+                        ));
+                    let mx = f32x8::load_t(token, <&[f32; 8]>::try_from(&$r0x[x..x + 8]).unwrap())
+                        .max(f32x8::load_t(
+                            token,
+                            <&[f32; 8]>::try_from(&$r1x[x..x + 8]).unwrap(),
+                        ))
+                        .max(f32x8::load_t(
+                            token,
+                            <&[f32; 8]>::try_from(&$r2x[x..x + 8]).unwrap(),
+                        ))
+                        .max(f32x8::load_t(
+                            token,
+                            <&[f32; 8]>::try_from(&$r3x[x..x + 8]).unwrap(),
+                        ))
+                        .max(f32x8::load_t(
+                            token,
+                            <&[f32; 8]>::try_from(&$r4x[x..x + 8]).unwrap(),
+                        ));
+                    mx - mn
+                }};
+            }
+            let dl = span5!(
+                l0_mn, l1_mn, l2_mn, l3_mn, l4_mn, l0_mx, l1_mx, l2_mx, l3_mx, l4_mx
+            );
+            let da = span5!(
+                a0_mn, a1_mn, a2_mn, a3_mn, a4_mn, a0_mx, a1_mx, a2_mx, a3_mx, a4_mx
+            );
+            let db = span5!(
+                b0_mn, b1_mn, b2_mn, b3_mn, b4_mn, b0_mx, b1_mx, b2_mx, b3_mx, b4_mx
+            );
+            let span_sq = dl * dl + da * da + db * db;
+            let scale = ((hi_v - span_sq) * inv_v).max(zero_v).min(one_v);
+            self.row_scale[x..x + 8].copy_from_slice(&scale.to_array());
+            x += 8;
+        }
+        while x < w {
+            let dl = l0_mx[x]
+                .max(l1_mx[x])
+                .max(l2_mx[x])
+                .max(l3_mx[x])
+                .max(l4_mx[x])
+                - l0_mn[x]
+                    .min(l1_mn[x])
+                    .min(l2_mn[x])
+                    .min(l3_mn[x])
+                    .min(l4_mn[x]);
+            let da = a0_mx[x]
+                .max(a1_mx[x])
+                .max(a2_mx[x])
+                .max(a3_mx[x])
+                .max(a4_mx[x])
+                - a0_mn[x]
+                    .min(a1_mn[x])
+                    .min(a2_mn[x])
+                    .min(a3_mn[x])
+                    .min(a4_mn[x]);
+            let db = b0_mx[x]
+                .max(b1_mx[x])
+                .max(b2_mx[x])
+                .max(b3_mx[x])
+                .max(b4_mx[x])
+                - b0_mn[x]
+                    .min(b1_mn[x])
+                    .min(b2_mn[x])
+                    .min(b3_mn[x])
+                    .min(b4_mn[x]);
+            let span_sq = dl * dl + da * da + db * db;
+            self.row_scale[x] = ((EDGE_SPAN_HI_SQ - span_sq) * INV_EDGE_SPAN_RANGE).clamp(0.0, 1.0);
+            x += 1;
+        }
+    }
+
+    /// Return the precomputed edge-attenuated dither strength factor in `[0.0, 1.0]`.
+    #[inline(always)]
+    pub(crate) fn scale_at(&self, x: usize) -> f32 {
+        self.row_scale[x]
+    }
+}
 
 /// Total-order key for deterministic threshold assignment independent of which
 /// palette entry happens to be nearest (`(L, alpha, a, b, index)`).
@@ -223,6 +555,9 @@ impl NeighborTable3ch {
 fn select_best_partner_simd<T: F32x8Convert>(
     token: T,
     nbrs: &NeighborTable3ch,
+    entries: &[OKLab],
+    orig: OKLab,
+    p0: OKLab,
     ci: usize,
     e0_l: f32,
     e0_a: f32,
@@ -273,7 +608,11 @@ fn select_best_partner_simd<T: F32x8Convert>(
     let mut best_k = usize::MAX;
 
     for k in 0..K {
-        if nums[k] > 0.0 && d1s[k] <= max_d1 && costs[k] < best_cost {
+        if nums[k] > 0.0
+            && d1s[k] <= max_d1
+            && costs[k] < best_cost
+            && !is_disallowed_partner_color(orig, p0, entries[idxs[k] as usize])
+        {
             best_cost = costs[k];
             best_c1 = idxs[k];
             best_t = ts[k];
@@ -322,6 +661,9 @@ pub(crate) fn project_pixel_3ch<T: F32x8Convert, const THREE_COL: bool>(
     let (best_c1, raw_t1, best_k1) = select_best_partner_simd(
         token,
         nbrs,
+        entries,
+        orig,
+        p0,
         ci,
         e0_l,
         e0_a,
@@ -365,7 +707,7 @@ pub(crate) fn project_pixel_3ch<T: F32x8Convert, const THREE_COL: bool>(
             }
             let c2_idx = n_idx[k];
             let p2 = entries[c2_idx as usize];
-            if orig.distance_sq(p2) > max_d1 {
+            if orig.distance_sq(p2) > max_d1 || is_disallowed_partner_color(orig, p0, p2) {
                 continue;
             }
             let ul = p2.l - ml;
@@ -532,9 +874,13 @@ fn dither_proj_3ch_rows<T: F32x8Convert, P: Pixel3ch, const THREE_COL: bool>(
     let has_cache = palette.has_nn_cache();
     let run_bias = run_priority.bias();
 
+    let mut edge_ring = EdgeSpanRing::new(labs, width, height);
     let mut poll = RowPoll::new(width, stop);
     for y in 0..height {
         poll.check(y, stop)?;
+        if dither_strength > 0.0 {
+            edge_ring.prepare_row(token, labs, y);
+        }
         let row_start = y * width;
         let mut prev_index: Option<u8> = None;
 
@@ -553,23 +899,28 @@ fn dither_proj_3ch_rows<T: F32x8Convert, P: Pixel3ch, const THREE_COL: bool>(
             let (c0, d0) = if has_cache {
                 let (r, g, b) = p.rgb();
                 let seed = palette.nearest_cached(r, g, b);
-                crate::simd::nearest_seeded_simd(token, palette, orig, seed)
+                crate::simd::nearest_exact_seeded_with_dist_simd(token, palette, orig, seed)
             } else {
                 let c = crate::simd::palette_nearest_with_token(token, palette.simd_layout(), orig);
                 (c, orig.distance_sq(entries[c as usize]))
             };
 
-            let best = project_pixel_3ch::<_, THREE_COL>(
-                token,
-                x,
-                y,
-                orig,
-                c0,
-                d0,
-                entries,
-                nbrs,
-                dither_strength,
-            );
+            let best = if d0 < 1e-7 || dither_strength <= 0.0 {
+                c0
+            } else {
+                let eff_strength = dither_strength * edge_ring.scale_at(x);
+                project_pixel_3ch::<_, THREE_COL>(
+                    token,
+                    x,
+                    y,
+                    orig,
+                    c0,
+                    d0,
+                    entries,
+                    nbrs,
+                    eff_strength,
+                )
+            };
             let chosen = apply_ordered_run_bias_3ch(
                 orig,
                 best,
@@ -699,7 +1050,7 @@ pub(crate) fn select_best_partner_alpha(
             orig.b - pi.b,
             orig_a - ai,
         );
-        if d1 > max_d1 {
+        if d1 > max_d1 || is_disallowed_partner_color(orig, p0, pi) {
             continue;
         }
         let vl = pi.l - p0.l;
@@ -839,7 +1190,7 @@ pub(crate) fn project_pixel_rgba_alpha<const THREE_COL: bool>(
                 orig.b - p2.b,
                 orig_a - a2,
             );
-            if d2 > max_d1 {
+            if d2 > max_d1 || is_disallowed_partner_color(orig, p0, p2) {
                 continue;
             }
             let ul = p2.l - ml;
@@ -1018,9 +1369,13 @@ fn dither_proj_rgba_alpha_rows<T: F32x8Convert, const THREE_COL: bool>(
     let entries_rgba = palette.entries_rgba();
     let run_bias = run_priority.bias();
 
+    let mut edge_ring = EdgeSpanRing::new(labs, width, height);
     let mut poll = RowPoll::new(width, stop);
     for y in 0..height {
         poll.check(y, stop)?;
+        if dither_strength > 0.0 {
+            edge_ring.prepare_row(token, labs, y);
+        }
         let row_start = y * width;
         let mut prev_index: Option<u8> = None;
 
@@ -1043,6 +1398,11 @@ fn dither_proj_rgba_alpha_rows<T: F32x8Convert, const THREE_COL: bool>(
             let c0 = crate::simd::nearest_alpha_for_pixel_simd(
                 token, pal_alpha, orig, orig_a, req_opaque,
             );
+            let eff_strength = if dither_strength > 0.0 {
+                dither_strength * edge_ring.scale_at(x)
+            } else {
+                0.0
+            };
             let best = project_pixel_rgba_alpha::<THREE_COL>(
                 x,
                 y,
@@ -1053,7 +1413,7 @@ fn dither_proj_rgba_alpha_rows<T: F32x8Convert, const THREE_COL: bool>(
                 entries,
                 entries_rgba,
                 nbrs,
-                dither_strength,
+                eff_strength,
             );
             let chosen = apply_ordered_run_bias_rgba_alpha(
                 q,
