@@ -428,39 +428,32 @@ impl Palette {
         let mut blocks = Vec::with_capacity(n);
         const K: usize = 16;
 
-        let mut dists = [(0u8, 0.0f32); 256];
+        let mut dists = [(0.0f32, 0u32); 256];
         for i in 0..n {
             let mut len = 0usize;
             let ei = entries[i];
             for (j, &ej) in entries.iter().enumerate() {
                 if j != i && Some(j as u8) != transparent_index {
-                    dists[len] = (j as u8, ei.distance_sq(ej));
+                    dists[len] = (ei.distance_sq(ej), j as u32);
                     len += 1;
                 }
             }
             let slice = &mut dists[..len];
             let count = len.min(K);
-            if len > count {
-                slice.select_nth_unstable_by(count, |a, b| {
-                    a.1.partial_cmp(&b.1).unwrap_or(core::cmp::Ordering::Equal)
-                });
-            }
-            slice[..count].sort_unstable_by(|a, b| {
-                a.1.partial_cmp(&b.1).unwrap_or(core::cmp::Ordering::Equal)
-            });
+            crate::simd::sort_f32_u32(slice);
 
             half_min_sep_sq.push(if count > 0 {
-                slice[0].1 * 0.25
+                slice[0].0 * 0.25
             } else {
                 f32::INFINITY
             });
             let quarter_sep_8 = if count > 8 {
-                slice[8].1 * 0.249
+                slice[8].0 * 0.249
             } else {
                 f32::INFINITY
             };
             let quarter_sep_16 = if len > K {
-                slice[K].1 * 0.249
+                slice[K].0 * 0.249
             } else {
                 f32::INFINITY
             };
@@ -479,8 +472,8 @@ impl Palette {
                 idx1: [0u8; 8],
                 _pad1: [0u8; 24],
             };
-            for k in 0..count {
-                let ni = slice[k].0;
+            for (k, &(_, ni_u32)) in slice.iter().take(count).enumerate() {
+                let ni = ni_u32 as u8;
                 neighbors[i][k] = ni;
                 let e = entries[ni as usize];
                 if k < 8 {
@@ -786,12 +779,13 @@ fn delta_minimize_sort(pairs: &mut [(OKLab, [u8; 3])]) -> Vec<(OKLab, [u8; 3])> 
 /// Good for PNG where scanline filters (sub, up) predict from spatial neighbors,
 /// and spatially close pixels tend to have similar lightness.
 fn luminance_sort(pairs: &mut [(OKLab, [u8; 3])]) -> Vec<(OKLab, [u8; 3])> {
-    pairs.sort_by(|a, b| {
-        a.0.l
-            .partial_cmp(&b.0.l)
-            .unwrap_or(core::cmp::Ordering::Equal)
-    });
-    pairs.to_vec()
+    let mut keys: Vec<(f32, u32)> = pairs
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.0.l, i as u32))
+        .collect();
+    crate::simd::sort_f32_u32(&mut keys);
+    keys.iter().map(|&(_, i)| pairs[i as usize]).collect()
 }
 
 /// Reorder palette entries by descending usage frequency, remapping indices.
@@ -810,8 +804,18 @@ pub(crate) fn reorder_by_frequency(palette: &Palette, indices: &mut [u8]) -> Pal
     }
 
     // Build sorted order of non-transparent indices by descending frequency
+    // (stable insertion sort over <= 256 entries avoids instantiating driftsort).
     let mut order: Vec<usize> = (start..n).collect();
-    order.sort_by(|&a, &b| freq[b].cmp(&freq[a]));
+    for i in 1..order.len() {
+        let key_idx = order[i];
+        let key_freq = freq[key_idx];
+        let mut j = i;
+        while j > 0 && freq[order[j - 1]] < key_freq {
+            order[j] = order[j - 1];
+            j -= 1;
+        }
+        order[j] = key_idx;
+    }
 
     // Build old→new mapping
     let mut old_to_new = vec![0u8; n];

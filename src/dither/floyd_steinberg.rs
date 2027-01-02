@@ -53,7 +53,8 @@ pub(super) fn dither_image_ordered(
 /// When `IGN_JITTER` is true, applies Ulichney (1987) weight perturbation driven
 /// by fixed-point Interleaved Gradient Noise (`(7+d, 3-d, 5-d, 1+d)/16`, exact sum 1.0).
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn dither_ordered_fast_rows<
     T: magetypes::simd::backends::F32x8Convert,
     const ADAPTIVE: bool,

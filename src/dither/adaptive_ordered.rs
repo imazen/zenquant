@@ -127,7 +127,8 @@ impl EdgeSpanRing {
 
     /// Ensure ring slots hold clamped source rows `[y-2 ..= y+2]` and compute
     /// `row_scale[0..width]` for row `y` using 8-wide SIMD.
-    #[inline(always)]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(crate) fn prepare_row<T: F32x8Convert>(&mut self, token: T, labs: &[OKLab], y: usize) {
         let w = self.width;
         if w == 0 || self.height == 0 {
@@ -153,28 +154,33 @@ impl EdgeSpanRing {
         dst_max: &mut [f32],
     ) {
         let w = dst_min.len();
-        let mut x = 0usize;
-        while x + 8 <= w {
-            let v0 = f32x8::load_t(token, <&[f32; 8]>::try_from(&pad[x..x + 8]).unwrap());
-            let v1 = f32x8::load_t(token, <&[f32; 8]>::try_from(&pad[x + 1..x + 9]).unwrap());
-            let v2 = f32x8::load_t(token, <&[f32; 8]>::try_from(&pad[x + 2..x + 10]).unwrap());
-            let v3 = f32x8::load_t(token, <&[f32; 8]>::try_from(&pad[x + 3..x + 11]).unwrap());
-            let v4 = f32x8::load_t(token, <&[f32; 8]>::try_from(&pad[x + 4..x + 12]).unwrap());
-            let mn = v0.min(v1).min(v2).min(v3).min(v4);
-            let mx = v0.max(v1).max(v2).max(v3).max(v4);
-            dst_min[x..x + 8].copy_from_slice(&mn.to_array());
-            dst_max[x..x + 8].copy_from_slice(&mx.to_array());
-            x += 8;
-        }
-        while x < w {
-            let a = pad[x];
-            let b = pad[x + 1];
-            let c = pad[x + 2];
-            let d = pad[x + 3];
-            let e = pad[x + 4];
-            dst_min[x] = a.min(b).min(c).min(d).min(e);
-            dst_max[x] = a.max(b).max(c).max(d).max(e);
-            x += 1;
+        if w >= 8 {
+            let mut x = 0usize;
+            loop {
+                let ix = x.min(w - 8);
+                let v0 = f32x8::load_t(token, <&[f32; 8]>::try_from(&pad[ix..ix + 8]).unwrap());
+                let v1 = f32x8::load_t(token, <&[f32; 8]>::try_from(&pad[ix + 1..ix + 9]).unwrap());
+                let v2 =
+                    f32x8::load_t(token, <&[f32; 8]>::try_from(&pad[ix + 2..ix + 10]).unwrap());
+                let v3 =
+                    f32x8::load_t(token, <&[f32; 8]>::try_from(&pad[ix + 3..ix + 11]).unwrap());
+                let v4 =
+                    f32x8::load_t(token, <&[f32; 8]>::try_from(&pad[ix + 4..ix + 12]).unwrap());
+                let mn = v0.min(v1).min(v2).min(v3).min(v4);
+                let mx = v0.max(v1).max(v2).max(v3).max(v4);
+                dst_min[ix..ix + 8].copy_from_slice(&mn.to_array());
+                dst_max[ix..ix + 8].copy_from_slice(&mx.to_array());
+                if ix + 8 == w {
+                    break;
+                }
+                x += 8;
+            }
+        } else {
+            for x in 0..w {
+                let (a, b, c, d, e) = (pad[x], pad[x + 1], pad[x + 2], pad[x + 3], pad[x + 4]);
+                dst_min[x] = a.min(b).min(c).min(d).min(e);
+                dst_max[x] = a.max(b).max(c).max(d).max(e);
+            }
         }
     }
 
@@ -217,142 +223,75 @@ impl EdgeSpanRing {
     fn compute_vertical_scale<T: F32x8Convert>(&mut self, token: T, y: usize) {
         let w = self.width;
         let max_y = self.height - 1;
-        let s0 = (y.saturating_sub(2).min(max_y) % 5) * 6 * w;
-        let s1 = (y.saturating_sub(1).min(max_y) % 5) * 6 * w;
-        let s2 = (y.min(max_y) % 5) * 6 * w;
-        let s3 = ((y + 1).min(max_y) % 5) * 6 * w;
-        let s4 = ((y + 2).min(max_y) % 5) * 6 * w;
-
+        let slots = [
+            (y.saturating_sub(2).min(max_y) % 5) * 6 * w,
+            (y.saturating_sub(1).min(max_y) % 5) * 6 * w,
+            (y.min(max_y) % 5) * 6 * w,
+            ((y + 1).min(max_y) % 5) * 6 * w,
+            ((y + 2).min(max_y) % 5) * 6 * w,
+        ];
         let buf = &self.buf;
-        let l0_mn = &buf[s0..s0 + w];
-        let l0_mx = &buf[s0 + w..s0 + 2 * w];
-        let a0_mn = &buf[s0 + 2 * w..s0 + 3 * w];
-        let a0_mx = &buf[s0 + 3 * w..s0 + 4 * w];
-        let b0_mn = &buf[s0 + 4 * w..s0 + 5 * w];
-        let b0_mx = &buf[s0 + 5 * w..s0 + 6 * w];
 
-        let l1_mn = &buf[s1..s1 + w];
-        let l1_mx = &buf[s1 + w..s1 + 2 * w];
-        let a1_mn = &buf[s1 + 2 * w..s1 + 3 * w];
-        let a1_mx = &buf[s1 + 3 * w..s1 + 4 * w];
-        let b1_mn = &buf[s1 + 4 * w..s1 + 5 * w];
-        let b1_mx = &buf[s1 + 5 * w..s1 + 6 * w];
+        if w >= 8 {
+            let hi_v = f32x8::splat_t(token, EDGE_SPAN_HI_SQ);
+            let inv_v = f32x8::splat_t(token, INV_EDGE_SPAN_RANGE);
+            let zero_v = f32x8::splat_t(token, 0.0);
+            let one_v = f32x8::splat_t(token, 1.0);
 
-        let l2_mn = &buf[s2..s2 + w];
-        let l2_mx = &buf[s2 + w..s2 + 2 * w];
-        let a2_mn = &buf[s2 + 2 * w..s2 + 3 * w];
-        let a2_mx = &buf[s2 + 3 * w..s2 + 4 * w];
-        let b2_mn = &buf[s2 + 4 * w..s2 + 5 * w];
-        let b2_mx = &buf[s2 + 5 * w..s2 + 6 * w];
-
-        let l3_mn = &buf[s3..s3 + w];
-        let l3_mx = &buf[s3 + w..s3 + 2 * w];
-        let a3_mn = &buf[s3 + 2 * w..s3 + 3 * w];
-        let a3_mx = &buf[s3 + 3 * w..s3 + 4 * w];
-        let b3_mn = &buf[s3 + 4 * w..s3 + 5 * w];
-        let b3_mx = &buf[s3 + 5 * w..s3 + 6 * w];
-
-        let l4_mn = &buf[s4..s4 + w];
-        let l4_mx = &buf[s4 + w..s4 + 2 * w];
-        let a4_mn = &buf[s4 + 2 * w..s4 + 3 * w];
-        let a4_mx = &buf[s4 + 3 * w..s4 + 4 * w];
-        let b4_mn = &buf[s4 + 4 * w..s4 + 5 * w];
-        let b4_mx = &buf[s4 + 5 * w..s4 + 6 * w];
-
-        let hi_v = f32x8::splat_t(token, EDGE_SPAN_HI_SQ);
-        let inv_v = f32x8::splat_t(token, INV_EDGE_SPAN_RANGE);
-        let zero_v = f32x8::splat_t(token, 0.0);
-        let one_v = f32x8::splat_t(token, 1.0);
-
-        let mut x = 0usize;
-        while x + 8 <= w {
-            macro_rules! span5 {
-                ($r0n:expr, $r1n:expr, $r2n:expr, $r3n:expr, $r4n:expr, $r0x:expr, $r1x:expr, $r2x:expr, $r3x:expr, $r4x:expr) => {{
-                    let mn = f32x8::load_t(token, <&[f32; 8]>::try_from(&$r0n[x..x + 8]).unwrap())
-                        .min(f32x8::load_t(
+            let mut x = 0usize;
+            loop {
+                let ix = x.min(w - 8);
+                let mut span_sq = zero_v;
+                for ch in 0..3usize {
+                    let mn_off = ch * 2 * w + ix;
+                    let mx_off = (ch * 2 + 1) * w + ix;
+                    let mut mn = f32x8::load_t(
+                        token,
+                        <&[f32; 8]>::try_from(&buf[slots[0] + mn_off..slots[0] + mn_off + 8])
+                            .unwrap(),
+                    );
+                    let mut mx = f32x8::load_t(
+                        token,
+                        <&[f32; 8]>::try_from(&buf[slots[0] + mx_off..slots[0] + mx_off + 8])
+                            .unwrap(),
+                    );
+                    for &s in &slots[1..] {
+                        mn = mn.min(f32x8::load_t(
                             token,
-                            <&[f32; 8]>::try_from(&$r1n[x..x + 8]).unwrap(),
-                        ))
-                        .min(f32x8::load_t(
-                            token,
-                            <&[f32; 8]>::try_from(&$r2n[x..x + 8]).unwrap(),
-                        ))
-                        .min(f32x8::load_t(
-                            token,
-                            <&[f32; 8]>::try_from(&$r3n[x..x + 8]).unwrap(),
-                        ))
-                        .min(f32x8::load_t(
-                            token,
-                            <&[f32; 8]>::try_from(&$r4n[x..x + 8]).unwrap(),
+                            <&[f32; 8]>::try_from(&buf[s + mn_off..s + mn_off + 8]).unwrap(),
                         ));
-                    let mx = f32x8::load_t(token, <&[f32; 8]>::try_from(&$r0x[x..x + 8]).unwrap())
-                        .max(f32x8::load_t(
+                        mx = mx.max(f32x8::load_t(
                             token,
-                            <&[f32; 8]>::try_from(&$r1x[x..x + 8]).unwrap(),
-                        ))
-                        .max(f32x8::load_t(
-                            token,
-                            <&[f32; 8]>::try_from(&$r2x[x..x + 8]).unwrap(),
-                        ))
-                        .max(f32x8::load_t(
-                            token,
-                            <&[f32; 8]>::try_from(&$r3x[x..x + 8]).unwrap(),
-                        ))
-                        .max(f32x8::load_t(
-                            token,
-                            <&[f32; 8]>::try_from(&$r4x[x..x + 8]).unwrap(),
+                            <&[f32; 8]>::try_from(&buf[s + mx_off..s + mx_off + 8]).unwrap(),
                         ));
-                    mx - mn
-                }};
+                    }
+                    let d = mx - mn;
+                    span_sq = if ch == 0 { d * d } else { span_sq + d * d };
+                }
+                let scale = ((hi_v - span_sq) * inv_v).max(zero_v).min(one_v);
+                self.row_scale[ix..ix + 8].copy_from_slice(&scale.to_array());
+                if ix + 8 == w {
+                    break;
+                }
+                x += 8;
             }
-            let dl = span5!(
-                l0_mn, l1_mn, l2_mn, l3_mn, l4_mn, l0_mx, l1_mx, l2_mx, l3_mx, l4_mx
-            );
-            let da = span5!(
-                a0_mn, a1_mn, a2_mn, a3_mn, a4_mn, a0_mx, a1_mx, a2_mx, a3_mx, a4_mx
-            );
-            let db = span5!(
-                b0_mn, b1_mn, b2_mn, b3_mn, b4_mn, b0_mx, b1_mx, b2_mx, b3_mx, b4_mx
-            );
-            let span_sq = dl * dl + da * da + db * db;
-            let scale = ((hi_v - span_sq) * inv_v).max(zero_v).min(one_v);
-            self.row_scale[x..x + 8].copy_from_slice(&scale.to_array());
-            x += 8;
-        }
-        while x < w {
-            let dl = l0_mx[x]
-                .max(l1_mx[x])
-                .max(l2_mx[x])
-                .max(l3_mx[x])
-                .max(l4_mx[x])
-                - l0_mn[x]
-                    .min(l1_mn[x])
-                    .min(l2_mn[x])
-                    .min(l3_mn[x])
-                    .min(l4_mn[x]);
-            let da = a0_mx[x]
-                .max(a1_mx[x])
-                .max(a2_mx[x])
-                .max(a3_mx[x])
-                .max(a4_mx[x])
-                - a0_mn[x]
-                    .min(a1_mn[x])
-                    .min(a2_mn[x])
-                    .min(a3_mn[x])
-                    .min(a4_mn[x]);
-            let db = b0_mx[x]
-                .max(b1_mx[x])
-                .max(b2_mx[x])
-                .max(b3_mx[x])
-                .max(b4_mx[x])
-                - b0_mn[x]
-                    .min(b1_mn[x])
-                    .min(b2_mn[x])
-                    .min(b3_mn[x])
-                    .min(b4_mn[x]);
-            let span_sq = dl * dl + da * da + db * db;
-            self.row_scale[x] = ((EDGE_SPAN_HI_SQ - span_sq) * INV_EDGE_SPAN_RANGE).clamp(0.0, 1.0);
-            x += 1;
+        } else {
+            for (x, slot) in self.row_scale.iter_mut().enumerate().take(w) {
+                let mut span_sq = 0.0f32;
+                for ch in 0..3usize {
+                    let mn_off = ch * 2 * w + x;
+                    let mx_off = (ch * 2 + 1) * w + x;
+                    let mut mn = buf[slots[0] + mn_off];
+                    let mut mx = buf[slots[0] + mx_off];
+                    for &s in &slots[1..] {
+                        mn = mn.min(buf[s + mn_off]);
+                        mx = mx.max(buf[s + mx_off]);
+                    }
+                    let d = mx - mn;
+                    span_sq += d * d;
+                }
+                *slot = ((EDGE_SPAN_HI_SQ - span_sq) * INV_EDGE_SPAN_RANGE).clamp(0.0, 1.0);
+            }
         }
     }
 
@@ -489,6 +428,9 @@ fn wnorm4_sq(w_c: f32, l: f32, a: f32, b: f32, al: f32) -> f32 {
 #[derive(Debug, Clone)]
 pub(crate) struct NeighborTable3ch {
     idx: Vec<[u8; K]>,
+    pl: Vec<[f32; K]>,
+    pa: Vec<[f32; K]>,
+    pb: Vec<[f32; K]>,
     vl: Vec<[f32; K]>,
     va: Vec<[f32; K]>,
     vb: Vec<[f32; K]>,
@@ -502,13 +444,16 @@ impl NeighborTable3ch {
         let entries = palette.entries_oklab();
         let n = entries.len();
         let mut idx = vec![[0u8; K]; n];
+        let mut pl = vec![[0.0f32; K]; n];
+        let mut pa = vec![[0.0f32; K]; n];
+        let mut pb = vec![[0.0f32; K]; n];
         let mut vl = vec![[0.0f32; K]; n];
         let mut va = vec![[0.0f32; K]; n];
         let mut vb = vec![[0.0f32; K]; n];
         let mut v2 = vec![[1.0f32; K]; n];
         let mut valid_mask = vec![[f32::INFINITY; K]; n];
 
-        let mut tmp: Vec<(f32, u8)> = Vec::with_capacity(n);
+        let mut tmp: Vec<(f32, u32)> = Vec::with_capacity(n);
         for (i, &p0) in entries.iter().enumerate() {
             if skip_transparent == Some(i as u8) {
                 continue;
@@ -520,15 +465,19 @@ impl NeighborTable3ch {
                 }
                 let d2 = p0.distance_sq(pj);
                 if d2 > 1e-10 {
-                    tmp.push((d2, j as u8));
+                    tmp.push((d2, j as u32));
                 }
             }
-            tmp.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            crate::simd::sort_f32_u32(&mut tmp);
             let m = tmp.len().min(K);
             for k in 0..m {
-                let (d2, j) = tmp[k];
+                let (d2, j_u32) = tmp[k];
+                let j = j_u32 as u8;
                 let pj = entries[j as usize];
                 idx[i][k] = j;
+                pl[i][k] = pj.l;
+                pa[i][k] = pj.a;
+                pb[i][k] = pj.b;
                 vl[i][k] = pj.l - p0.l;
                 va[i][k] = pj.a - p0.a;
                 vb[i][k] = pj.b - p0.b;
@@ -538,6 +487,9 @@ impl NeighborTable3ch {
         }
         Self {
             idx,
+            pl,
+            pa,
+            pb,
             vl,
             va,
             vb,
@@ -596,10 +548,16 @@ fn select_best_partner_simd<T: F32x8Convert>(
     // cost = d0 + (lambda*v2 - 2*dot)*t + (1 - lambda)*v2*t^2 + pad
     let cost = d0_v + (lam_v2 - two * dot) * t + one_m_lam * v2 * t * t + pad;
 
+    let max_d1_v = f32x8::splat_t(token, max_d1);
+    let mut cand_mask = (num.simd_gt(zero) & d1.simd_le(max_d1_v) & cost.simd_lt(d0_v))
+        .bitcast_to_i32()
+        .bitmask();
+    if cand_mask == 0 {
+        return (ci as u8, 0.0, usize::MAX);
+    }
+
     let costs = cost.to_array();
     let ts = t.to_array();
-    let d1s = d1.to_array();
-    let nums = num.to_array();
     let idxs = nbrs.idx[ci];
 
     let mut best_cost = d0;
@@ -607,11 +565,10 @@ fn select_best_partner_simd<T: F32x8Convert>(
     let mut best_t = 0.0f32;
     let mut best_k = usize::MAX;
 
-    for k in 0..K {
-        if nums[k] > 0.0
-            && d1s[k] <= max_d1
-            && costs[k] < best_cost
-            && !is_disallowed_partner_color(orig, p0, entries[idxs[k] as usize])
+    while cand_mask != 0 {
+        let k = cand_mask.trailing_zeros() as usize;
+        cand_mask &= cand_mask - 1;
+        if costs[k] < best_cost && !is_disallowed_partner_color(orig, p0, entries[idxs[k] as usize])
         {
             best_cost = costs[k];
             best_c1 = idxs[k];
@@ -625,7 +582,8 @@ fn select_best_partner_simd<T: F32x8Convert>(
 
 /// Project a single non-transparent 3-channel pixel `(x, y)` onto 2 (`THREE_COL = false`)
 /// or 3 (`THREE_COL = true`) palette neighbors using aperiodic blue noise.
-#[inline(always)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_pixel_3ch<T: F32x8Convert, const THREE_COL: bool>(
     token: T,
@@ -698,40 +656,64 @@ pub(crate) fn project_pixel_3ch<T: F32x8Convert, const THREE_COL: bool>(
     let mut best_c2 = c0;
     let mut raw_t2 = 0.0f32;
     if r2 > 0.15 * d0 {
-        let mut best_cost2 = r2;
-        let n_idx = &nbrs.idx[ci];
-        let n_mask = &nbrs.valid_mask[ci];
-        for k in 0..K {
-            if k == best_k1 || !n_mask[k].is_finite() {
-                continue;
-            }
-            let c2_idx = n_idx[k];
-            let p2 = entries[c2_idx as usize];
-            if orig.distance_sq(p2) > max_d1 || is_disallowed_partner_color(orig, p0, p2) {
-                continue;
-            }
-            let ul = p2.l - ml;
-            let ua = p2.a - ma;
-            let ub = p2.b - mb;
-            let dot2 = rl * ul + ra * ua + rb * ub;
-            if dot2 <= 0.0 {
-                continue;
-            }
-            let u2 = ul * ul + ua * ua + ub * ub;
-            if u2 < 1e-10 {
-                continue;
-            }
-            let num = 2.0 * dot2 - lambda_var * u2;
-            if num <= 0.0 {
-                continue;
-            }
-            let t2 = (num * inv_one_minus_lam / u2).min(0.4);
-            let cost2 =
-                r2 + (lambda_var * u2 - 2.0 * dot2) * t2 + (1.0 - lambda_var) * u2 * t2 * t2;
-            if cost2 < best_cost2 {
-                best_cost2 = cost2;
-                best_c2 = c2_idx;
-                raw_t2 = t2;
+        let pl = f32x8::from_array_t(token, nbrs.pl[ci]);
+        let pa = f32x8::from_array_t(token, nbrs.pa[ci]);
+        let pb = f32x8::from_array_t(token, nbrs.pb[ci]);
+        let pad = f32x8::from_array_t(token, nbrs.valid_mask[ci]);
+
+        let ol_v = f32x8::splat_t(token, orig.l);
+        let oa_v = f32x8::splat_t(token, orig.a);
+        let ob_v = f32x8::splat_t(token, orig.b);
+        let dl2 = ol_v - pl;
+        let da2 = oa_v - pa;
+        let db2 = ob_v - pb;
+        let d2 = dl2 * dl2 + da2 * da2 + db2 * db2;
+
+        let ul = pl - f32x8::splat_t(token, ml);
+        let ua = pa - f32x8::splat_t(token, ma);
+        let ub = pb - f32x8::splat_t(token, mb);
+        let dot2 = f32x8::splat_t(token, rl) * ul
+            + f32x8::splat_t(token, ra) * ua
+            + f32x8::splat_t(token, rb) * ub;
+        let u2 = ul * ul + ua * ua + ub * ub;
+
+        let zero = f32x8::splat_t(token, 0.0);
+        let two = f32x8::splat_t(token, 2.0);
+        let lam = f32x8::splat_t(token, lambda_var);
+        let one_m_lam = f32x8::splat_t(token, 1.0 - lambda_var);
+        let inv_oml = f32x8::splat_t(token, inv_one_minus_lam);
+        let r2_v = f32x8::splat_t(token, r2);
+
+        let lam_u2 = lam * u2;
+        let num = two * dot2 - lam_u2;
+        let t2 = (num * inv_oml / u2).min(f32x8::splat_t(token, 0.4));
+        let cost2 = r2_v + (lam_u2 - two * dot2) * t2 + one_m_lam * u2 * t2 * t2 + pad;
+
+        let mut cand_mask = (d2.simd_le(f32x8::splat_t(token, max_d1))
+            & dot2.simd_gt(zero)
+            & u2.simd_ge(f32x8::splat_t(token, 1e-10))
+            & num.simd_gt(zero)
+            & cost2.simd_lt(r2_v))
+        .bitcast_to_i32()
+        .bitmask();
+        cand_mask &= !(1u32 << best_k1);
+
+        if cand_mask != 0 {
+            let costs2 = cost2.to_array();
+            let ts2 = t2.to_array();
+            let n_idx = nbrs.idx[ci];
+            let mut best_cost2 = r2;
+            while cand_mask != 0 {
+                let k = cand_mask.trailing_zeros() as usize;
+                cand_mask &= cand_mask - 1;
+                let c2_idx = n_idx[k];
+                if costs2[k] < best_cost2
+                    && !is_disallowed_partner_color(orig, p0, entries[c2_idx as usize])
+                {
+                    best_cost2 = costs2[k];
+                    best_c2 = c2_idx;
+                    raw_t2 = ts2[k];
+                }
             }
         }
     }
@@ -963,8 +945,8 @@ impl NeighborTableAlpha {
         let mut count_all = vec![0usize; n];
         let mut idx_opaque = vec![[0u8; K]; n];
         let mut count_opaque = vec![0usize; n];
-        let mut tmp_all: Vec<(f32, u8)> = Vec::with_capacity(n);
-        let mut tmp_op: Vec<(f32, u8)> = Vec::with_capacity(n);
+        let mut tmp_all: Vec<(f32, u32)> = Vec::with_capacity(n);
+        let mut tmp_op: Vec<(f32, u32)> = Vec::with_capacity(n);
 
         for i in 0..n {
             if entries_rgba[i][3] == 0 {
@@ -980,23 +962,23 @@ impl NeighborTableAlpha {
                 let pj = entries[j].with_alpha(entries_rgba[j][3] as f32 / 255.0);
                 let d2 = p0.distance_sq(pj);
                 if d2 > 1e-10 {
-                    tmp_all.push((d2, j as u8));
+                    tmp_all.push((d2, j as u32));
                     if entries_rgba[j][3] == 255 {
-                        tmp_op.push((d2, j as u8));
+                        tmp_op.push((d2, j as u32));
                     }
                 }
             }
-            tmp_all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            crate::simd::sort_f32_u32(&mut tmp_all);
             let ma = tmp_all.len().min(K);
             count_all[i] = ma;
             for (k, &(_, j)) in tmp_all.iter().take(ma).enumerate() {
-                idx_all[i][k] = j;
+                idx_all[i][k] = j as u8;
             }
-            tmp_op.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            crate::simd::sort_f32_u32(&mut tmp_op);
             let mo = tmp_op.len().min(K);
             count_opaque[i] = mo;
             for (k, &(_, j)) in tmp_op.iter().take(mo).enumerate() {
-                idx_opaque[i][k] = j;
+                idx_opaque[i][k] = j as u8;
             }
         }
         Self {
@@ -1085,7 +1067,8 @@ pub(crate) fn select_best_partner_alpha(
 /// Project a single non-transparent full-alpha RGBA pixel `(x, y)` onto 2
 /// (`THREE_COL = false`) or 3 (`THREE_COL = true`) palette neighbors using a
 /// consistent alpha-weighted 4D metric and aperiodic blue noise.
-#[inline(always)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn project_pixel_rgba_alpha<const THREE_COL: bool>(
     x: usize,

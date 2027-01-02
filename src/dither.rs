@@ -648,28 +648,23 @@ pub(crate) fn is_flat_exact_pixel<P: PartialEq>(
 
 /// Exact-nearest + hue-orthogonal / cross-hue / neutral-tint fallback for
 /// [`DitherMode::Adaptive`] and [`DitherMode::SierraLite`] (3-channel).
-#[inline(always)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn adaptive_fallback_3ch<T: magetypes::simd::backends::F32x8Convert>(
+fn adaptive_fallback_3ch_slow<T: magetypes::simd::backends::F32x8Convert>(
     token: T,
     palette: &Palette,
     orig: OKLab,
     current: OKLab,
+    dith_lab: OKLab,
     seed: u8,
     has_cache: bool,
     dith_best: u8,
     dith_dist: f32,
+    d_dith: f32,
+    dc_dith: f32,
 ) -> (u8, f32, bool) {
     let entries = palette.entries_oklab();
-    let dith_lab = entries[dith_best as usize];
-    let dl = orig.l - dith_lab.l;
-    let da = orig.a - dith_lab.a;
-    let db = orig.b - dith_lab.b;
-    let dc_dith = da * da + db * db;
-    let d_dith = dl * dl + dc_dith;
-    if d_dith < palette.half_min_sep_sq()[dith_best as usize] {
-        return (dith_best, dith_dist, false);
-    }
     let (orig_idx, d_orig) = if has_cache {
         crate::simd::nearest_exact_seeded_with_dist_simd(token, palette, orig, seed)
     } else {
@@ -697,9 +692,37 @@ pub(crate) fn adaptive_fallback_3ch<T: magetypes::simd::backends::F32x8Convert>(
     }
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn adaptive_fallback_3ch<T: magetypes::simd::backends::F32x8Convert>(
+    token: T,
+    palette: &Palette,
+    orig: OKLab,
+    current: OKLab,
+    seed: u8,
+    has_cache: bool,
+    dith_best: u8,
+    dith_dist: f32,
+) -> (u8, f32, bool) {
+    let dith_lab = palette.entries_oklab()[dith_best as usize];
+    let dl = orig.l - dith_lab.l;
+    let da = orig.a - dith_lab.a;
+    let db = orig.b - dith_lab.b;
+    let dc_dith = da * da + db * db;
+    let d_dith = dl * dl + dc_dith;
+    if d_dith < palette.half_min_sep_sq()[dith_best as usize] {
+        return (dith_best, dith_dist, false);
+    }
+    adaptive_fallback_3ch_slow(
+        token, palette, orig, current, dith_lab, seed, has_cache, dith_best, dith_dist, d_dith,
+        dc_dith,
+    )
+}
+
 /// Exact-nearest + hue-orthogonal / cross-hue / neutral-tint fallback for
 /// [`DitherMode::Adaptive`] and [`DitherMode::SierraLite`] (full-alpha RGBA).
-#[inline(always)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn adaptive_fallback_4ch<T: magetypes::simd::backends::F32x8Convert>(
     token: T,
@@ -795,35 +818,27 @@ pub(crate) fn adaptive_fallback_4ch<T: magetypes::simd::backends::F32x8Convert>(
 /// Returns `(chosen_idx, dist_to_current, salt_guarded)`. Callers must skip
 /// run-length bias when `salt_guarded` is true so a rejected salt pixel cannot
 /// be reinstated, and scale diffused error by `0.5`.
-#[inline(always)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn salt_guard_3ch<T: magetypes::simd::backends::F32x8Convert>(
+fn salt_guard_3ch_slow<T: magetypes::simd::backends::F32x8Convert>(
     token: T,
     palette: &Palette,
     orig: OKLab,
     current: OKLab,
+    dith_lab: OKLab,
     seed: u8,
     has_cache: bool,
     dith_best: u8,
     dith_dist: f32,
+    d_dith: f32,
+    dc_dith: f32,
+    euclid_candidate: bool,
+    perp_candidate: bool,
+    cross_hue: bool,
+    neutral_candidate: bool,
 ) -> (u8, f32, bool) {
     let entries = palette.entries_oklab();
-    let dith_lab = entries[dith_best as usize];
-    let dl = orig.l - dith_lab.l;
-    let da = orig.a - dith_lab.a;
-    let db = orig.b - dith_lab.b;
-    let dc_dith = da * da + db * db;
-    let d_dith = dl * dl + dc_dith;
-    let euclid_candidate = d_dith > FS_IGN_SALT_FLOOR_SQ;
-    let perp_candidate = is_perp_hue_candidate(orig, dith_lab);
-    let cross_hue = is_cross_hue_jump(orig, dith_lab, dc_dith);
-    let neutral_candidate = is_neutral_tint_candidate(orig, dith_lab);
-    if !euclid_candidate && !perp_candidate && !cross_hue && !neutral_candidate {
-        return (dith_best, dith_dist, false);
-    }
-    // Cold path: use exact seeded search so a dense cluster around the 5-bit
-    // RGB LUT seed (e.g. >16 background entries) cannot mask a closer skin
-    // highlight entry.
     let (orig_idx, d_orig) = if has_cache {
         crate::simd::nearest_exact_seeded_with_dist_simd(token, palette, orig, seed)
     } else {
@@ -849,12 +864,57 @@ pub(crate) fn salt_guard_3ch<T: magetypes::simd::backends::F32x8Convert>(
     }
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn salt_guard_3ch<T: magetypes::simd::backends::F32x8Convert>(
+    token: T,
+    palette: &Palette,
+    orig: OKLab,
+    current: OKLab,
+    seed: u8,
+    has_cache: bool,
+    dith_best: u8,
+    dith_dist: f32,
+) -> (u8, f32, bool) {
+    let dith_lab = palette.entries_oklab()[dith_best as usize];
+    let dl = orig.l - dith_lab.l;
+    let da = orig.a - dith_lab.a;
+    let db = orig.b - dith_lab.b;
+    let dc_dith = da * da + db * db;
+    let d_dith = dl * dl + dc_dith;
+    let euclid_candidate = d_dith > FS_IGN_SALT_FLOOR_SQ;
+    let perp_candidate = is_perp_hue_candidate(orig, dith_lab);
+    let cross_hue = is_cross_hue_jump(orig, dith_lab, dc_dith);
+    let neutral_candidate = is_neutral_tint_candidate(orig, dith_lab);
+    if !euclid_candidate && !perp_candidate && !cross_hue && !neutral_candidate {
+        return (dith_best, dith_dist, false);
+    }
+    salt_guard_3ch_slow(
+        token,
+        palette,
+        orig,
+        current,
+        dith_lab,
+        seed,
+        has_cache,
+        dith_best,
+        dith_dist,
+        d_dith,
+        dc_dith,
+        euclid_candidate,
+        perp_candidate,
+        cross_hue,
+        neutral_candidate,
+    )
+}
+
 /// Floor-guarded salt, hue-perpendicular, cross-hue, and neutral-tint speckle
 /// protection for [`DitherMode::FloydSteinbergIgn`] v2 (full-alpha RGBA).
 ///
 /// Returns `(chosen_idx, salt_guarded)`. Callers must skip run-length bias when
 /// `salt_guarded` is true and scale diffused error by `0.5`.
-#[inline(always)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn salt_guard_4ch<T: magetypes::simd::backends::F32x8Convert>(
     token: T,

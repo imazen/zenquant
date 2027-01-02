@@ -147,26 +147,32 @@ fn compute_local_contrast_interior_tier(
         let diff0 = cur[0] - (cur[1] + prev[0] + next[0]) * (1.0 / 3.0);
         out[0] = (diff0 * diff0).min(0.2);
 
-        // Interior (1..width - 1, 4 neighbors): 8-wide SIMD
-        let mut x = 1usize;
+        // Interior (1..width - 1, 4 neighbors): 8-wide SIMD with overlapping tail
         let simd_end = width - 1;
-        while x + 8 <= simd_end {
-            let vc = f32x8::load_t(token, <&[f32; 8]>::try_from(&cur[x..x + 8]).unwrap());
-            let vl = f32x8::load_t(token, <&[f32; 8]>::try_from(&cur[x - 1..x + 7]).unwrap());
-            let vr = f32x8::load_t(token, <&[f32; 8]>::try_from(&cur[x + 1..x + 9]).unwrap());
-            let vu = f32x8::load_t(token, <&[f32; 8]>::try_from(&prev[x..x + 8]).unwrap());
-            let vd = f32x8::load_t(token, <&[f32; 8]>::try_from(&next[x..x + 8]).unwrap());
-            let avg = ((vl + vr) + (vu + vd)) * quarter;
-            let diff = vc - avg;
-            let sq = (diff * diff).min(cap);
-            out[x..x + 8].copy_from_slice(&sq.to_array());
-            x += 8;
-        }
-        while x < simd_end {
-            let avg = ((cur[x - 1] + cur[x + 1]) + (prev[x] + next[x])) * 0.25;
-            let diff = cur[x] - avg;
-            out[x] = (diff * diff).min(0.2);
-            x += 1;
+        if simd_end >= 9 {
+            let mut x = 1usize;
+            loop {
+                let ix = x.min(simd_end - 8);
+                let vc = f32x8::load_t(token, <&[f32; 8]>::try_from(&cur[ix..ix + 8]).unwrap());
+                let vl = f32x8::load_t(token, <&[f32; 8]>::try_from(&cur[ix - 1..ix + 7]).unwrap());
+                let vr = f32x8::load_t(token, <&[f32; 8]>::try_from(&cur[ix + 1..ix + 9]).unwrap());
+                let vu = f32x8::load_t(token, <&[f32; 8]>::try_from(&prev[ix..ix + 8]).unwrap());
+                let vd = f32x8::load_t(token, <&[f32; 8]>::try_from(&next[ix..ix + 8]).unwrap());
+                let avg = ((vl + vr) + (vu + vd)) * quarter;
+                let diff = vc - avg;
+                let sq = (diff * diff).min(cap);
+                out[ix..ix + 8].copy_from_slice(&sq.to_array());
+                if ix + 8 == simd_end {
+                    break;
+                }
+                x += 8;
+            }
+        } else {
+            for x in 1..simd_end {
+                let avg = ((cur[x - 1] + cur[x + 1]) + (prev[x] + next[x])) * 0.25;
+                let diff = cur[x] - avg;
+                out[x] = (diff * diff).min(0.2);
+            }
         }
 
         // Right border (x = width - 1, 3 neighbors)
@@ -599,29 +605,46 @@ fn compute_blocks_from_labs_tier(
                 let diff0 = cur_l[0] - (cur_l[1] + prev_l[0] + next_l[0]) * (1.0 / 3.0);
                 out[0] = (diff0 * diff0).min(0.2);
 
-                let mut x = 1usize;
                 let simd_end = width - 1;
-                while x + 8 <= simd_end {
-                    let vc = f32x8::load_t(token, <&[f32; 8]>::try_from(&cur_l[x..x + 8]).unwrap());
-                    let vl =
-                        f32x8::load_t(token, <&[f32; 8]>::try_from(&cur_l[x - 1..x + 7]).unwrap());
-                    let vr =
-                        f32x8::load_t(token, <&[f32; 8]>::try_from(&cur_l[x + 1..x + 9]).unwrap());
-                    let vu =
-                        f32x8::load_t(token, <&[f32; 8]>::try_from(&prev_l[x..x + 8]).unwrap());
-                    let vd =
-                        f32x8::load_t(token, <&[f32; 8]>::try_from(&next_l[x..x + 8]).unwrap());
-                    let avg = ((vl + vr) + (vu + vd)) * quarter;
-                    let diff = vc - avg;
-                    let sq = (diff * diff).min(cap);
-                    out[x..x + 8].copy_from_slice(&sq.to_array());
-                    x += 8;
-                }
-                while x < simd_end {
-                    let avg = ((cur_l[x - 1] + cur_l[x + 1]) + (prev_l[x] + next_l[x])) * 0.25;
-                    let diff = cur_l[x] - avg;
-                    out[x] = (diff * diff).min(0.2);
-                    x += 1;
+                if simd_end >= 9 {
+                    let mut x = 1usize;
+                    loop {
+                        let ix = x.min(simd_end - 8);
+                        let vc = f32x8::load_t(
+                            token,
+                            <&[f32; 8]>::try_from(&cur_l[ix..ix + 8]).unwrap(),
+                        );
+                        let vl = f32x8::load_t(
+                            token,
+                            <&[f32; 8]>::try_from(&cur_l[ix - 1..ix + 7]).unwrap(),
+                        );
+                        let vr = f32x8::load_t(
+                            token,
+                            <&[f32; 8]>::try_from(&cur_l[ix + 1..ix + 9]).unwrap(),
+                        );
+                        let vu = f32x8::load_t(
+                            token,
+                            <&[f32; 8]>::try_from(&prev_l[ix..ix + 8]).unwrap(),
+                        );
+                        let vd = f32x8::load_t(
+                            token,
+                            <&[f32; 8]>::try_from(&next_l[ix..ix + 8]).unwrap(),
+                        );
+                        let avg = ((vl + vr) + (vu + vd)) * quarter;
+                        let diff = vc - avg;
+                        let sq = (diff * diff).min(cap);
+                        out[ix..ix + 8].copy_from_slice(&sq.to_array());
+                        if ix + 8 == simd_end {
+                            break;
+                        }
+                        x += 8;
+                    }
+                } else {
+                    for x in 1..simd_end {
+                        let avg = ((cur_l[x - 1] + cur_l[x + 1]) + (prev_l[x] + next_l[x])) * 0.25;
+                        let diff = cur_l[x] - avg;
+                        out[x] = (diff * diff).min(0.2);
+                    }
                 }
 
                 let last = width - 1;

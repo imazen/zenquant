@@ -545,6 +545,17 @@ fn dp_row_optimize_into(
                     result_indices[x] = cands[best_c];
                 }
             }
+            #[cfg(target_arch = "wasm32")]
+            _ => dp_row_optimize_8bit_runtime(
+                filter,
+                width,
+                candidates,
+                row_start,
+                above_packed,
+                backptrs,
+                result_indices,
+            ),
+            #[cfg(not(target_arch = "wasm32"))]
             1 => dp_row_optimize_8bit_spec::<1>(
                 width,
                 candidates,
@@ -553,6 +564,7 @@ fn dp_row_optimize_into(
                 backptrs,
                 result_indices,
             ),
+            #[cfg(not(target_arch = "wasm32"))]
             3 => dp_row_optimize_8bit_spec::<3>(
                 width,
                 candidates,
@@ -561,6 +573,7 @@ fn dp_row_optimize_into(
                 backptrs,
                 result_indices,
             ),
+            #[cfg(not(target_arch = "wasm32"))]
             4 => dp_row_optimize_8bit_spec::<4>(
                 width,
                 candidates,
@@ -569,6 +582,7 @@ fn dp_row_optimize_into(
                 backptrs,
                 result_indices,
             ),
+            #[cfg(not(target_arch = "wasm32"))]
             _ => dp_row_optimize_8bit_spec::<1>(
                 width,
                 candidates,
@@ -801,7 +815,111 @@ fn dp_row_optimize_8bit_none(
     }
 }
 
+/// Runtime-filter AQ-masked RD DP for 8-bit depth on `wasm32`, avoiding 3×
+/// code duplication of the Sub/Avg/Paeth DP body in `dp_row_optimize_into`.
+#[cfg(target_arch = "wasm32")]
+#[inline(never)]
+#[allow(clippy::needless_range_loop)]
+fn dp_row_optimize_8bit_runtime(
+    filter: u8,
+    width: usize,
+    candidates: &Candidates,
+    row_start: usize,
+    above_packed: &[u8],
+    backptrs: &mut [[u8; MAX_CANDIDATES]],
+    result: &mut [u8],
+) {
+    let mut dp_prev = [f32::INFINITY; MAX_CANDIDATES];
+    let has_above = !above_packed.is_empty();
+    let row_cands = &candidates.indices[row_start..row_start + width];
+    let row_q = &candidates.q_costs[row_start..row_start + width];
+    let row_trans = &candidates.trans_costs[row_start..row_start + width];
+    let row_counts = &candidates.counts[row_start..row_start + width];
+
+    let above_0 = if has_above { above_packed[0] } else { 0 };
+    let n0 = row_counts[0] as usize;
+    let c0 = &row_cands[0];
+    let q0 = &row_q[0];
+    let t0 = row_trans[0];
+    for c in 0..n0 {
+        let filtered = compute_filtered_byte(filter, c0[c], 0, above_0, 0);
+        dp_prev[c] = q0[c] + t0 * deflate_residual_phi(filtered);
+    }
+
+    for x in 1..width {
+        let n_cands = row_counts[x] as usize;
+        let n_prev = row_counts[x - 1] as usize;
+        let cur_cands = &row_cands[x];
+        let cur_q = &row_q[x];
+        let prev_cands = &row_cands[x - 1];
+        let trans = row_trans[x];
+        let above = if has_above { above_packed[x] } else { 0 };
+        let above_left = if has_above { above_packed[x - 1] } else { 0 };
+        let bp = &mut backptrs[x];
+
+        if n_cands == 1 && n_prev == 1 {
+            let raw = cur_cands[0];
+            let left = prev_cands[0];
+            let filtered = match filter {
+                1 => raw.wrapping_sub(left),
+                3 => raw.wrapping_sub(((left as u16 + above as u16) >> 1) as u8),
+                4 => raw.wrapping_sub(paeth_predictor(left, above, above_left)),
+                _ => raw.wrapping_sub(left),
+            };
+            dp_prev[0] += cur_q[0] + trans * deflate_residual_phi(filtered);
+            bp[0] = 0;
+            continue;
+        }
+
+        let mut dp_cur = [f32::INFINITY; MAX_CANDIDATES];
+        for c in 0..n_cands {
+            let raw = cur_cands[c];
+            let qc = cur_q[c];
+            let mut best_cost = f32::INFINITY;
+            let mut best_prev = 0u8;
+
+            for pc in 0..n_prev {
+                let left = prev_cands[pc];
+                let filtered = match filter {
+                    1 => raw.wrapping_sub(left),
+                    3 => raw.wrapping_sub(((left as u16 + above as u16) >> 1) as u8),
+                    4 => raw.wrapping_sub(paeth_predictor(left, above, above_left)),
+                    _ => raw.wrapping_sub(left),
+                };
+                let cost = dp_prev[pc] + qc + trans * deflate_residual_phi(filtered);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_prev = pc as u8;
+                }
+            }
+
+            dp_cur[c] = best_cost;
+            bp[c] = best_prev;
+        }
+        dp_prev = dp_cur;
+    }
+
+    let n_last = row_counts[width - 1] as usize;
+    let mut best_c = 0usize;
+    let mut best_cost = f32::INFINITY;
+    for c in 0..n_last {
+        if dp_prev[c] < best_cost {
+            best_cost = dp_prev[c];
+            best_c = c;
+        }
+    }
+
+    result[width - 1] = row_cands[width - 1][best_c];
+    let mut cur_c = best_c;
+    for x in (1..width).rev() {
+        let prev_c = backptrs[x][cur_c] as usize;
+        result[x - 1] = row_cands[x - 1][prev_c];
+        cur_c = prev_c;
+    }
+}
+
 /// Filter-specialized AQ-masked RD DP for 8-bit depth with reused backpointer scratch.
+#[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 #[allow(clippy::needless_range_loop)]
 fn dp_row_optimize_8bit_spec<const FILTER: u8>(

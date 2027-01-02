@@ -75,7 +75,8 @@ pub(super) fn dither_image_adaptive(
 /// Sierra Lite (`SIERRA = true`) loop for the common RGB calls (cached palette,
 /// no temporal lock, no inline MPE, non-linear).
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn dither_adaptive_fast_rows<
     T: magetypes::simd::backends::F32x8Convert,
     const SIERRA: bool,
