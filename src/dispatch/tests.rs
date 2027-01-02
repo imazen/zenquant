@@ -193,11 +193,28 @@ fn optimize_for_size_and_with_joint_are_orthogonal() {
     assert_eq!(r_png.dither, "Adaptive");
     assert_eq!(r_png.dither_strength, 0.15);
     assert_eq!(r_png.run_priority, "Compression");
+    assert_eq!(r_png.joint_used, cfg!(feature = "joint"));
+    // Sub-byte palettes (<=16 colors) keep 1D Viterbi before joint.
     assert_eq!(r_png.run_refinement, Some("viterbi"));
     assert!(r_png.run_lambda > 0.0);
-    assert_eq!(r_png.joint_used, cfg!(feature = "joint"));
 
-    // Effort::Fast + OptimizeFor::Size keeps fast run-extend active (never drops run_lambda to 0)
+    // 8-bit palettes (>16 colors) skip redundant 1D Viterbi when 2D joint runs at Best.
+    let (_, r_png_8bit) = crate::quantize_rgba_with_dispatch(
+        &pixels,
+        16,
+        8,
+        &c_png_size.clone().with_max_colors(24),
+        &enough::Unstoppable,
+    )
+    .unwrap();
+    assert_eq!(r_png_8bit.joint_used, cfg!(feature = "joint"));
+    if cfg!(feature = "joint") {
+        assert_eq!(r_png_8bit.run_refinement, None);
+    } else {
+        assert_eq!(r_png_8bit.run_refinement, Some("viterbi"));
+    }
+
+    // Effort::Fast + OptimizeFor::Size keeps fast run-extend active (and skips heavy joint)
     let (_, r_fast) = crate::quantize_rgba_with_dispatch(
         &pixels,
         16,
@@ -209,8 +226,9 @@ fn optimize_for_size_and_with_joint_are_orthogonal() {
     assert_eq!(r_fast.dither, "Ordered");
     assert_eq!(r_fast.run_refinement, Some("run-extend"));
     assert!(r_fast.run_lambda > 0.0);
+    assert!(!r_fast.joint_used);
 
-    // Explicit with_joint(false) disables joint even under OptimizeFor::Size
+    // Explicit with_joint(false) disables joint and falls back to 1D Viterbi at Best
     let (_, r_no_joint) = crate::quantize_rgba_with_dispatch(
         &pixels,
         16,
@@ -220,6 +238,8 @@ fn optimize_for_size_and_with_joint_are_orthogonal() {
     )
     .unwrap();
     assert!(!r_no_joint.joint_used);
+    assert_eq!(r_no_joint.run_refinement, Some("viterbi"));
+    assert!(r_no_joint.run_lambda > 0.0);
 
     // Gif + OptimizeFor::Size works cleanly without PNG joint
     let c_gif_size = QuantizeConfig::new(OutputFormat::Gif)

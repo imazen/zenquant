@@ -1510,8 +1510,9 @@ pub(crate) fn k_nearest_seeded_within_simd<T: F32x8Convert>(
     seed: u8,
     max_dist_sq: f32,
     out_idx: &mut [u8],
+    out_dists: &mut [f32],
 ) -> usize {
-    let slots = out_idx.len().min(8);
+    let slots = out_idx.len().min(out_dists.len()).min(8);
     if slots == 0 {
         return 0;
     }
@@ -1577,6 +1578,7 @@ pub(crate) fn k_nearest_seeded_within_simd<T: F32x8Convert>(
 
     for i in 0..filled {
         out_idx[i] = best[i].0;
+        out_dists[i] = best[i].1;
     }
     filled
 }

@@ -764,7 +764,7 @@ impl Predictor {
 
     /// Evaluate a trial filtered row and leave the predictor bit-identical to
     /// before the call, avoiding 256 KB matchfinder clones on ~98.5% of rows.
-    pub fn feed_row_trial(&mut self, filtered_row: &[u8]) -> usize {
+    pub fn feed_row_trial_bits(&mut self, filtered_row: &[u8]) -> u64 {
         let start_pos = self.data.len();
         let end_pos = start_pos + filtered_row.len();
         // Fast undo-log path whenever the trial row will not cross a 32 KB
@@ -837,7 +837,7 @@ impl Predictor {
                 pos += 1;
             }
 
-            let size = estimate_compressed_bits(&self.freqs).div_ceil(8) as usize;
+            let bits = estimate_compressed_bits(&self.freqs);
 
             // Replay undo logs in reverse order to restore exact matchfinder state.
             for &(slot, val) in self.undo_h3.iter().rev() {
@@ -853,19 +853,24 @@ impl Predictor {
             self.next_hashes = saved_hashes;
             self.freqs = saved_freqs;
 
-            return size;
+            return bits;
         }
 
         // Rare window-slide boundary (~1 in 64 rows): fall back to full snapshot/restore.
         let snap = self.snapshot();
-        let size = self.feed_row(filtered_row);
+        let bits = self.feed_row_bits(filtered_row);
         self.restore_owned(snap);
-        size
+        bits
+    }
+
+    #[cfg(test)]
+    pub fn feed_row_trial(&mut self, filtered_row: &[u8]) -> usize {
+        self.feed_row_trial_bits(filtered_row).div_ceil(8) as usize
     }
 
     /// Feed a filtered row (filter byte + filtered data).
-    /// Returns estimated cumulative compressed size in bytes.
-    pub fn feed_row(&mut self, filtered_row: &[u8]) -> usize {
+    /// Returns estimated cumulative compressed size in bits.
+    pub fn feed_row_bits(&mut self, filtered_row: &[u8]) -> u64 {
         let start_pos = self.data.len();
         self.data.extend_from_slice(filtered_row);
         let end_pos = self.data.len();
@@ -947,8 +952,15 @@ impl Predictor {
         self.total_bytes_fed += filtered_row.len();
         self.estimated_bits = estimate_compressed_bits(&self.freqs);
 
-        // Return estimated size in bytes (ceiling)
-        self.estimated_bits.div_ceil(8) as usize
+        // Return estimated cumulative size in bits
+        self.estimated_bits
+    }
+
+    /// Feed a filtered row (filter byte + filtered data).
+    /// Returns estimated cumulative compressed size in bytes.
+    #[cfg(test)]
+    pub fn feed_row(&mut self, filtered_row: &[u8]) -> usize {
+        self.feed_row_bits(filtered_row).div_ceil(8) as usize
     }
 
     /// Compact the data buffer by discarding bytes unreachable by backward
@@ -996,6 +1008,11 @@ impl Predictor {
 
     /// Swap the predictor's live state with `snap` in O(1) (swaps `Box`
     /// pointers — zero 256 KB memcpy and zero allocation).
+    ///
+    /// Note: `self.data` is shared across branches. When swapping between two
+    /// branches that diverged over the last scanline, call
+    /// [`Self::restore_tail_bytes`] with that branch's filtered scanline bytes
+    /// so subsequent LZ77 match lookups read the swapped branch's actual bytes.
     pub fn swap_snapshot(&mut self, snap: &mut PredictorSnapshot) {
         core::mem::swap(&mut self.mf, &mut snap.mf);
         core::mem::swap(&mut self.freqs, &mut snap.freqs);
@@ -1005,6 +1022,14 @@ impl Predictor {
         core::mem::swap(&mut self.estimated_bits, &mut snap.estimated_bits);
         core::mem::swap(&mut self.data_trimmed, &mut snap.data_trimmed);
         self.data.truncate(self.total_bytes_fed - self.data_trimmed);
+    }
+
+    /// Restore the tail scanline bytes of `self.data` after [`Self::swap_snapshot`]
+    /// switched to a branch that fed `bytes` over the same byte range.
+    pub fn restore_tail_bytes(&mut self, bytes: &[u8]) {
+        let len = self.data.len();
+        debug_assert!(len >= bytes.len());
+        self.data[len - bytes.len()..].copy_from_slice(bytes);
     }
 
     /// Restore from a snapshot (clones the matchfinder state).
@@ -1206,5 +1231,84 @@ mod tests {
             saw_window_slide,
             "test must cross MATCHFINDER_WINDOW_SIZE to cover slide fallback"
         );
+    }
+
+    #[test]
+    fn swap_snapshot_with_restore_tail_matches_independent_branches() {
+        let mut pred = Predictor::new();
+
+        // Prime with initial rows
+        for y in 0..8u8 {
+            let row: alloc::vec::Vec<u8> = (0..129)
+                .map(|x| ((x + y as usize * 7) % 37) as u8)
+                .collect();
+            pred.feed_row_bits(&row);
+        }
+
+        let clone_pred = |src: &Predictor| -> Predictor {
+            let mut p = Predictor::new();
+            p.data = src.data.clone();
+            p.restore(&src.snapshot());
+            p
+        };
+
+        let mut snap = pred.snapshot();
+        for trial in 0..40u8 {
+            // Diverge over two distinct scanlines of equal length
+            let row_init: alloc::vec::Vec<u8> = (0..129)
+                .map(|x| {
+                    if x == 0 {
+                        1
+                    } else {
+                        ((x * 3 + trial as usize) % 29) as u8
+                    }
+                })
+                .collect();
+            let row_opt: alloc::vec::Vec<u8> = (0..129)
+                .map(|x| {
+                    if x == 0 {
+                        0
+                    } else {
+                        ((x / 4 + trial as usize) % 11) as u8
+                    }
+                })
+                .collect();
+            let row_next: alloc::vec::Vec<u8> = row_init.clone();
+
+            // Independent cloned reference branches
+            let mut r_init = clone_pred(&pred);
+            let mut r_opt = clone_pred(&pred);
+            r_init.feed_row_bits(&row_init);
+            r_opt.feed_row_bits(&row_opt);
+            let want_on_opt = r_opt.feed_row_trial_bits(&row_next);
+            let want_on_init = r_init.feed_row_trial_bits(&row_next);
+
+            // Live swap_snapshot + restore_tail_bytes flow (exact joint.rs pattern)
+            pred.snapshot_into(&mut snap);
+            pred.feed_row_bits(&row_init);
+            pred.swap_snapshot(&mut snap);
+            pred.feed_row_bits(&row_opt);
+
+            let got_on_opt = pred.feed_row_trial_bits(&row_next);
+            pred.swap_snapshot(&mut snap);
+            pred.restore_tail_bytes(&row_init);
+            let got_on_init = pred.feed_row_trial_bits(&row_next);
+
+            assert_eq!(
+                got_on_opt, want_on_opt,
+                "opt branch mismatch on trial {trial}"
+            );
+            assert_eq!(
+                got_on_init, want_on_init,
+                "init branch mismatch on trial {trial}"
+            );
+
+            // Commit winning branch cleanly
+            if trial % 2 == 0 {
+                pred.swap_snapshot(&mut snap);
+                pred.restore_tail_bytes(&row_opt);
+            }
+            pred.feed_row_bits(&row_next);
+        }
     }
 }

@@ -207,7 +207,7 @@ The `OutputFormat` controls palette sorting and dither tuning for each format's 
 - **`Gif`** — LZW compression. Delta-minimize palette sort + post-remap frequency reorder. Binary transparency.
 - **`Png`** — Deflate + scanline filters. Luminance sort for spatial locality. Full alpha via tRNS.
 - **`WebpLossless`** — VP8L delta palette encoding. Delta-minimize sort.
-- **`PngJoint`** — like `Png`, plus a post-pass that jointly picks palette indices and PNG filter types per scanline to shrink the deflate stream while staying within each pixel's perceptual tolerance. Requires the `joint` feature.
+- **`PngJoint`** — like `Png`, plus an AQ-masked 2D rate-distortion post-pass that jointly picks palette indices and PNG filter types per scanline to shrink the deflate stream while keeping smooth areas intact. Requires the `joint` feature.
 - **`PngMinSize`** — minimum-file-size PNG: position-deterministic blue-noise dither at very low strength, aggressive run extension, and joint optimization. Requires the `joint` feature.
 
 ## Resource limits

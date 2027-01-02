@@ -129,7 +129,10 @@ fn parity() {
                                 let expect_joint = cfg!(feature = "joint")
                                     && !report.exact_palette
                                     && (matches!(fmt, 1 | 2)
-                                        || (fmt == 0 && opt == 2 && target.is_none()));
+                                        || (fmt == 0
+                                            && opt == 2
+                                            && quality == 2
+                                            && target.is_none()));
                                 assert_eq!(report.joint_used, expect_joint);
                                 if opt == 0 && quality == 0 && dither == 1 && target.is_none() {
                                     assert_eq!(report.dither, "Ordered");

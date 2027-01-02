@@ -102,11 +102,12 @@ pub enum OptimizeFor {
     /// Prioritize minimum compressed file size across any [`OutputFormat`].
     ///
     /// Uses low-strength adaptive dithering (`0.15` PNG/WebP, `0.20` GIF),
-    /// run-length optimization (greedy run extension at
-    /// [`Effort::Fast`]/[`Effort::Balanced`], Viterbi DP at [`Effort::Best`]),
-    /// and (for [`OutputFormat::Png`] single-image `quantize*` calls with the
-    /// `joint` feature) joint DEFLATE+quantization scanline optimization.
-    /// Pair with [`Dither::OrderedFast`] for stateless animation compression.
+    /// greedy run extension at [`Effort::Fast`]/[`Effort::Balanced`], and at
+    /// [`Effort::Best`] either 2D AQ-masked joint DEFLATE+quantization
+    /// optimization (for single-image [`OutputFormat::Png`] calls with the
+    /// `joint` feature) or 1D Viterbi DP (for GIF, WebP, `with_joint(false)`,
+    /// and `remap*`/`TemporalRemapper`). Pair with [`Dither::OrderedFast`] for
+    /// stateless animation compression.
     Size,
 }
 
@@ -234,6 +235,10 @@ pub(crate) struct ResolvedConfig {
     pub(crate) use_viterbi: bool,
     #[cfg_attr(not(feature = "joint"), allow(dead_code))]
     pub(crate) use_joint: bool,
+    #[cfg_attr(not(feature = "joint"), allow(dead_code))]
+    pub(crate) joint_lambda: f32,
+    #[cfg_attr(not(feature = "joint"), allow(dead_code))]
+    pub(crate) joint_min_budget_floor: f32,
     pub(crate) needs_metric: bool,
     pub(crate) quality_first: bool,
     pub(crate) target_ssim2: Option<f32>,
@@ -371,25 +376,6 @@ impl ResolvedConfig {
             format_lambda_scale
         };
 
-        let use_masking = matches!(effort, Effort::Balanced | Effort::Best);
-        let kmeans_iters = match effort {
-            Effort::Best => 8,
-            Effort::Balanced => 2,
-            Effort::Fast => 0,
-        };
-        let use_viterbi = matches!(effort, Effort::Best);
-        // Enable fast greedy run extension even at Effort::Fast for OptimizeFor::Size
-        // so Size never silently drops post-dither run optimization to zero.
-        let run_lambda = if use_masking || size_first {
-            config.viterbi_lambda.unwrap_or(match run_priority {
-                remap::RunPriority::Quality => 0.0,
-                remap::RunPriority::Balanced => 0.01,
-                remap::RunPriority::Compression => 0.02,
-            }) * viterbi_lambda_scale
-        } else {
-            config.viterbi_lambda.unwrap_or(0.0)
-        };
-
         let is_png = matches!(
             config.output_format,
             OutputFormat::Png | OutputFormat::PngJoint | OutputFormat::PngMinSize
@@ -399,10 +385,50 @@ impl ResolvedConfig {
                 Some(enable) => enable,
                 None => match config.output_format {
                     OutputFormat::PngJoint | OutputFormat::PngMinSize => true,
-                    OutputFormat::Png => size_first,
+                    OutputFormat::Png => size_first && effort == Effort::Best,
                     _ => false,
                 },
             };
+        // Scale joint's AQ-masked 2D RD transition lambda from `joint_tolerance`
+        // (default 0.01): 0.035 for Size / PngMinSize (replaces 1D Viterbi on
+        // 8-bit palettes at Best; sub-byte <=16-color palettes keep Viterbi first),
+        // 0.015 for Balanced / PngJoint.
+        let joint_scale = if size_first || config.output_format == OutputFormat::PngMinSize {
+            3.5
+        } else {
+            1.5
+        };
+        let joint_lambda = config.joint_tolerance * joint_scale;
+        // Legacy PngMinSize uses BlueNoise dithering, which scatters isolated
+        // speckles in smooth w=1.0 areas; a tiny 0.005 budget floor lets joint
+        // collapse those without distorting general Size/Balanced modes.
+        let joint_min_budget_floor = if config.output_format == OutputFormat::PngMinSize {
+            0.005
+        } else {
+            0.0
+        };
+
+        // Joint's AQ-masked 2D RD DP relies on perceptual masking weights so
+        // smooth regions keep w ≈ 1.0 even when called at Effort::Fast.
+        let effort_masking = matches!(effort, Effort::Balanced | Effort::Best);
+        let use_masking = effort_masking || (cfg!(feature = "joint") && use_joint);
+        let kmeans_iters = match effort {
+            Effort::Best => 8,
+            Effort::Balanced => 2,
+            Effort::Fast => 0,
+        };
+        let use_viterbi = matches!(effort, Effort::Best);
+        // Enable fast greedy run extension even at Effort::Fast for OptimizeFor::Size
+        // so Size never silently drops post-dither run optimization to zero.
+        let run_lambda = if effort_masking || size_first {
+            config.viterbi_lambda.unwrap_or(match run_priority {
+                remap::RunPriority::Quality => 0.0,
+                remap::RunPriority::Balanced => 0.01,
+                remap::RunPriority::Compression => 0.02,
+            }) * viterbi_lambda_scale
+        } else {
+            config.viterbi_lambda.unwrap_or(0.0)
+        };
 
         Self {
             format: config.output_format,
@@ -421,6 +447,8 @@ impl ResolvedConfig {
             run_lambda,
             use_viterbi,
             use_joint,
+            joint_lambda,
+            joint_min_budget_floor,
             needs_metric,
             quality_first,
             target_ssim2: config.target_ssim2,
@@ -574,14 +602,15 @@ impl QuantizeConfig {
         self
     }
 
-    /// Enable or disable joint DEFLATE+quantization scanline optimization for
-    /// PNG outputs (requires the `joint` Cargo feature; ignored for non-PNG
-    /// formats or when the `joint` feature is disabled).
+    /// Enable or disable 2D AQ-masked joint DEFLATE+quantization scanline
+    /// optimization for PNG outputs (requires the `joint` Cargo feature;
+    /// ignored for non-PNG formats or when the `joint` feature is disabled).
     ///
     /// Applies to single-image `quantize*` calls; ignored by `remap*` and
     /// [`TemporalRemapper`]. Defaults to enabled for `OutputFormat::Png` with
-    /// [`OptimizeFor::Size`] (and the deprecated `PngJoint`/`PngMinSize`
-    /// variants), and disabled otherwise.
+    /// [`OptimizeFor::Size`] at [`Effort::Best`] (replacing 1D Viterbi with a
+    /// stronger 2D PNG pass) and the deprecated `PngJoint`/`PngMinSize`
+    /// variants; disabled otherwise.
     #[must_use]
     pub fn with_joint(mut self, enable: bool) -> Self {
         self.joint_override = Some(enable);
@@ -767,7 +796,11 @@ impl QuantizeConfig {
     #[doc(hidden)]
     #[must_use]
     pub fn _with_joint_tolerance(mut self, tolerance: f32) -> Self {
-        self.joint_tolerance = tolerance;
+        self.joint_tolerance = if tolerance.is_finite() {
+            tolerance.max(0.0)
+        } else {
+            0.0
+        };
         self
     }
 }

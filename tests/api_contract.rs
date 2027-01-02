@@ -595,20 +595,25 @@ fn dither_override_resolves_dispatch_and_works_across_paths() {
         assert_eq!(disp.optimize_for, OptimizeFor::Size);
         assert_eq!(disp.dither, "Adaptive");
         assert_eq!(disp.run_priority, "Compression");
-        assert_eq!(disp.run_refinement, Some("viterbi"));
-        assert!(disp.run_lambda > 0.0);
         assert_eq!(
             disp.joint_used,
             cfg!(feature = "joint") && fmt == OutputFormat::Png
         );
+        if disp.joint_used {
+            assert_eq!(disp.run_refinement, None);
+        } else {
+            assert_eq!(disp.run_refinement, Some("viterbi"));
+            assert!(disp.run_lambda > 0.0);
+        }
         assert_eq!(res.indices().len(), w * h);
 
-        // Effort::Fast + OptimizeFor::Size still runs fast run-extend (M2).
+        // Effort::Fast + OptimizeFor::Size runs fast run-extend (and skips heavy joint by default).
         let fast_cfg = cfg.clone().with_effort(Effort::Fast);
         let (_, fast_disp) =
             quantize_with_dispatch(&rgb, w, h, &fast_cfg, &enough::Unstoppable).unwrap();
         assert_eq!(fast_disp.run_refinement, Some("run-extend"));
         assert!(fast_disp.run_lambda > 0.0);
+        assert!(!fast_disp.joint_used);
     }
 
     // H4: target_ssim2 overrides OptimizeFor and reports Balanced honestly.
@@ -760,5 +765,57 @@ fn dither_override_resolves_dispatch_and_works_across_paths() {
         let (_, disp) =
             quantize_with_dispatch(&rgb, w, h, &reset_min_size, &enough::Unstoppable).unwrap();
         assert_eq!(disp.dither, "BlueNoise");
+
+        // J1: Effort::Fast with joint (PngJoint/Fast and Size/Fast + with_joint(true))
+        // computes AQ masking weights so smooth gradients are not damaged.
+        let (gw, gh) = (96usize, 96usize);
+        let mut grad = Vec::with_capacity(gw * gh);
+        for y in 0..gh {
+            for x in 0..gw {
+                grad.push(rgb::RGB::new(
+                    ((x * 255) / (gw - 1)) as u8,
+                    ((y * 255) / (gh - 1)) as u8,
+                    (((x + y) * 127) / (gw + gh - 2)) as u8,
+                ));
+            }
+        }
+        for fast_joint_cfg in [
+            QuantizeConfig::new(OutputFormat::PngJoint)
+                .with_effort(Effort::Fast)
+                .with_compute_quality_metric(true),
+            QuantizeConfig::new(OutputFormat::Png)
+                .with_effort(Effort::Fast)
+                .with_optimize_for(OptimizeFor::Size)
+                .with_joint(true)
+                .with_compute_quality_metric(true),
+        ] {
+            let (res, disp) =
+                quantize_with_dispatch(&grad, gw, gh, &fast_joint_cfg, &enough::Unstoppable)
+                    .unwrap();
+            let base = quantize(&grad, gw, gh, &fast_joint_cfg.clone().with_joint(false)).unwrap();
+            assert!(disp.joint_used);
+            assert!(
+                disp.masking,
+                "joint at Effort::Fast must compute AQ masking"
+            );
+            let ss2 = res.ssimulacra2_estimate().unwrap();
+            let base_ss2 = base.ssimulacra2_estimate().unwrap();
+            assert!(
+                ss2 >= base_ss2 - 2.0,
+                "joint at Effort::Fast damaged smooth gradient: joint={ss2:.2} vs base={base_ss2:.2}"
+            );
+        }
+
+        // J3: Sub-byte (<=16 colors) PNG Size/Best keeps 1D Viterbi before joint,
+        // while 8-bit (>16 colors) skips redundant 1D Viterbi and reports joint_lambda.
+        let subbyte_cfg = QuantizeConfig::new(OutputFormat::Png)
+            .with_effort(Effort::Best)
+            .with_optimize_for(OptimizeFor::Size)
+            .with_max_colors(16);
+        let (_, subbyte_disp) =
+            quantize_with_dispatch(&grad, gw, gh, &subbyte_cfg, &enough::Unstoppable).unwrap();
+        assert!(subbyte_disp.joint_used);
+        assert_eq!(subbyte_disp.run_refinement, Some("viterbi"));
+        assert!((subbyte_disp.joint_tolerance.unwrap() - 0.035).abs() < 1e-6);
     }
 }

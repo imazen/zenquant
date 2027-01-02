@@ -56,7 +56,7 @@ pub struct EffectiveDispatch {
     pub joint_available: bool,
     /// Whether joint optimization was invoked for this call.
     pub joint_used: bool,
-    /// Actual joint tolerance, only when the optimizer was invoked.
+    /// Effective joint rate-distortion lambda, only when the optimizer was invoked.
     pub joint_tolerance: Option<f32>,
     /// False: the current joint predictor ignores the requested deflate effort.
     pub joint_deflate_effort_used: bool,

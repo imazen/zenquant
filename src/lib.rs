@@ -725,8 +725,12 @@ fn quantize_impl<S: dispatch::Sink>(
         .at()
         .at_str("dither RGB")?;
 
-    // 5b. Run optimization (Viterbi DP at Best, greedy run-extend at Balanced/Fast+Size)
-    if resolved.run_lambda > 0.0 {
+    // 5b. Run optimization (skip 1D Viterbi on 8-bit palettes (>16 colors) when
+    // 2D joint optimization runs at Best; sub-byte palettes keep Viterbi first
+    // because sub-byte joint DP only optimizes byte-boundary pixels)
+    let skip_viterbi_for_joint =
+        cfg!(feature = "joint") && resolved.use_joint && resolved.use_viterbi && pal.len() > 16;
+    if resolved.run_lambda > 0.0 && !skip_viterbi_for_joint {
         report.refinement(resolved.run_lambda, resolved.use_viterbi);
         if resolved.use_viterbi {
             remap::viterbi_refine_with_labs(
@@ -791,7 +795,7 @@ fn quantize_impl<S: dispatch::Sink>(
     // 7. Joint deflate+quantization optimization
     #[cfg(feature = "joint")]
     let (indices, mpe_result) = if resolved.use_joint {
-        report.joint(config.joint_tolerance);
+        report.joint(resolved.joint_lambda);
         let optimized = joint::optimize_rgb_with_labs(
             &labs,
             width,
@@ -800,7 +804,8 @@ fn quantize_impl<S: dispatch::Sink>(
             &pal,
             &indices,
             config.joint_deflate_effort,
-            config.joint_tolerance,
+            resolved.joint_lambda,
+            resolved.joint_min_budget_floor,
             stop,
         )
         .at()
@@ -1138,7 +1143,9 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
             .at()
             .at_str("dither with alpha diffusion")?;
 
-        if resolved.run_lambda > 0.0 {
+        let skip_viterbi_for_joint =
+            cfg!(feature = "joint") && resolved.use_joint && use_viterbi && pal.len() > 16;
+        if resolved.run_lambda > 0.0 && !skip_viterbi_for_joint {
             report.refinement(resolved.run_lambda, use_viterbi);
             if use_viterbi {
                 remap::viterbi_refine_rgba_with_labs(
@@ -1275,7 +1282,9 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
             .at()
             .at_str("dither RGBA")?;
 
-        if resolved.run_lambda > 0.0 {
+        let skip_viterbi_for_joint =
+            cfg!(feature = "joint") && resolved.use_joint && use_viterbi && pal.len() > 16;
+        if resolved.run_lambda > 0.0 && !skip_viterbi_for_joint {
             report.refinement(resolved.run_lambda, use_viterbi);
             if use_viterbi {
                 remap::viterbi_refine_rgba_with_labs(
@@ -1344,7 +1353,7 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
     // Joint deflate+quantization optimization
     #[cfg(feature = "joint")]
     let (indices, mpe_result) = if resolved.use_joint {
-        report.joint(config.joint_tolerance);
+        report.joint(resolved.joint_lambda);
         let optimized = joint::optimize_rgba_with_labs(
             pixels,
             &labs,
@@ -1354,7 +1363,8 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
             &pal,
             &indices,
             config.joint_deflate_effort,
-            config.joint_tolerance,
+            resolved.joint_lambda,
+            resolved.joint_min_budget_floor,
             stop,
         )
         .at()

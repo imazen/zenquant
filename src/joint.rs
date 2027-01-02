@@ -125,6 +125,21 @@ fn apply_filter_bpp1_into(filter: u8, row: &[u8], prev_row: &[u8], out: &mut [u8
 /// Cheap heuristic score for a filter (no LZ77, just byte statistics).
 /// Higher score = more compressible.
 fn filter_prescore(filter: u8, packed: &[u8], prev: &[u8]) -> u32 {
+    if filter == 0 {
+        // For Filter::None on indexed data, DEFLATE exploits exact horizontal
+        // runs (left) and exact vertical 2D copies (above), NOT zero bytes.
+        let mut exact = 0u32;
+        for x in 0..packed.len() {
+            let raw = packed[x];
+            let left_match = x > 0 && raw == packed[x - 1];
+            let up_match = raw == prev[x];
+            if left_match || up_match {
+                exact += 1;
+            }
+        }
+        return exact * 256;
+    }
+
     let mut zeros = 0u32;
     let mut near_zero = 0u32;
 
@@ -147,28 +162,35 @@ fn filter_prescore(filter: u8, packed: &[u8], prev: &[u8]) -> u32 {
     zeros * 256 + near_zero * 64
 }
 
-/// Select top-K filters by pre-scoring. Returns up to TOP_K_FILTERS filter types.
+/// Select top-K filters: always evaluate None (0, 2D horizontal/vertical LZ77),
+/// Up (2, pure vertical correlation), and the highest-scoring left-predictive
+/// filter from {Sub=1, Average=3, Paeth=4}.
 fn select_top_k_filters(packed: &[u8], prev: &[u8]) -> [u8; TOP_K_FILTERS] {
-    let mut scores: [(u32, u8); 5] = [
-        (filter_prescore(0, packed, prev), 0),
-        (filter_prescore(1, packed, prev), 1),
-        (filter_prescore(2, packed, prev), 2),
-        (filter_prescore(3, packed, prev), 3),
-        (filter_prescore(4, packed, prev), 4),
-    ];
-
-    // Sort descending by score (higher = better)
-    scores.sort_unstable_by_key(|s| core::cmp::Reverse(s.0));
-
-    [scores[0].1, scores[1].1, scores[2].1]
+    let s1 = filter_prescore(1, packed, prev);
+    let s3 = filter_prescore(3, packed, prev);
+    let s4 = filter_prescore(4, packed, prev);
+    let best_pred = if s4 >= s1 && s4 >= s3 {
+        4
+    } else if s1 >= s3 {
+        1
+    } else {
+        3
+    };
+    [0, 2, best_pred]
 }
 
 // ── Candidate building ──
 
-/// Per-pixel candidate set: up to MAX_CANDIDATES palette indices within tolerance.
+/// Per-pixel candidate set: up to MAX_CANDIDATES palette indices within the
+/// AQ-masked RD pruning budget, plus exact perceptual distortion cost `w * d²`.
 struct Candidates {
-    /// For each pixel, up to MAX_CANDIDATES palette indices.
+    /// For each pixel, up to MAX_CANDIDATES palette indices (nearest candidates
+    /// within budget, always including `initial_indices[i]`).
     indices: Vec<[u8; MAX_CANDIDATES]>,
+    /// Exact perceptual cost `w * (dist_sq - min_dist_sq)` for each candidate.
+    q_costs: Vec<[f32; MAX_CANDIDATES]>,
+    /// Per-pixel transition budget `lambda * (1.0 - w)` (0 in smooth areas -> zero banding).
+    trans_costs: Vec<f32>,
     /// How many candidates each pixel has.
     counts: Vec<u8>,
 }
@@ -180,15 +202,21 @@ fn build_candidates_rgba_alpha_tier(
     pixel_oklab: &[OKLab],
     rgba: &[crate::packed::Rgba8],
     weights: &[f32],
+    palette: &Palette,
     pal_alpha: &crate::simd::PaletteSimdAlpha,
     initial_indices: &[u8],
-    base_tol_sq: f32,
+    lambda: f32,
+    min_one_minus_w: f32,
     indices: &mut [[u8; MAX_CANDIDATES]],
+    q_costs: &mut [[f32; MAX_CANDIDATES]],
+    trans_costs: &mut [f32],
     counts: &mut [u8],
     stop: &dyn enough::Stop,
 ) -> crate::Result<()> {
     const CANCEL_STRIDE: usize = 8192;
     let n = pixel_oklab.len();
+    let entries = palette.entries_oklab();
+    let entries_rgba = palette.entries_rgba();
     let mut best_idx = [0u8; MAX_CANDIDATES];
     let mut best_dists = [f32::INFINITY; MAX_CANDIDATES];
 
@@ -197,15 +225,26 @@ fn build_candidates_rgba_alpha_tier(
         for i in start..start.saturating_add(CANCEL_STRIDE).min(n) {
             let seed = initial_indices[i];
             indices[i][0] = seed;
+            q_costs[i][0] = 0.0;
 
             let pa_u8 = rgba[i].a;
             if pa_u8 == 0 {
+                trans_costs[i] = 0.0;
                 counts[i] = 1;
                 continue;
             }
 
-            let w = weights[i].max(0.01);
-            let tol_sq = base_tol_sq / (w * w);
+            let w = weights[i].clamp(0.05, 1.0);
+            let trans = lambda * (1.0 - w).max(min_one_minus_w);
+            trans_costs[i] = trans;
+            // Heuristic pruning bound: switching away from nearest saves ~2 * trans
+            // in local residual terms (approximate because the right neighbor also shifts).
+            let budget = 2.0 * trans;
+            if budget <= 1e-9 {
+                counts[i] = 1;
+                continue;
+            }
+            let max_dist_sq = budget / w;
             let pa = pa_u8 as f32 / 255.0;
             let require_opaque = pa_u8 == 255;
 
@@ -215,21 +254,32 @@ fn build_candidates_rgba_alpha_tier(
                 pixel_oklab[i],
                 pa,
                 require_opaque,
-                tol_sq,
+                max_dist_sq,
                 &mut best_idx,
                 &mut best_dists,
             );
-            indices[i][..count].copy_from_slice(&best_idx[..count]);
-
             if count == 0 {
-                indices[i][0] = seed;
-                count = 1;
-            } else if !indices[i][..count].contains(&seed) {
+                counts[i] = 1;
+                continue;
+            }
+            let d_min = best_dists[0];
+            indices[i][..count].copy_from_slice(&best_idx[..count]);
+            for c in 0..count {
+                q_costs[i][c] = w * (best_dists[c] - d_min).max(0.0);
+            }
+            if !indices[i][..count].contains(&seed) {
+                let sa = entries_rgba[seed as usize][3] as f32 / 255.0;
+                let d_seed = pixel_oklab[i]
+                    .with_alpha(pa)
+                    .distance_sq(entries[seed as usize].with_alpha(sa));
+                let q_seed = w * (d_seed - d_min).max(0.0);
                 if count < MAX_CANDIDATES {
                     indices[i][count] = seed;
+                    q_costs[i][count] = q_seed;
                     count += 1;
                 } else {
                     indices[i][MAX_CANDIDATES - 1] = seed;
+                    q_costs[i][MAX_CANDIDATES - 1] = q_seed;
                 }
             }
             counts[i] = count as u8;
@@ -246,73 +296,90 @@ fn build_candidates_rgb_tier(
     weights: &[f32],
     palette: &Palette,
     initial_indices: &[u8],
-    base_tol_sq: f32,
+    lambda: f32,
+    min_one_minus_w: f32,
     indices: &mut [[u8; MAX_CANDIDATES]],
+    q_costs: &mut [[f32; MAX_CANDIDATES]],
+    trans_costs: &mut [f32],
     counts: &mut [u8],
     stop: &dyn enough::Stop,
 ) -> crate::Result<()> {
     const CANCEL_STRIDE: usize = 8192;
     let n = pixel_oklab.len();
+    let entries = palette.entries_oklab();
     let mut buf = [0u8; MAX_CANDIDATES];
+    let mut dists = [f32::INFINITY; MAX_CANDIDATES];
 
     for start in (0..n).step_by(CANCEL_STRIDE) {
         crate::error::check_stop(stop)?;
         for i in start..start.saturating_add(CANCEL_STRIDE).min(n) {
             let seed = initial_indices[i];
             indices[i][0] = seed;
+            q_costs[i][0] = 0.0;
 
-            let w = weights[i].max(0.01);
-            let tol_sq = base_tol_sq / (w * w);
+            let w = weights[i].clamp(0.05, 1.0);
+            let trans = lambda * (1.0 - w).max(min_one_minus_w);
+            trans_costs[i] = trans;
+            let budget = 2.0 * trans;
+            if budget <= 1e-9 {
+                counts[i] = 1;
+                continue;
+            }
+            let max_dist_sq = budget / w;
 
             let mut count = crate::simd::k_nearest_seeded_within_simd(
                 token,
                 palette,
                 pixel_oklab[i],
                 seed,
-                tol_sq,
+                max_dist_sq,
                 &mut buf,
+                &mut dists,
             );
-            indices[i][..count].copy_from_slice(&buf[..count]);
-
             if count == 0 {
-                indices[i][0] = seed;
-                count = 1;
-            } else if !indices[i][..count].contains(&seed) {
+                counts[i] = 1;
+                continue;
+            }
+            let d_min = dists[0];
+            indices[i][..count].copy_from_slice(&buf[..count]);
+            for c in 0..count {
+                q_costs[i][c] = w * (dists[c] - d_min).max(0.0);
+            }
+            if !indices[i][..count].contains(&seed) {
+                let d_seed = pixel_oklab[i].distance_sq(entries[seed as usize]);
+                let q_seed = w * (d_seed - d_min).max(0.0);
                 if count < MAX_CANDIDATES {
                     indices[i][count] = seed;
+                    q_costs[i][count] = q_seed;
                     count += 1;
                 } else {
                     indices[i][MAX_CANDIDATES - 1] = seed;
+                    q_costs[i][MAX_CANDIDATES - 1] = q_seed;
                 }
             }
-
             counts[i] = count as u8;
         }
     }
     Ok(())
 }
 
-/// Build per-pixel candidate sets.
-///
-/// For each pixel, finds palette entries within OKLab distance threshold.
-/// Tolerance is modulated by AQ weight: smooth areas (weight ~1.0) get tight
-/// tolerance, textured areas (weight ~0.1) get ~10x more freedom.
-///
-/// Returns a cancellation error if the stop fires during candidate construction.
+/// Build per-pixel candidate sets with AQ-masked RD pruning.
+#[allow(clippy::too_many_arguments)]
 fn build_candidates(
     pixel_oklab: &[OKLab],
     pixels_rgba: Option<&[crate::packed::Rgba8]>,
     weights: &[f32],
     palette: &Palette,
     initial_indices: &[u8],
-    base_tolerance: f32,
+    lambda: f32,
+    min_one_minus_w: f32,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Candidates> {
     let n = pixel_oklab.len();
     let mut indices = vec![[0u8; MAX_CANDIDATES]; n];
+    let mut q_costs = vec![[0.0f32; MAX_CANDIDATES]; n];
+    let mut trans_costs = vec![0.0f32; n];
     let mut counts = vec![1u8; n];
-
-    let base_tol_sq = base_tolerance * base_tolerance;
     if let Some(rgba) = pixels_rgba
         && palette_has_partial_alpha(palette)
     {
@@ -322,16 +389,25 @@ fn build_candidates(
                 pixel_oklab,
                 rgba,
                 weights,
+                palette,
                 &pal_alpha,
                 initial_indices,
-                base_tol_sq,
+                lambda,
+                min_one_minus_w,
                 &mut indices,
+                &mut q_costs,
+                &mut trans_costs,
                 &mut counts,
                 stop
             ),
             [_v3, _neon, _wasm128, _scalar]
         )?;
-        return Ok(Candidates { indices, counts });
+        return Ok(Candidates {
+            indices,
+            q_costs,
+            trans_costs,
+            counts,
+        });
     }
 
     archmage::attuned!(
@@ -340,107 +416,93 @@ fn build_candidates(
             weights,
             palette,
             initial_indices,
-            base_tol_sq,
+            lambda,
+            min_one_minus_w,
             &mut indices,
+            &mut q_costs,
+            &mut trans_costs,
             &mut counts,
             stop
         ),
         [_v3, _neon, _wasm128, _scalar]
     )?;
 
-    Ok(Candidates { indices, counts })
+    Ok(Candidates {
+        indices,
+        q_costs,
+        trans_costs,
+        counts,
+    })
 }
 
 // ── DP row optimization ──
 
-/// Symmetric distance from zero (wrapping): correlates with compressibility.
-/// Zero and near-zero filtered bytes get the shortest Huffman codes.
-#[inline]
-fn sym_dist(b: u8) -> u16 {
-    b.min(b.wrapping_neg()) as u16
+/// Normalized concave DEFLATE residual factor `phi(filtered) in [0.0, 1.0]`.
+/// Multiplied by `trans_cost = lambda * (1 - w)` inside the AQ-masked RD DP:
+/// `0` (exact match / LZ77 zero run) costs `0.0`; `±1` costs `0.55`; `±2` costs
+/// `0.80`; larger non-zero literals saturate at `1.0` so DP never wastes
+/// perceptual quality shrinking e.g. `14 -> 10`.
+#[inline(always)]
+fn deflate_residual_phi(b: u8) -> f32 {
+    let d = b.min(b.wrapping_neg());
+    match d {
+        0 => 0.0,
+        1 => 0.55,
+        2 => 0.80,
+        3..=4 => 0.92,
+        _ => 1.0,
+    }
 }
 
 /// For a given filter type, select the best candidate index per pixel using
-/// dynamic programming over left-neighbor dependencies.
-///
-/// Filters with left-dependency (Sub=1, Average=3, Paeth=4) use full DP:
-/// state = candidate chosen at previous pixel, cost = sym_dist of filtered byte.
-/// Filters without left-dependency (None=0, Up=2) pick per-pixel minimum.
+/// AQ-masked rate-distortion dynamic programming over neighbor dependencies.
 #[allow(clippy::too_many_arguments)]
 fn dp_row_optimize_into(
     width: usize,
     filter: u8,
     candidates: &Candidates,
+    initial_row: &[u8],
     row_start: usize,
     above_packed: &[u8],
+    has_real_above: bool,
     bit_depth: u8,
     row_bytes: usize,
     backptrs: &mut [[u8; MAX_CANDIDATES]],
     result_indices: &mut [u8],
 ) {
-    // For filters without left-dependency, each pixel is independent
-    #[allow(clippy::needless_range_loop)]
-    if filter == 0 || filter == 2 {
-        if bit_depth == 8 {
-            let has_above = !above_packed.is_empty();
-            for x in 0..width {
-                let pixel_idx = row_start + x;
-                let n_cands = candidates.counts[pixel_idx] as usize;
-                let cands = &candidates.indices[pixel_idx];
-                let above = if has_above { above_packed[x] } else { 0 };
-                let mut best_c = 0usize;
-                let mut best_cost = u16::MAX;
-                for c in 0..n_cands {
-                    let filtered = if filter == 0 {
-                        cands[c]
-                    } else {
-                        cands[c].wrapping_sub(above)
-                    };
-                    let cost = sym_dist(filtered);
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best_c = c;
-                    }
-                }
-                result_indices[x] = cands[best_c];
-            }
-            return;
-        }
-        let mut packed_row = vec![0u8; row_bytes];
-        for x in 0..width {
-            let pixel_idx = row_start + x;
-            let n_cands = candidates.counts[pixel_idx] as usize;
-            let mut best_c = 0usize;
-            let mut best_cost = u16::MAX;
-
-            for c in 0..n_cands {
-                let cand_idx = candidates.indices[pixel_idx][c];
-                let packed_byte = pack_candidate(bit_depth, &packed_row, x, cand_idx);
-                let byte_pos = x / (8 / bit_depth as usize);
-                let above = if !above_packed.is_empty() {
-                    above_packed[byte_pos]
-                } else {
-                    0
-                };
-                let filtered = compute_filtered_byte(filter, packed_byte, 0, above, 0);
-                let cost = sym_dist(filtered);
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_c = c;
-                }
-            }
-
-            let chosen = candidates.indices[pixel_idx][best_c];
-            result_indices[x] = chosen;
-            write_packed(bit_depth, &mut packed_row, x, chosen);
-        }
-        return;
-    }
-
-    // ── DP for filters with left-dependency (Sub=1, Average=3, Paeth=4) ──
-
     if bit_depth == 8 {
         match filter {
+            0 => dp_row_optimize_8bit_none(
+                width,
+                candidates,
+                row_start,
+                if has_real_above { above_packed } else { &[] },
+                backptrs,
+                result_indices,
+            ),
+            2 => {
+                // Up filter has no left-dependency: independent per-pixel choice.
+                let has_above = !above_packed.is_empty();
+                for x in 0..width {
+                    let pixel_idx = row_start + x;
+                    let n_cands = candidates.counts[pixel_idx] as usize;
+                    let cands = &candidates.indices[pixel_idx];
+                    let q_c = &candidates.q_costs[pixel_idx];
+                    let trans = candidates.trans_costs[pixel_idx];
+                    let above = if has_above { above_packed[x] } else { 0 };
+                    let mut best_c = 0usize;
+                    let mut best_cost = f32::INFINITY;
+                    for c in 0..n_cands {
+                        let filtered = cands[c].wrapping_sub(above);
+                        let cost = q_c[c] + trans * deflate_residual_phi(filtered);
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best_c = c;
+                        }
+                    }
+                    result_indices[x] = cands[best_c];
+                }
+            }
             1 => dp_row_optimize_8bit_spec::<1>(
                 width,
                 candidates,
@@ -474,13 +536,104 @@ fn dp_row_optimize_into(
                 result_indices,
             ),
         }
+        return;
+    }
+
+    if filter == 2 {
+        if bit_depth == 4 {
+            // Exact joint 2-pixel byte optimization for 4-bit Up: both nibbles
+            // move together so coordinate-descent cannot deadlock on half-built bytes.
+            for byte_pos in 0..row_bytes {
+                let x0 = byte_pos * 2;
+                let x1 = x0 + 1;
+                let above = if !above_packed.is_empty() {
+                    above_packed[byte_pos]
+                } else {
+                    0
+                };
+                let p0 = row_start + x0;
+                let n0 = candidates.counts[p0] as usize;
+                let t0 = candidates.trans_costs[p0];
+                if x1 < width {
+                    let p1 = row_start + x1;
+                    let n1 = candidates.counts[p1] as usize;
+                    let t_pair = t0 + candidates.trans_costs[p1];
+                    let mut best = (0usize, 0usize);
+                    let mut best_cost = f32::INFINITY;
+                    for c0 in 0..n0 {
+                        let hi = (candidates.indices[p0][c0] & 0x0F) << 4;
+                        let q0 = candidates.q_costs[p0][c0];
+                        for c1 in 0..n1 {
+                            let packed_byte = hi | (candidates.indices[p1][c1] & 0x0F);
+                            let filtered = packed_byte.wrapping_sub(above);
+                            let cost = q0
+                                + candidates.q_costs[p1][c1]
+                                + t_pair * deflate_residual_phi(filtered);
+                            if cost < best_cost {
+                                best_cost = cost;
+                                best = (c0, c1);
+                            }
+                        }
+                    }
+                    result_indices[x0] = candidates.indices[p0][best.0];
+                    result_indices[x1] = candidates.indices[p1][best.1];
+                } else {
+                    let mut best_c = 0usize;
+                    let mut best_cost = f32::INFINITY;
+                    for c0 in 0..n0 {
+                        let packed_byte = (candidates.indices[p0][c0] & 0x0F) << 4;
+                        let filtered = packed_byte.wrapping_sub(above);
+                        let cost = candidates.q_costs[p0][c0] + t0 * deflate_residual_phi(filtered);
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best_c = c0;
+                        }
+                    }
+                    result_indices[x0] = candidates.indices[p0][best_c];
+                }
+            }
+        } else {
+            let mut packed_row = vec![0u8; row_bytes];
+            pack_row(initial_row, bit_depth, &mut packed_row);
+            for (x, out) in result_indices.iter_mut().enumerate().take(width) {
+                let pixel_idx = row_start + x;
+                let n_cands = candidates.counts[pixel_idx] as usize;
+                let trans = candidates.trans_costs[pixel_idx];
+                let mut best_c = 0usize;
+                let mut best_cost = f32::INFINITY;
+
+                for c in 0..n_cands {
+                    let cand_idx = candidates.indices[pixel_idx][c];
+                    let packed_byte = pack_candidate(bit_depth, &packed_row, x, cand_idx);
+                    let byte_pos = x / (8 / bit_depth as usize);
+                    let above = if !above_packed.is_empty() {
+                        above_packed[byte_pos]
+                    } else {
+                        0
+                    };
+                    let filtered = compute_filtered_byte(2, packed_byte, 0, above, 0);
+                    let cost =
+                        candidates.q_costs[pixel_idx][c] + trans * deflate_residual_phi(filtered);
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_c = c;
+                    }
+                }
+
+                let chosen = candidates.indices[pixel_idx][best_c];
+                *out = chosen;
+                write_packed(bit_depth, &mut packed_row, x, chosen);
+            }
+        }
     } else {
         dp_row_optimize_subbyte(
             width,
             filter,
             candidates,
+            initial_row,
             row_start,
             above_packed,
+            has_real_above,
             bit_depth,
             row_bytes,
             result_indices,
@@ -488,7 +641,125 @@ fn dp_row_optimize_into(
     }
 }
 
-/// Filter-specialized DP for 8-bit depth with reused backpointer scratch.
+/// AQ-masked 2D RD DP for `Filter::None` (8-bit indexed): jointly optimizes
+/// horizontal RLE (`raw == left`) and vertical 2D LZ77 row-copy matches
+/// (`raw == above`).
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+fn dp_row_optimize_8bit_none(
+    width: usize,
+    candidates: &Candidates,
+    row_start: usize,
+    above_packed: &[u8],
+    backptrs: &mut [[u8; MAX_CANDIDATES]],
+    result: &mut [u8],
+) {
+    let mut dp_prev = [f32::INFINITY; MAX_CANDIDATES];
+    let has_above = !above_packed.is_empty();
+    let row_cands = &candidates.indices[row_start..row_start + width];
+    let row_q = &candidates.q_costs[row_start..row_start + width];
+    let row_trans = &candidates.trans_costs[row_start..row_start + width];
+    let row_counts = &candidates.counts[row_start..row_start + width];
+
+    let n0 = row_counts[0] as usize;
+    let c0 = &row_cands[0];
+    let q0 = &row_q[0];
+    let t0 = row_trans[0];
+    for c in 0..n0 {
+        let raw = c0[c];
+        let phi = if has_above && raw == above_packed[0] {
+            0.12
+        } else {
+            1.0
+        };
+        dp_prev[c] = q0[c] + t0 * phi;
+    }
+
+    for x in 1..width {
+        let n_cands = row_counts[x] as usize;
+        let n_prev = row_counts[x - 1] as usize;
+        let cur_cands = &row_cands[x];
+        let cur_q = &row_q[x];
+        let prev_cands = &row_cands[x - 1];
+        let trans = row_trans[x];
+        let above = if has_above { above_packed[x] } else { 0 };
+        let bp = &mut backptrs[x];
+
+        if n_cands == 1 && n_prev == 1 {
+            let raw = cur_cands[0];
+            let left = prev_cands[0];
+            let phi = if raw == left && has_above && raw == above {
+                0.0
+            } else if raw == left {
+                0.08
+            } else if has_above && raw == above {
+                0.12
+            } else {
+                1.0
+            };
+            dp_prev[0] += cur_q[0] + trans * phi;
+            bp[0] = 0;
+            continue;
+        }
+
+        // O(K) Potts minimum over predecessor states:
+        // switching from any `prev != raw` pays `min_prev_dp + trans * (0.12 if up else 1.0)`;
+        // matching `prev == raw` pays `dp_prev[pc] + trans * (0.0 if up else 0.08)`.
+        let mut min_dp = dp_prev[0];
+        let mut min_i = 0u8;
+        for pc in 1..n_prev {
+            if dp_prev[pc] < min_dp {
+                min_dp = dp_prev[pc];
+                min_i = pc as u8;
+            }
+        }
+
+        let mut dp_cur = [f32::INFINITY; MAX_CANDIDATES];
+        for c in 0..n_cands {
+            let raw = cur_cands[c];
+            let up_match = has_above && raw == above;
+            let switch_phi = if up_match { 0.12 } else { 1.0 };
+            let match_phi = if up_match { 0.0 } else { 0.08 };
+            let mut best_cost = min_dp + trans * switch_phi;
+            let mut best_prev = min_i;
+
+            for pc in 0..n_prev {
+                if prev_cands[pc] == raw {
+                    let cand_cost = dp_prev[pc] + trans * match_phi;
+                    if cand_cost < best_cost {
+                        best_cost = cand_cost;
+                        best_prev = pc as u8;
+                    }
+                    break;
+                }
+            }
+
+            dp_cur[c] = best_cost + cur_q[c];
+            bp[c] = best_prev;
+        }
+        dp_prev = dp_cur;
+    }
+
+    let n_last = row_counts[width - 1] as usize;
+    let mut best_c = 0usize;
+    let mut best_cost = f32::INFINITY;
+    for c in 0..n_last {
+        if dp_prev[c] < best_cost {
+            best_cost = dp_prev[c];
+            best_c = c;
+        }
+    }
+
+    result[width - 1] = row_cands[width - 1][best_c];
+    let mut cur_c = best_c;
+    for x in (1..width).rev() {
+        let prev_c = backptrs[x][cur_c] as usize;
+        result[x - 1] = row_cands[x - 1][prev_c];
+        cur_c = prev_c;
+    }
+}
+
+/// Filter-specialized AQ-masked RD DP for 8-bit depth with reused backpointer scratch.
 #[inline(always)]
 #[allow(clippy::needless_range_loop)]
 fn dp_row_optimize_8bit_spec<const FILTER: u8>(
@@ -499,18 +770,22 @@ fn dp_row_optimize_8bit_spec<const FILTER: u8>(
     backptrs: &mut [[u8; MAX_CANDIDATES]],
     result: &mut [u8],
 ) {
-    let mut dp_prev = [u32::MAX; MAX_CANDIDATES];
+    let mut dp_prev = [f32::INFINITY; MAX_CANDIDATES];
     let has_above = !above_packed.is_empty();
     let row_cands = &candidates.indices[row_start..row_start + width];
+    let row_q = &candidates.q_costs[row_start..row_start + width];
+    let row_trans = &candidates.trans_costs[row_start..row_start + width];
     let row_counts = &candidates.counts[row_start..row_start + width];
 
     // Pixel 0: no left neighbor, so left=0, above_left=0
     let above_0 = if has_above { above_packed[0] } else { 0 };
     let n0 = row_counts[0] as usize;
     let c0 = &row_cands[0];
+    let q0 = &row_q[0];
+    let t0 = row_trans[0];
     for c in 0..n0 {
         let filtered = compute_filtered_byte(FILTER, c0[c], 0, above_0, 0);
-        dp_prev[c] = sym_dist(filtered) as u32;
+        dp_prev[c] = q0[c] + t0 * deflate_residual_phi(filtered);
     }
 
     // Forward pass: pixels 1..width-1
@@ -518,7 +793,9 @@ fn dp_row_optimize_8bit_spec<const FILTER: u8>(
         let n_cands = row_counts[x] as usize;
         let n_prev = row_counts[x - 1] as usize;
         let cur_cands = &row_cands[x];
+        let cur_q = &row_q[x];
         let prev_cands = &row_cands[x - 1];
+        let trans = row_trans[x];
         let above = if has_above { above_packed[x] } else { 0 };
         let above_left = if has_above { above_packed[x - 1] } else { 0 };
         let bp = &mut backptrs[x];
@@ -532,15 +809,16 @@ fn dp_row_optimize_8bit_spec<const FILTER: u8>(
                 4 => raw.wrapping_sub(paeth_predictor(left, above, above_left)),
                 _ => raw,
             };
-            dp_prev[0] += sym_dist(filtered) as u32;
+            dp_prev[0] += cur_q[0] + trans * deflate_residual_phi(filtered);
             bp[0] = 0;
             continue;
         }
 
-        let mut dp_cur = [u32::MAX; MAX_CANDIDATES];
+        let mut dp_cur = [f32::INFINITY; MAX_CANDIDATES];
         for c in 0..n_cands {
             let raw = cur_cands[c];
-            let mut best_cost = u32::MAX;
+            let qc = cur_q[c];
+            let mut best_cost = f32::INFINITY;
             let mut best_prev = 0u8;
 
             for pc in 0..n_prev {
@@ -551,7 +829,7 @@ fn dp_row_optimize_8bit_spec<const FILTER: u8>(
                     4 => raw.wrapping_sub(paeth_predictor(left, above, above_left)),
                     _ => raw,
                 };
-                let cost = dp_prev[pc] + sym_dist(filtered) as u32;
+                let cost = dp_prev[pc] + qc + trans * deflate_residual_phi(filtered);
                 if cost < best_cost {
                     best_cost = cost;
                     best_prev = pc as u8;
@@ -567,7 +845,7 @@ fn dp_row_optimize_8bit_spec<const FILTER: u8>(
     // Backward pass: find minimum-cost final candidate, trace back
     let n_last = row_counts[width - 1] as usize;
     let mut best_c = 0usize;
-    let mut best_cost = u32::MAX;
+    let mut best_cost = f32::INFINITY;
     for c in 0..n_last {
         if dp_prev[c] < best_cost {
             best_cost = dp_prev[c];
@@ -617,19 +895,22 @@ fn write_packed(bit_depth: u8, packed_row: &mut [u8], x: usize, cand_idx: u8) {
 }
 
 /// DP for sub-byte bit depths (<8). Only boundary pixels participate in DP;
-/// non-boundary pixels use their initial candidate.
+/// non-boundary pixels preserve `initial_row[x]`.
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 fn dp_row_optimize_subbyte(
     width: usize,
     filter: u8,
     candidates: &Candidates,
+    initial_row: &[u8],
     row_start: usize,
     above_packed: &[u8],
+    has_real_above: bool,
     bit_depth: u8,
     row_bytes: usize,
     result: &mut [u8],
 ) {
     let ppb = 8 / bit_depth as usize;
+    let has_none_above = has_real_above && !above_packed.is_empty();
 
     // Collect boundary pixel positions (last pixel in each packed byte)
     let mut boundaries: Vec<usize> = Vec::new();
@@ -641,10 +922,7 @@ fn dp_row_optimize_subbyte(
     }
 
     if boundaries.is_empty() {
-        // Shouldn't happen, but safety: just use initial indices
-        for x in 0..width {
-            result[x] = candidates.indices[row_start + x][0];
-        }
+        result[..width].copy_from_slice(&initial_row[..width]);
         return;
     }
 
@@ -652,19 +930,19 @@ fn dp_row_optimize_subbyte(
     // pixel's candidate choice. We build a packed row as we go.
     let mut packed_row = vec![0u8; row_bytes];
 
-    // First, fill in all non-boundary pixels with initial candidates
+    // First, fill in all non-boundary pixels with initial indices
     for x in 0..width {
         let is_boundary = (x % ppb == ppb - 1) || x == width - 1;
         if !is_boundary {
-            let initial = candidates.indices[row_start + x][0];
+            let initial = initial_row[x];
             result[x] = initial;
             write_packed(bit_depth, &mut packed_row, x, initial);
         }
     }
 
     // DP over boundary pixels
-    let mut dp_prev = [u32::MAX; MAX_CANDIDATES];
-    let mut dp_cur = [u32::MAX; MAX_CANDIDATES];
+    let mut dp_prev = [f32::INFINITY; MAX_CANDIDATES];
+    let mut dp_cur = [f32::INFINITY; MAX_CANDIDATES];
     let mut backptrs: Vec<[u8; MAX_CANDIDATES]> = vec![[0; MAX_CANDIDATES]; boundaries.len()];
 
     // First boundary pixel
@@ -686,12 +964,24 @@ fn dp_row_optimize_subbyte(
         0
     };
     let n0 = candidates.counts[row_start + bx0] as usize;
+    let t0 = candidates.trans_costs[row_start + bx0];
 
     for c in 0..n0 {
         let cand = candidates.indices[row_start + bx0][c];
         let packed_byte = pack_candidate(bit_depth, &packed_row, bx0, cand);
-        let filtered = compute_filtered_byte(filter, packed_byte, left_0, above_0, above_left_0);
-        dp_prev[c] = sym_dist(filtered) as u32;
+        let qc = candidates.q_costs[row_start + bx0][c];
+        let phi = if filter == 0 {
+            if has_none_above && packed_byte == above_0 {
+                0.25
+            } else {
+                1.0
+            }
+        } else {
+            let filtered =
+                compute_filtered_byte(filter, packed_byte, left_0, above_0, above_left_0);
+            deflate_residual_phi(filtered)
+        };
+        dp_prev[c] = qc + t0 * phi;
     }
 
     // Forward pass over remaining boundaries
@@ -700,6 +990,7 @@ fn dp_row_optimize_subbyte(
         let byte_pos = bx / ppb;
         let n_cands = candidates.counts[row_start + bx] as usize;
         let n_prev_cands = candidates.counts[row_start + boundaries[bi - 1]] as usize;
+        let trans = candidates.trans_costs[row_start + bx];
         let above = if !above_packed.is_empty() {
             above_packed[byte_pos]
         } else {
@@ -714,18 +1005,32 @@ fn dp_row_optimize_subbyte(
         for c in 0..n_cands {
             let cand = candidates.indices[row_start + bx][c];
             let packed_byte = pack_candidate(bit_depth, &packed_row, bx, cand);
-            let mut best_cost = u32::MAX;
+            let qc = candidates.q_costs[row_start + bx][c];
+            let mut best_cost = f32::INFINITY;
             let mut best_prev = 0u8;
 
             for pc in 0..n_prev_cands {
-                if dp_prev[pc] == u32::MAX {
+                if !dp_prev[pc].is_finite() {
                     continue;
                 }
                 // The left byte is determined by the previous boundary's candidate
                 let prev_cand = candidates.indices[row_start + boundaries[bi - 1]][pc];
                 let left = pack_candidate(bit_depth, &packed_row, boundaries[bi - 1], prev_cand);
-                let filtered = compute_filtered_byte(filter, packed_byte, left, above, above_left);
-                let cost = dp_prev[pc] + sym_dist(filtered) as u32;
+                let phi = if filter == 0 {
+                    let up_match = has_none_above && packed_byte == above;
+                    if packed_byte == left && up_match {
+                        0.0
+                    } else if packed_byte == left || up_match {
+                        0.20
+                    } else {
+                        1.0
+                    }
+                } else {
+                    let filtered =
+                        compute_filtered_byte(filter, packed_byte, left, above, above_left);
+                    deflate_residual_phi(filtered)
+                };
+                let cost = dp_prev[pc] + qc + trans * phi;
                 if cost < best_cost {
                     best_cost = cost;
                     best_prev = pc as u8;
@@ -736,11 +1041,11 @@ fn dp_row_optimize_subbyte(
             backptrs[bi][c] = best_prev;
         }
         for c in n_cands..MAX_CANDIDATES {
-            dp_cur[c] = u32::MAX;
+            dp_cur[c] = f32::INFINITY;
         }
 
         dp_prev = dp_cur;
-        dp_cur = [u32::MAX; MAX_CANDIDATES];
+        dp_cur = [f32::INFINITY; MAX_CANDIDATES];
     }
 
     // Backward pass: find best final boundary candidate, trace back
@@ -748,7 +1053,7 @@ fn dp_row_optimize_subbyte(
     let last_bx = boundaries[last_bi];
     let n_last = candidates.counts[row_start + last_bx] as usize;
     let mut best_c = 0usize;
-    let mut best_cost = u32::MAX;
+    let mut best_cost = f32::INFINITY;
     for c in 0..n_last {
         if dp_prev[c] < best_cost {
             best_cost = dp_prev[c];
@@ -800,6 +1105,7 @@ pub(crate) fn optimize_rgb(
         initial_indices,
         None,
         base_tolerance,
+        0.0,
         stop,
     )
     .at()
@@ -816,6 +1122,7 @@ pub(crate) fn optimize_rgb_with_labs(
     initial_indices: &[u8],
     _deflate_effort: u32,
     base_tolerance: f32,
+    min_budget_floor: f32,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
     optimize_inner(
@@ -828,6 +1135,7 @@ pub(crate) fn optimize_rgb_with_labs(
         initial_indices,
         None,
         base_tolerance,
+        min_budget_floor,
         stop,
     )
     .at()
@@ -845,6 +1153,7 @@ pub(crate) fn optimize_rgba_with_labs(
     initial_indices: &[u8],
     _deflate_effort: u32,
     base_tolerance: f32,
+    min_budget_floor: f32,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
     let transparent_index = palette.transparent_index();
@@ -859,6 +1168,7 @@ pub(crate) fn optimize_rgba_with_labs(
         initial_indices,
         transparent_index,
         base_tolerance,
+        min_budget_floor,
         stop,
     )
     .at()
@@ -883,6 +1193,7 @@ fn optimize_inner(
     initial_indices: &[u8],
     transparent_index: Option<u8>,
     base_tolerance: f32,
+    min_budget_floor: f32,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
     let n_colors = palette.len();
@@ -897,6 +1208,7 @@ fn optimize_inner(
         palette,
         initial_indices,
         base_tolerance,
+        min_budget_floor,
         stop,
     )
     .at()?;
@@ -940,15 +1252,17 @@ fn optimize_inner(
 
     // Committed state: the packed row for the last committed row (used as "above")
     let mut committed_packed = vec![0u8; row_bytes];
-    let mut committed_size: usize = 0;
 
     // Pending row-pair lookahead state (predictor itself holds the `opt` branch;
-    // `saved_snap` holds the `init` branch, swapped in O(1) via Box pointer swap).
+    // `saved_snap` holds the `init` branch, swapped in O(1) via Box pointer swap,
+    // with `filtered_init`/`filtered_opt` restoring the diverged tail bytes in `data`).
     struct Pending {
         packed_init: Vec<u8>,
-        size_init: usize,
+        filtered_init: Vec<u8>,
+        bits_init: u64,
         packed_opt: Vec<u8>,
-        size_opt: usize,
+        filtered_opt: Vec<u8>,
+        bits_opt: u64,
         pending_y: usize,
         opt_indices: Vec<u8>,
     }
@@ -974,17 +1288,17 @@ fn optimize_inner(
 
         if let Some(pend) = pending.take() {
             // Resolve the pending row by evaluating current row under both paths
-            // using zero-clone `feed_row_trial` and O(1) pointer `swap_snapshot`.
+            // using zero-clone `feed_row_trial_bits` and O(1) pointer `swap_snapshot`.
             // At entry: `predictor` holds the prev=opt branch and `saved_snap` holds prev=init.
 
             // 1. Evaluate current row under prev=opt path (0 copies!).
             let above_opt = &pend.packed_opt;
             let top_opt = select_top_k_filters(&packed_init, above_opt);
 
-            let mut best_on_opt: Option<(usize, u8)> = None;
+            let mut best_on_opt: Option<(u64, u8)> = None;
             for &f in &top_opt {
                 let n = apply_filter_bpp1_into(f, &packed_init, above_opt, &mut filtered_buf);
-                let s = predictor.feed_row_trial(&filtered_buf[..n]);
+                let s = predictor.feed_row_trial_bits(&filtered_buf[..n]);
                 if best_on_opt.is_none_or(|(bs, _)| s < bs) {
                     best_on_opt = Some((s, f));
                     best_opt_cur_indices.copy_from_slice(initial_row);
@@ -995,8 +1309,10 @@ fn optimize_inner(
                     width,
                     f,
                     &candidates,
+                    initial_row,
                     row_start,
                     above_opt,
+                    true,
                     bit_depth,
                     row_bytes,
                     &mut backptrs,
@@ -1006,7 +1322,7 @@ fn optimize_inner(
                 if packed_opt_buf != packed_init {
                     let n =
                         apply_filter_bpp1_into(f, &packed_opt_buf, above_opt, &mut filtered_buf);
-                    let s = predictor.feed_row_trial(&filtered_buf[..n]);
+                    let s = predictor.feed_row_trial_bits(&filtered_buf[..n]);
                     if best_on_opt.is_none_or(|(bs, _)| s < bs) {
                         best_on_opt = Some((s, f));
                         best_opt_cur_indices.copy_from_slice(&opt_row_buf);
@@ -1015,16 +1331,18 @@ fn optimize_inner(
                 }
             }
 
-            // 2. O(1) pointer swap: predictor -> prev=init, saved_snap -> prev=opt (0 copies!).
+            // 2. O(1) pointer swap: predictor -> prev=init, saved_snap -> prev=opt,
+            // and restore init's filtered scanline bytes in predictor's shared data tail.
             let snap = saved_snap.as_mut().unwrap();
             predictor.swap_snapshot(snap);
+            predictor.restore_tail_bytes(&pend.filtered_init);
             let above_init = &pend.packed_init;
             let top_init = select_top_k_filters(&packed_init, above_init);
 
-            let mut best_on_init: Option<(usize, u8)> = None;
+            let mut best_on_init: Option<(u64, u8)> = None;
             for &f in &top_init {
                 let n = apply_filter_bpp1_into(f, &packed_init, above_init, &mut filtered_buf);
-                let s = predictor.feed_row_trial(&filtered_buf[..n]);
+                let s = predictor.feed_row_trial_bits(&filtered_buf[..n]);
                 if best_on_init.is_none_or(|(bs, _)| s < bs) {
                     best_on_init = Some((s, f));
                     best_init_indices.copy_from_slice(initial_row);
@@ -1035,8 +1353,10 @@ fn optimize_inner(
                     width,
                     f,
                     &candidates,
+                    initial_row,
                     row_start,
                     above_init,
+                    true,
                     bit_depth,
                     row_bytes,
                     &mut backptrs,
@@ -1046,7 +1366,7 @@ fn optimize_inner(
                 if packed_opt_buf != packed_init {
                     let n =
                         apply_filter_bpp1_into(f, &packed_opt_buf, above_init, &mut filtered_buf);
-                    let s = predictor.feed_row_trial(&filtered_buf[..n]);
+                    let s = predictor.feed_row_trial_bits(&filtered_buf[..n]);
                     if best_on_init.is_none_or(|(bs, _)| s < bs) {
                         best_on_init = Some((s, f));
                         best_init_indices.copy_from_slice(&opt_row_buf);
@@ -1055,19 +1375,20 @@ fn optimize_inner(
                 }
             }
 
-            // Compare: (prev=init total, prev=opt total) to decide both rows
-            let total_init = pend.size_init + best_on_init.map_or(usize::MAX, |b| b.0);
-            let total_opt = pend.size_opt + best_on_opt.map_or(usize::MAX, |b| b.0);
+            // Compare true cumulative bits after BOTH rows (y-1 and y) without double-counting y-1.
+            let total_init = best_on_init.map_or(u64::MAX, |b| b.0);
+            let total_opt = best_on_opt.map_or(u64::MAX, |b| b.0);
 
             let prev_start = pend.pending_y * width;
             if total_opt < total_init {
-                // Swap back to prev=opt in O(1) (0 copies!).
+                // Swap back to prev=opt in O(1) and restore opt's filtered tail bytes.
                 predictor.swap_snapshot(snap);
+                predictor.restore_tail_bytes(&pend.filtered_opt);
                 optimized_indices[prev_start..prev_start + width]
                     .copy_from_slice(&pend.opt_indices);
                 committed_packed.copy_from_slice(&pend.packed_opt);
 
-                if let Some((size, cur_f)) = best_on_opt {
+                if let Some((_, cur_f)) = best_on_opt {
                     if best_opt_cur_indices.as_slice() != initial_row {
                         optimized_indices[row_start..row_start + width]
                             .copy_from_slice(&best_opt_cur_indices);
@@ -1078,15 +1399,14 @@ fn optimize_inner(
                         above_opt,
                         &mut filtered_buf,
                     );
-                    predictor.feed_row(&filtered_buf[..n]);
+                    predictor.feed_row_bits(&filtered_buf[..n]);
                     committed_packed.copy_from_slice(&best_opt_cur_packed);
-                    committed_size = size;
                 }
             } else {
                 // Predictor is ALREADY at prev=init (0 copies!).
                 committed_packed.copy_from_slice(&pend.packed_init);
 
-                if let Some((size, cur_f)) = best_on_init {
+                if let Some((_, cur_f)) = best_on_init {
                     if best_init_indices.as_slice() != initial_row {
                         optimized_indices[row_start..row_start + width]
                             .copy_from_slice(&best_init_indices);
@@ -1097,9 +1417,8 @@ fn optimize_inner(
                         above_init,
                         &mut filtered_buf,
                     );
-                    predictor.feed_row(&filtered_buf[..n]);
+                    predictor.feed_row_bits(&filtered_buf[..n]);
                     committed_packed.copy_from_slice(&best_init_packed);
-                    committed_size = size;
                 }
             }
             continue;
@@ -1112,26 +1431,28 @@ fn optimize_inner(
             &zero_row[..]
         };
 
-        // Top-K filter pre-selection
+        // Top-K filter selection
         let top_filters = select_top_k_filters(&packed_init, above);
 
-        let mut best_init: Option<(u8, usize)> = None;
-        let mut best_opt: Option<(u8, usize)> = None;
+        let mut best_init: Option<(u8, u64)> = None;
+        let mut best_opt: Option<(u8, u64)> = None;
 
         for &f in &top_filters {
             let n = apply_filter_bpp1_into(f, &packed_init, above, &mut filtered_buf);
-            let size_init = predictor.feed_row_trial(&filtered_buf[..n]);
+            let bits_init = predictor.feed_row_trial_bits(&filtered_buf[..n]);
 
-            if best_init.is_none_or(|(_, bs)| size_init < bs) {
-                best_init = Some((f, size_init));
+            if best_init.is_none_or(|(_, bs)| bits_init < bs) {
+                best_init = Some((f, bits_init));
             }
 
             dp_row_optimize_into(
                 width,
                 f,
                 &candidates,
+                initial_row,
                 row_start,
                 above,
+                y > 0,
                 bit_depth,
                 row_bytes,
                 &mut backptrs,
@@ -1141,71 +1462,68 @@ fn optimize_inner(
 
             if packed_opt_buf != packed_init {
                 let n = apply_filter_bpp1_into(f, &packed_opt_buf, above, &mut filtered_buf);
-                let size_opt = predictor.feed_row_trial(&filtered_buf[..n]);
+                let bits_opt = predictor.feed_row_trial_bits(&filtered_buf[..n]);
 
-                if best_opt.is_none_or(|(_, bs)| size_opt < bs) {
-                    best_opt = Some((f, size_opt));
+                if best_opt.is_none_or(|(_, bs)| bits_opt < bs) {
+                    best_opt = Some((f, bits_opt));
                     best_opt_indices.copy_from_slice(&opt_row_buf);
                     best_opt_packed.copy_from_slice(&packed_opt_buf);
                 }
             }
         }
 
-        let (bi_filter, bi_size) = best_init.unwrap();
+        let (bi_filter, bi_bits) = best_init.unwrap();
         let indices_differ = best_opt.is_some() && best_opt_packed != packed_init;
 
         if indices_differ {
-            let (bo_filter, bo_size) = best_opt.unwrap();
+            let (bo_filter, bo_bits) = best_opt.unwrap();
 
-            // Check if optimization looks promising (2+ bytes smaller)
-            if bo_size + 2 < bi_size {
-                // Defer decision to next row with ONE single memcpy (reusing
-                // `saved_snap`'s 256 KB Box allocation) + ONE O(1) swap:
-                // 1. Copy pre-row state into `saved_snap`
-                // 2. Feed `init` into `predictor`
-                // 3. Swap: `saved_snap` now holds `init`, `predictor` is back at pre-row
-                // 4. Feed `opt` into `predictor`
+            // Defer decision to next row whenever optimization saves >= 4 bits (0.5 byte)
+            if bo_bits + 4 < bi_bits {
                 match saved_snap.as_mut() {
                     Some(dst) => predictor.snapshot_into(dst),
                     None => saved_snap = Some(predictor.snapshot()),
                 }
 
                 let n = apply_filter_bpp1_into(bi_filter, &packed_init, above, &mut filtered_buf);
-                let size_init = predictor.feed_row(&filtered_buf[..n]);
+                let filtered_init = filtered_buf[..n].to_vec();
+                let bits_init = predictor.feed_row_bits(&filtered_init);
 
                 predictor.swap_snapshot(saved_snap.as_mut().unwrap());
 
                 let n =
                     apply_filter_bpp1_into(bo_filter, &best_opt_packed, above, &mut filtered_buf);
-                let size_opt = predictor.feed_row(&filtered_buf[..n]);
+                let filtered_opt = filtered_buf[..n].to_vec();
+                let bits_opt = predictor.feed_row_bits(&filtered_opt);
 
                 pending = Some(Pending {
                     packed_init: packed_init.clone(),
-                    size_init,
+                    filtered_init,
+                    bits_init,
                     packed_opt: best_opt_packed.clone(),
-                    size_opt,
+                    filtered_opt,
+                    bits_opt,
                     pending_y: y,
                     opt_indices: best_opt_indices.clone(),
                 });
-                continue; // Don't update committed yet
+                continue;
             }
         }
 
         // Commit best initial (predictor is already at pre-row state — zero restore!)
         let n = apply_filter_bpp1_into(bi_filter, &packed_init, above, &mut filtered_buf);
-        committed_size = predictor.feed_row(&filtered_buf[..n]);
+        predictor.feed_row_bits(&filtered_buf[..n]);
         committed_packed.copy_from_slice(&packed_init);
     }
 
     // Resolve any pending last row
     if let Some(pend) = pending {
         let prev_start = pend.pending_y * width;
-        if pend.size_opt < pend.size_init {
+        if pend.bits_opt < pend.bits_init {
             optimized_indices[prev_start..prev_start + width].copy_from_slice(&pend.opt_indices);
         }
     }
 
-    let _ = committed_size; // used for size tracking, final value unused
     Ok(optimized_indices)
 }
 
@@ -1422,6 +1740,202 @@ mod tests {
             polls > height,
             "expected at least {} stop polls (1 candidate-pass + {height} scanlines), got {polls}",
             height + 1
+        );
+    }
+
+    #[test]
+    fn filter_none_preserves_mid_palette_runs_instead_of_pulling_toward_zero() {
+        // Palette indices near 128: old Filter::None DP minimized sym_dist(idx),
+        // pulling every pixel toward 0 or 255. Fixed Filter::None DP must keep
+        // horizontal/vertical exact matches intact.
+        let width = 8usize;
+        let mut indices = vec![[0u8; MAX_CANDIDATES]; width];
+        let mut q_costs = vec![[0.0f32; MAX_CANDIDATES]; width];
+        let trans_costs = vec![0.05f32; width];
+        let counts = vec![2u8; width];
+        let above_row = [128u8; 8];
+        for x in 0..width {
+            // Candidate 0 is the exact match 128; candidate 1 is index 0 (smaller
+            // sym_dist) with tiny distortion cost.
+            indices[x][0] = 128;
+            indices[x][1] = 0;
+            q_costs[x][0] = 0.0;
+            q_costs[x][1] = 0.001;
+        }
+        let cands = Candidates {
+            indices,
+            q_costs,
+            trans_costs,
+            counts,
+        };
+        let mut backptrs = vec![[0u8; MAX_CANDIDATES]; width];
+        let mut out = vec![0u8; width];
+        dp_row_optimize_8bit_none(width, &cands, 0, &above_row, &mut backptrs, &mut out);
+        assert_eq!(
+            out, [128u8; 8],
+            "Filter::None DP must preserve exact 2D run"
+        );
+    }
+
+    #[test]
+    fn subbyte_joint_preserves_initial_non_boundary_pixels() {
+        // 4-bit depth (ppb=2): even x are non-boundary, odd x are boundary.
+        // Even when candidate slot 0 differs from initial_row[x] (e.g. from dithering),
+        // non-boundary pixels must preserve initial_row[x].
+        let width = 6usize;
+        let mut indices = vec![[0u8; MAX_CANDIDATES]; width];
+        let mut q_costs = vec![[0.0f32; MAX_CANDIDATES]; width];
+        let trans_costs = vec![0.03f32; width];
+        let counts = vec![2u8; width];
+        let initial_row = [5u8, 6, 7, 8, 9, 10];
+        for x in 0..width {
+            indices[x][0] = 1; // nearest != initial
+            indices[x][1] = initial_row[x];
+            q_costs[x][0] = 0.0;
+            q_costs[x][1] = 0.001;
+        }
+        let cands = Candidates {
+            indices,
+            q_costs,
+            trans_costs,
+            counts,
+        };
+        let mut out = vec![0u8; width];
+        dp_row_optimize_subbyte(
+            width,
+            0,
+            &cands,
+            &initial_row,
+            0,
+            &[0u8; 3],
+            false,
+            4,
+            3,
+            &mut out,
+        );
+        assert_eq!(out[0], initial_row[0]);
+        assert_eq!(out[2], initial_row[2]);
+        assert_eq!(out[4], initial_row[4]);
+    }
+
+    #[test]
+    fn rgba_binary_and_full_alpha_joint_preserves_transparency_and_opaqueness() {
+        let (width, height) = (16usize, 8usize);
+        let mut pixels = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let a = if x < 4 {
+                    0u8
+                } else if x < 8 {
+                    128u8
+                } else {
+                    255u8
+                };
+                pixels.push(crate::packed::Rgba8::new(
+                    (40 + x * 12) as u8,
+                    (60 + y * 20) as u8,
+                    180,
+                    a,
+                ));
+            }
+        }
+        let cfg = crate::QuantizeConfig::new(crate::OutputFormat::Png)
+            .with_optimize_for(crate::OptimizeFor::Size)
+            .with_effort(crate::Effort::Best)
+            .with_max_colors(32);
+        let res = crate::quantize_rgba(
+            &pixels
+                .iter()
+                .map(|p| rgb::RGBA {
+                    r: p.r,
+                    g: p.g,
+                    b: p.b,
+                    a: p.a,
+                })
+                .collect::<Vec<_>>(),
+            width,
+            height,
+            &cfg,
+        )
+        .unwrap();
+        let pal = res.palette_rgba();
+        for (i, p) in pixels.iter().enumerate() {
+            let entry = pal[res.indices()[i] as usize];
+            if p.a == 0 {
+                assert_eq!(entry[3], 0, "transparent pixel {i} turned opaque");
+            } else if p.a == 255 {
+                assert_eq!(entry[3], 255, "opaque pixel {i} turned translucent");
+            }
+        }
+
+        // Also test binary-alpha (only 0 and 255, no partial alpha in palette)
+        let bin_pixels: Vec<rgb::RGBA<u8>> = pixels
+            .iter()
+            .map(|p| rgb::RGBA {
+                r: p.r,
+                g: p.g,
+                b: p.b,
+                a: if p.a == 0 { 0 } else { 255 },
+            })
+            .collect();
+        let bin_res = crate::quantize_rgba(&bin_pixels, width, height, &cfg).unwrap();
+        let bin_pal = bin_res.palette_rgba();
+        for (i, p) in bin_pixels.iter().enumerate() {
+            let entry = bin_pal[bin_res.indices()[i] as usize];
+            if p.a == 0 {
+                assert_eq!(entry[3], 0, "binary transparent pixel {i} turned opaque");
+            } else {
+                assert_eq!(entry[3], 255, "binary opaque pixel {i} turned transparent");
+            }
+        }
+    }
+
+    #[test]
+    fn aq_masked_joint_preserves_smooth_weight_one_pixels() {
+        // With varying weights (not all 1.0), smooth pixels (w = 1.0) have zero
+        // transition budget and must keep their initial indices untouched.
+        let (width, height) = (8usize, 4usize);
+        let mut pixels = Vec::with_capacity(width * height);
+        let mut weights = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let v = (60 + x * 12 + y * 5) as u8;
+                pixels.push(crate::packed::Rgb8::new(v, v, v));
+                // Top half smooth (w=1.0), bottom half textured (w=0.2)
+                weights.push(if y < 2 { 1.0 } else { 0.2 });
+            }
+        }
+        let centroids: Vec<OKLab> = (0..16)
+            .map(|i| {
+                let v = (i * 17) as u8;
+                crate::oklab::srgb_to_oklab(v, v, v)
+            })
+            .collect();
+        let pal = Palette::from_centroids_sorted(
+            centroids,
+            false,
+            crate::palette::PaletteSortStrategy::Luminance,
+        );
+        let init: Vec<u8> = pixels
+            .iter()
+            .map(|p| pal.nearest(crate::oklab::srgb_to_oklab(p.r, p.g, p.b)))
+            .collect();
+        let out = optimize_rgb(
+            &pixels,
+            width,
+            height,
+            &weights,
+            &pal,
+            &init,
+            7,
+            0.035,
+            &enough::Unstoppable,
+        )
+        .unwrap();
+        assert_eq!(
+            &out[..width * 2],
+            &init[..width * 2],
+            "smooth w=1.0 pixels must not be distorted by AQ-masked joint pass"
         );
     }
 }
