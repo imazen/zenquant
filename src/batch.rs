@@ -7,14 +7,14 @@ use alloc::vec::Vec;
 use whereat::{ResultAtExt, at};
 
 use crate::config::{
-    AlphaMode, QuantizeTuning, check_pixel_cap, check_quality_floor, gentle_aq_weights,
-    macqueen_samples, resolve_config, validate_prev_indices, validate_quality_settings,
+    AlphaMode, ResolvedConfig, check_pixel_cap, check_quality_floor, gentle_aq_weights,
+    validate_prev_indices, validate_quality_settings,
 };
 use crate::error::{QuantizeError, Result, check_stop};
 use crate::view::Raster;
 use crate::{
-    CANCEL_STRIDE, OptimizeFor, Quality, QuantizeConfig, QuantizeResult, color_space, dither,
-    histogram, masking, median_cut, metric, oklab, palette, remap, simd,
+    CANCEL_STRIDE, QuantizeConfig, QuantizeResult, color_space, dither, histogram, masking,
+    median_cut, metric, oklab, palette, remap, simd,
 };
 
 pub(crate) fn build_palette_core(
@@ -27,7 +27,7 @@ pub(crate) fn build_palette_core(
         .at()
         .at_str("validate shared palette frames")?;
 
-    let tuning = QuantizeTuning::from_config(config);
+    let resolved = ResolvedConfig::from_config(config);
     let max_colors = config.max_colors as usize;
 
     // Fast path: all frames combined have ≤max_colors unique colors
@@ -37,7 +37,7 @@ pub(crate) fn build_palette_core(
         let mut pal = palette::Palette::from_centroids_sorted_in(
             centroids,
             false,
-            tuning.sort_strategy,
+            resolved.sort_strategy,
             transform.clone(),
         );
         pal.build_nn_cache();
@@ -48,14 +48,9 @@ pub(crate) fn build_palette_core(
         });
     }
 
-    let use_masking = matches!(config.quality, Quality::Balanced | Quality::Best);
-    let kmeans_iters: usize = match config.quality {
-        Quality::Best => 8,
-        Quality::Balanced => 2,
-        Quality::Fast => 0,
-    };
-    let quality_first =
-        config.optimize_for == OptimizeFor::Quality && config.target_ssim2.is_none();
+    let use_masking = resolved.use_masking;
+    let kmeans_iters = resolved.kmeans_iters;
+    let quality_first = resolved.quality_first;
 
     // Build merged histogram from all frames
     let mut merged_hist: Vec<(oklab::OKLab, f32)> = Vec::new();
@@ -104,12 +99,11 @@ pub(crate) fn build_palette_core(
         let mut centroids =
             median_cut::wu_quantize_with_stop(merged_hist, max_colors, true, stop).at()?;
         if kmeans_iters > 0 {
-            let samples = macqueen_samples(config, config.quality);
             centroids = median_cut::refine_macqueen_from_labs(
                 centroids,
                 &all_labs,
                 &all_weights,
-                samples,
+                resolved.macqueen_samples,
                 stop,
             )
             .at()?;
@@ -117,7 +111,7 @@ pub(crate) fn build_palette_core(
         palette::Palette::from_centroids_sorted_in(
             centroids,
             false,
-            tuning.sort_strategy,
+            resolved.sort_strategy,
             transform.clone(),
         )
     } else {
@@ -133,7 +127,7 @@ pub(crate) fn build_palette_core(
                 &all_labs,
                 &all_weights,
                 kmeans_iters,
-                config.kmeans_sample_cap,
+                resolved.kmeans_sample_cap,
                 transform,
                 stop,
             )
@@ -143,7 +137,7 @@ pub(crate) fn build_palette_core(
         palette::Palette::from_centroids_sorted_in(
             centroids,
             false,
-            tuning.sort_strategy,
+            resolved.sort_strategy,
             transform.clone(),
         )
     };
@@ -174,13 +168,13 @@ pub(crate) fn build_palette_rgba_core(
         .at()
         .at_str("validate shared palette frames")?;
 
-    let tuning = QuantizeTuning::from_config(config);
+    let resolved = ResolvedConfig::from_config(config);
     let max_colors = config.max_colors as usize;
 
     // Fast path: all frames combined have ≤max_colors unique colors
     let all_exact = detect_exact_palette_multi_rgba(frames, max_colors, stop).at()?;
     if let Some((exact_colors, has_transparent)) = all_exact {
-        if tuning.alpha_mode == AlphaMode::Full {
+        if resolved.alpha_mode == AlphaMode::Full {
             let rgb_colors: Vec<crate::packed::Rgb8> = exact_colors
                 .iter()
                 .map(|c| crate::packed::Rgb8::new(c.r, c.g, c.b))
@@ -194,7 +188,7 @@ pub(crate) fn build_palette_rgba_core(
             let mut pal = palette::Palette::from_centroids_alpha_in(
                 centroids,
                 has_transparent,
-                tuning.sort_strategy,
+                resolved.sort_strategy,
                 transform.clone(),
             );
             pal.build_nn_cache();
@@ -212,7 +206,7 @@ pub(crate) fn build_palette_rgba_core(
             let mut pal = palette::Palette::from_centroids_sorted_in(
                 centroids,
                 has_transparent,
-                tuning.sort_strategy,
+                resolved.sort_strategy,
                 transform.clone(),
             );
             pal.build_nn_cache();
@@ -224,14 +218,9 @@ pub(crate) fn build_palette_rgba_core(
         }
     }
 
-    let use_masking = matches!(config.quality, Quality::Balanced | Quality::Best);
-    let kmeans_iters: usize = match config.quality {
-        Quality::Best => 8,
-        Quality::Balanced => 2,
-        Quality::Fast => 0,
-    };
-    let quality_first =
-        config.optimize_for == OptimizeFor::Quality && config.target_ssim2.is_none();
+    let use_masking = resolved.use_masking;
+    let kmeans_iters = resolved.kmeans_iters;
+    let quality_first = resolved.quality_first;
 
     let mut all_pixels = Vec::with_capacity(total);
     let mut all_labs = Vec::with_capacity(total);
@@ -263,7 +252,7 @@ pub(crate) fn build_palette_rgba_core(
         append_samples(&mut all_weights, &weights, stop).at()?;
     }
 
-    let pal = if tuning.alpha_mode == AlphaMode::Full {
+    let pal = if resolved.alpha_mode == AlphaMode::Full {
         // Full alpha: 4D OKLabA histogram and median cut
         let (merged_hist, has_transparent) =
             histogram::build_histogram_alpha_from_labs(&all_pixels, &all_labs, &all_weights, stop)
@@ -273,13 +262,12 @@ pub(crate) fn build_palette_rgba_core(
 
         if kmeans_iters > 0 {
             if quality_first {
-                let samples = macqueen_samples(config, config.quality);
                 centroids = median_cut::refine_macqueen_alpha_from_labs(
                     centroids,
                     &all_pixels,
                     &all_labs,
                     &all_weights,
-                    samples,
+                    resolved.macqueen_samples,
                     stop,
                 )
                 .at()?;
@@ -290,7 +278,7 @@ pub(crate) fn build_palette_rgba_core(
                     &all_labs,
                     &all_weights,
                     kmeans_iters,
-                    config.kmeans_sample_cap,
+                    resolved.kmeans_sample_cap,
                     stop,
                 )
                 .at()?;
@@ -300,7 +288,7 @@ pub(crate) fn build_palette_rgba_core(
         let mut p = palette::Palette::from_centroids_alpha_in(
             centroids,
             has_transparent,
-            tuning.sort_strategy,
+            resolved.sort_strategy,
             transform.clone(),
         );
         p.build_nn_cache();
@@ -325,13 +313,12 @@ pub(crate) fn build_palette_rgba_core(
             let mut centroids =
                 median_cut::wu_quantize_with_stop(merged_hist, opaque_colors, true, stop).at()?;
             if kmeans_iters > 0 {
-                let samples = macqueen_samples(config, config.quality);
                 centroids = median_cut::refine_macqueen_rgba_from_labs(
                     centroids,
                     &all_pixels,
                     &all_labs,
                     &all_weights,
-                    samples,
+                    resolved.macqueen_samples,
                     stop,
                 )
                 .at()?;
@@ -339,7 +326,7 @@ pub(crate) fn build_palette_rgba_core(
             palette::Palette::from_centroids_sorted_in(
                 centroids,
                 has_transparent,
-                tuning.sort_strategy,
+                resolved.sort_strategy,
                 transform.clone(),
             )
         } else {
@@ -353,7 +340,7 @@ pub(crate) fn build_palette_rgba_core(
                     &all_labs,
                     &all_weights,
                     kmeans_iters,
-                    config.kmeans_sample_cap,
+                    resolved.kmeans_sample_cap,
                     transform,
                     stop,
                 )
@@ -363,7 +350,7 @@ pub(crate) fn build_palette_rgba_core(
             palette::Palette::from_centroids_sorted_in(
                 centroids,
                 has_transparent,
-                tuning.sort_strategy,
+                resolved.sort_strategy,
                 transform.clone(),
             )
         };
@@ -506,38 +493,24 @@ pub(crate) fn remap_rgb_impl(
         return Err(at!(QuantizeError::NoVisibleColors));
     }
 
-    let (effective_config, tuning, needs_metric, quality_first) = resolve_config(config);
-    let effective_quality = effective_config.quality;
-    let effective_run_priority = effective_config.run_priority;
+    let resolved = ResolvedConfig::from_config(config);
 
     let mut pal = source_palette.clone();
     if !pal.has_nn_cache() {
         pal.build_nn_cache();
     }
 
-    let use_masking = matches!(effective_quality, Quality::Balanced | Quality::Best);
-    let use_viterbi = matches!(effective_quality, Quality::Best);
-
-    let run_lambda = if use_masking {
-        config
-            .viterbi_lambda
-            .unwrap_or(match effective_run_priority {
-                remap::RunPriority::Quality => 0.0,
-                remap::RunPriority::Balanced => 0.01,
-                remap::RunPriority::Compression => 0.02,
-            })
-            * tuning.viterbi_lambda_scale
-    } else {
-        config.viterbi_lambda.unwrap_or(0.0)
-    };
+    let use_masking = resolved.use_masking;
+    let use_viterbi = resolved.use_viterbi;
+    let run_lambda = resolved.run_lambda;
 
     // Compute OKLab once — shared across masking, dither, viterbi
     let labs = simd::batch_oklab_with_transform_and_stop(pixels, pal.transform(), stop).at()?;
 
-    let need_weights = !(quality_first
-        && !needs_metric
+    let need_weights = !(resolved.quality_first
+        && !resolved.needs_metric
         && matches!(
-            effective_config.resolved_dither_mode(),
+            resolved.dither_mode,
             dither::DitherMode::FloydSteinberg | dither::DitherMode::FloydSteinbergIgn
         )
         && run_lambda == 0.0);
@@ -556,9 +529,9 @@ pub(crate) fn remap_rgb_impl(
         height,
         weights: &weights,
         palette: &pal,
-        mode: effective_config.resolved_dither_mode(),
-        run_priority: effective_run_priority,
-        dither_strength: tuning.dither_strength,
+        mode: resolved.dither_mode,
+        run_priority: resolved.run_priority,
+        dither_strength: resolved.dither_strength,
         prev_indices,
         precomputed_labs: Some(&labs),
     };
@@ -594,7 +567,7 @@ pub(crate) fn remap_rgb_impl(
     }
 
     // Compute MPE quality metric if requested
-    let mpe_result = if needs_metric {
+    let mpe_result = if resolved.needs_metric {
         #[cfg(feature = "color-spaces")]
         let non_srgb = !pal.transform().is_srgb();
         #[cfg(not(feature = "color-spaces"))]
@@ -705,38 +678,24 @@ pub(crate) fn remap_rgba_impl(
         }
     }
 
-    let (effective_config, tuning, needs_metric, quality_first) = resolve_config(config);
-    let effective_quality = effective_config.quality;
-    let effective_run_priority = effective_config.run_priority;
+    let resolved = ResolvedConfig::from_config(config);
 
     let mut pal = source_palette.clone();
     if !pal.has_nn_cache() {
         pal.build_nn_cache();
     }
 
-    let use_masking = matches!(effective_quality, Quality::Balanced | Quality::Best);
-    let use_viterbi = matches!(effective_quality, Quality::Best);
-
-    let run_lambda = if use_masking {
-        config
-            .viterbi_lambda
-            .unwrap_or(match effective_run_priority {
-                remap::RunPriority::Quality => 0.0,
-                remap::RunPriority::Balanced => 0.01,
-                remap::RunPriority::Compression => 0.02,
-            })
-            * tuning.viterbi_lambda_scale
-    } else {
-        config.viterbi_lambda.unwrap_or(0.0)
-    };
+    let use_masking = resolved.use_masking;
+    let use_viterbi = resolved.use_viterbi;
+    let run_lambda = resolved.run_lambda;
 
     // Compute OKLab once from RGB channels — shared across masking, dither, viterbi
     let labs = simd::batch_oklab_with_transform_and_stop(pixels, pal.transform(), stop).at()?;
 
-    let need_weights = !(quality_first
-        && !needs_metric
+    let need_weights = !(resolved.quality_first
+        && !resolved.needs_metric
         && matches!(
-            effective_config.resolved_dither_mode(),
+            resolved.dither_mode,
             dither::DitherMode::FloydSteinberg | dither::DitherMode::FloydSteinbergIgn
         )
         && run_lambda == 0.0);
@@ -759,9 +718,9 @@ pub(crate) fn remap_rgba_impl(
         height,
         weights: &weights,
         palette: &pal,
-        mode: effective_config.resolved_dither_mode(),
-        run_priority: effective_run_priority,
-        dither_strength: tuning.dither_strength,
+        mode: resolved.dither_mode,
+        run_priority: resolved.run_priority,
+        dither_strength: resolved.dither_strength,
         prev_indices,
         precomputed_labs: Some(&labs),
     };
@@ -802,7 +761,7 @@ pub(crate) fn remap_rgba_impl(
     }
 
     // Compute MPE quality metric if requested
-    let mpe_result = if needs_metric {
+    let mpe_result = if resolved.needs_metric {
         Some(
             metric::compute_mpe_rgba_with_transform_and_stop(
                 pixels,

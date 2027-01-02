@@ -4,7 +4,7 @@
 //! on an x86-64-v3 host. See `docs/DISPATCH_REPORT.md` for the observed divergence.
 
 use archmage::{SimdToken, X64V3Token};
-use zenquant::{ImgRef, OutputFormat, Quality, QuantizeConfig, RGBA, build_palette_rgba};
+use zenquant::{Effort, ImgRef, OutputFormat, QuantizeConfig, RGBA, build_palette_rgba};
 
 fn main() {
     assert!(
@@ -26,7 +26,7 @@ fn main() {
         .collect();
     let frame = ImgRef::new(&pixels, width, height);
     let config = QuantizeConfig::new(OutputFormat::Gif)
-        .with_quality(Quality::Best)
+        .with_effort(Effort::Best)
         ._with_no_dither();
     let build_and_remap = || {
         build_palette_rgba(&[frame], &config)

@@ -9,7 +9,7 @@
 //! Defaults to CID22-512/training corpus.
 //!
 //! The 5 tiers:
-//!   0: Best quality, RunPriority::Quality, dither 1.0× — max quality
+//!   0: Best quality, RunPriority:: Effort, dither 1.0× — max quality
 //!   1: Best quality, RunPriority::Balanced, dither 1.0× — default
 //!   2: Best quality, RunPriority::Compression, dither 1.0× — aggressive runs
 //!   3: Balanced quality, RunPriority::Compression, dither 0.8× — faster
@@ -19,11 +19,11 @@ use rgb::RGB8;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use zenquant::{OutputFormat, Quality, QuantizeConfig};
+use zenquant::{Effort, OutputFormat, QuantizeConfig};
 
 struct TierConfig {
     name: &'static str,
-    quality: Quality,
+    quality: Effort,
     run_priority: &'static str,
     dither_mult: f32,
 }
@@ -31,31 +31,31 @@ struct TierConfig {
 const TIERS: [TierConfig; 5] = [
     TierConfig {
         name: "tier0_max_quality",
-        quality: Quality::Best,
+        quality: Effort::Best,
         run_priority: "quality",
         dither_mult: 1.0,
     },
     TierConfig {
         name: "tier1_default",
-        quality: Quality::Best,
+        quality: Effort::Best,
         run_priority: "balanced",
         dither_mult: 1.0,
     },
     TierConfig {
         name: "tier2_aggressive_runs",
-        quality: Quality::Best,
+        quality: Effort::Best,
         run_priority: "compression",
         dither_mult: 1.0,
     },
     TierConfig {
         name: "tier3_balanced_compress",
-        quality: Quality::Balanced,
+        quality: Effort::Balanced,
         run_priority: "compression",
         dither_mult: 0.8,
     },
     TierConfig {
         name: "tier4_max_compress",
-        quality: Quality::Fast,
+        quality: Effort::Fast,
         run_priority: "compression",
         dither_mult: 0.6,
     },
@@ -64,7 +64,7 @@ const TIERS: [TierConfig; 5] = [
 fn build_config(tier: &TierConfig) -> QuantizeConfig {
     let mut config = QuantizeConfig::new(OutputFormat::Png)
         .with_max_colors(256)
-        .with_quality(tier.quality)
+        .with_effort(tier.quality)
         .with_compute_quality_metric(true);
 
     config = match tier.run_priority {

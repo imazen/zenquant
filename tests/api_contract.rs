@@ -231,7 +231,7 @@ fn rgb_remap_quality_measurement_cancels_cooperatively() {
         })
         .collect();
     let base_config = QuantizeConfig::new(OutputFormat::Png)
-        .with_quality(Quality::Fast)
+        .with_effort(Effort::Fast)
         .with_max_colors(16)
         ._with_no_dither();
     let shared = quantize(&pixels, width, height, &base_config).unwrap();
@@ -289,6 +289,7 @@ fn joint_rgba_quality_reports_the_final_indices_and_enforces_the_floor() {
     let pixels: Vec<_> = (0..1024)
         .map(|i| RGBA::new((i * 17) as u8, (i * 53) as u8, (i * 101) as u8, 255))
         .collect();
+    #[allow(deprecated)]
     let config = QuantizeConfig::new(OutputFormat::PngJoint)
         .with_max_colors(8)
         ._with_joint_tolerance(0.5)
@@ -360,9 +361,9 @@ fn optimize_for_quality_resolves_dispatch_and_works_across_formats_and_entry_poi
         OutputFormat::Gif,
         OutputFormat::WebpLossless,
     ] {
-        for q in [Quality::Fast, Quality::Balanced, Quality::Best] {
+        for e in [Effort::Fast, Effort::Balanced, Effort::Best] {
             let cfg = QuantizeConfig::new(fmt)
-                .with_quality(q)
+                .with_effort(e)
                 .with_optimize_for(OptimizeFor::Quality)
                 .with_max_colors(32)
                 .with_compute_quality_metric(true);
@@ -370,7 +371,7 @@ fn optimize_for_quality_resolves_dispatch_and_works_across_formats_and_entry_poi
             let (res, disp) =
                 quantize_with_dispatch(&rgb, w, h, &cfg, &enough::Unstoppable).unwrap();
             assert_eq!(disp.optimize_for, OptimizeFor::Quality);
-            assert_eq!(disp.dither, "FloydSteinberg");
+            assert_eq!(disp.dither, "FloydSteinbergIgn");
             assert_eq!(disp.dither_strength, 0.75);
             assert_eq!(disp.run_priority, "Quality");
             assert_eq!(disp.run_lambda, 0.0);
@@ -381,7 +382,7 @@ fn optimize_for_quality_resolves_dispatch_and_works_across_formats_and_entry_poi
             let (res_rgba, disp_rgba) =
                 quantize_rgba_with_dispatch(&rgba_full, w, h, &cfg, &enough::Unstoppable).unwrap();
             assert_eq!(disp_rgba.optimize_for, OptimizeFor::Quality);
-            assert_eq!(disp_rgba.dither, "FloydSteinberg");
+            assert_eq!(disp_rgba.dither, "FloydSteinbergIgn");
             assert_eq!(disp_rgba.dither_strength, 0.75);
             assert!(res_rgba.palette_rgba().len() <= 32);
             let t_idx = res_rgba.transparent_index().expect("transparent entry");
@@ -426,13 +427,14 @@ fn optimize_for_quality_resolves_dispatch_and_works_across_formats_and_entry_poi
     assert_eq!(disp.dither, "None");
 
     #[cfg(feature = "joint")]
+    #[allow(deprecated)]
     {
         let min_size_override = QuantizeConfig::new(OutputFormat::PngMinSize)
             .with_optimize_for(OptimizeFor::Quality)
             .with_max_colors(32);
         let (_, disp) =
             quantize_with_dispatch(&rgb, w, h, &min_size_override, &enough::Unstoppable).unwrap();
-        assert_eq!(disp.dither, "FloydSteinberg");
+        assert_eq!(disp.dither, "FloydSteinbergIgn");
         assert_eq!(disp.dither_strength, 0.75);
     }
 
@@ -507,11 +509,17 @@ fn dither_override_resolves_dispatch_and_works_across_paths() {
         (Dither::BlueNoise, "BlueNoise"),
         (Dither::FloydSteinberg, "FloydSteinberg"),
         (Dither::FloydSteinbergIgn, "FloydSteinbergIgn"),
+        (Dither::Ordered, "OrderedAdaptive"),
+        (Dither::OrderedFast, "OrderedFast"),
     ] {
-        for opt in [OptimizeFor::Balanced, OptimizeFor::Quality] {
-            for q in [Quality::Fast, Quality::Balanced] {
+        for opt in [
+            OptimizeFor::Balanced,
+            OptimizeFor::Quality,
+            OptimizeFor::Size,
+        ] {
+            for e in [Effort::Fast, Effort::Balanced] {
                 let cfg = QuantizeConfig::new(OutputFormat::Png)
-                    .with_quality(q)
+                    .with_effort(e)
                     .with_optimize_for(opt)
                     .with_max_colors(24)
                     .with_dither(dither)
@@ -554,7 +562,189 @@ fn dither_override_resolves_dispatch_and_works_across_paths() {
         assert_eq!(t1, t2);
     }
 
+    // Effort::Fast/Balanced/Best and deprecated Quality alias produce identical results.
+    #[allow(deprecated)]
+    for (e, q) in [
+        (Effort::Fast, Quality::Fast),
+        (Effort::Balanced, Quality::Balanced),
+        (Effort::Best, Quality::Best),
+    ] {
+        let ce = QuantizeConfig::new(OutputFormat::Png)
+            .with_effort(e)
+            .with_max_colors(16);
+        let cq = QuantizeConfig::new(OutputFormat::Png)
+            .with_quality(q)
+            .with_max_colors(16);
+        let (re, de) = quantize_with_dispatch(&rgb, w, h, &ce, &enough::Unstoppable).unwrap();
+        let (rq, dq) = quantize_with_dispatch(&rgb, w, h, &cq, &enough::Unstoppable).unwrap();
+        assert_eq!(de.effort, e);
+        assert_eq!(dq.effort, e);
+        assert_eq!(re.indices(), rq.indices());
+    }
+
+    // OptimizeFor::Size works across Gif, Png, WebpLossless; with_joint overrides Png joint.
+    for fmt in [
+        OutputFormat::Gif,
+        OutputFormat::Png,
+        OutputFormat::WebpLossless,
+    ] {
+        let cfg = QuantizeConfig::new(fmt)
+            .with_optimize_for(OptimizeFor::Size)
+            .with_max_colors(24);
+        let (res, disp) = quantize_with_dispatch(&rgb, w, h, &cfg, &enough::Unstoppable).unwrap();
+        assert_eq!(disp.optimize_for, OptimizeFor::Size);
+        assert_eq!(disp.dither, "Adaptive");
+        assert_eq!(disp.run_priority, "Compression");
+        assert_eq!(
+            disp.joint_used,
+            cfg!(feature = "joint") && fmt == OutputFormat::Png
+        );
+        if disp.joint_used {
+            assert_eq!(disp.run_refinement, None);
+        } else {
+            assert_eq!(disp.run_refinement, Some("viterbi"));
+            assert!(disp.run_lambda > 0.0);
+        }
+        assert_eq!(res.indices().len(), w * h);
+
+        // Effort::Fast + OptimizeFor::Size runs fast run-extend (and skips heavy joint by default).
+        let fast_cfg = cfg.clone().with_effort(Effort::Fast);
+        let (_, fast_disp) =
+            quantize_with_dispatch(&rgb, w, h, &fast_cfg, &enough::Unstoppable).unwrap();
+        assert_eq!(fast_disp.run_refinement, Some("run-extend"));
+        assert!(fast_disp.run_lambda > 0.0);
+        assert!(!fast_disp.joint_used);
+    }
+
+    // H4: target_ssim2 overrides OptimizeFor and reports Balanced honestly.
+    let target_size = QuantizeConfig::new(OutputFormat::Png)
+        .with_optimize_for(OptimizeFor::Size)
+        .with_target_ssim2(70.0)
+        .with_max_colors(24);
+    let (_, disp_target) =
+        quantize_with_dispatch(&rgb, w, h, &target_size, &enough::Unstoppable).unwrap();
+    assert_eq!(disp_target.optimize_for, OptimizeFor::Balanced);
+    assert!(disp_target.target_tier.is_some());
+
+    // M4: Ordered and OrderedFast default to strength 1.0 and report accurately.
+    for dither in [Dither::Ordered, Dither::OrderedFast] {
+        let cfg = QuantizeConfig::new(OutputFormat::Png)
+            .with_optimize_for(OptimizeFor::Size)
+            .with_dither(dither)
+            .with_max_colors(24);
+        let (_, disp) = quantize_with_dispatch(&rgb, w, h, &cfg, &enough::Unstoppable).unwrap();
+        assert_eq!(disp.dither_strength, 1.0);
+    }
+
+    // M9: Behavioral check — OptimizeFor::Size produces strictly smaller encoded
+    // PNG and GIF bytes than OptimizeFor::Balanced on a real gradient+texture image.
+    {
+        let (bw, bh) = (128usize, 128usize);
+        let mut img = Vec::with_capacity(bw * bh);
+        let mut s = 0xCAFE_BABEu32;
+        for y in 0..bh {
+            for x in 0..bw {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = ((s >> 28) as i32) - 8;
+                let r = ((x * 2) as i32 + n).clamp(0, 255) as u8;
+                let g = ((y * 2) as i32 - n).clamp(0, 255) as u8;
+                let b = (((x + y) % 256) as i32 + n / 2).clamp(0, 255) as u8;
+                img.push(RGB::new(r, g, b));
+            }
+        }
+        let enc_png = |res: &zenquant::QuantizeResult| -> usize {
+            let mut buf = Vec::new();
+            let mut enc = png::Encoder::new(&mut buf, bw as u32, bh as u32);
+            enc.set_color(png::ColorType::Indexed);
+            enc.set_depth(png::BitDepth::Eight);
+            let flat: Vec<u8> = res
+                .palette()
+                .iter()
+                .flat_map(|c| c.iter().copied())
+                .collect();
+            enc.set_palette(flat);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(res.indices()).unwrap();
+            drop(w);
+            buf.len()
+        };
+        let enc_gif = |res: &zenquant::QuantizeResult| -> usize {
+            let mut buf = Vec::new();
+            let flat: Vec<u8> = res
+                .palette()
+                .iter()
+                .flat_map(|c| c.iter().copied())
+                .collect();
+            let mut enc = gif::Encoder::new(&mut buf, bw as u16, bh as u16, &flat).unwrap();
+            let frame =
+                gif::Frame::from_indexed_pixels(bw as u16, bh as u16, res.indices().to_vec(), None);
+            enc.write_frame(&frame).unwrap();
+            drop(enc);
+            buf.len()
+        };
+
+        for effort in [Effort::Fast, Effort::Best] {
+            let bal_png = quantize(
+                &img,
+                bw,
+                bh,
+                &QuantizeConfig::new(OutputFormat::Png)
+                    .with_effort(effort)
+                    .with_optimize_for(OptimizeFor::Balanced),
+            )
+            .unwrap();
+            let size_png = quantize(
+                &img,
+                bw,
+                bh,
+                &QuantizeConfig::new(OutputFormat::Png)
+                    .with_effort(effort)
+                    .with_optimize_for(OptimizeFor::Size),
+            )
+            .unwrap();
+            assert!(
+                enc_png(&size_png) < enc_png(&bal_png),
+                "PNG Size must be smaller than Balanced at {effort:?}: size={} bal={}",
+                enc_png(&size_png),
+                enc_png(&bal_png)
+            );
+
+            let bal_gif = quantize(
+                &img,
+                bw,
+                bh,
+                &QuantizeConfig::new(OutputFormat::Gif)
+                    .with_effort(effort)
+                    .with_optimize_for(OptimizeFor::Balanced),
+            )
+            .unwrap();
+            let size_gif = quantize(
+                &img,
+                bw,
+                bh,
+                &QuantizeConfig::new(OutputFormat::Gif)
+                    .with_effort(effort)
+                    .with_optimize_for(OptimizeFor::Size),
+            )
+            .unwrap();
+            assert!(
+                enc_gif(&size_gif) < enc_gif(&bal_gif),
+                "GIF Size must be smaller than Balanced at {effort:?}: size={} bal={}",
+                enc_gif(&size_gif),
+                enc_gif(&bal_gif)
+            );
+        }
+    }
+    let png_no_joint = QuantizeConfig::new(OutputFormat::Png)
+        .with_optimize_for(OptimizeFor::Size)
+        .with_joint(false)
+        .with_max_colors(24);
+    let (_, disp_no_joint) =
+        quantize_with_dispatch(&rgb, w, h, &png_no_joint, &enough::Unstoppable).unwrap();
+    assert!(!disp_no_joint.joint_used);
+
     #[cfg(feature = "joint")]
+    #[allow(deprecated)]
     {
         for (dither, expected_name) in [
             (Dither::OrderedIgn, "OrderedIgn"),
@@ -575,5 +765,57 @@ fn dither_override_resolves_dispatch_and_works_across_paths() {
         let (_, disp) =
             quantize_with_dispatch(&rgb, w, h, &reset_min_size, &enough::Unstoppable).unwrap();
         assert_eq!(disp.dither, "BlueNoise");
+
+        // J1: Effort::Fast with joint (PngJoint/Fast and Size/Fast + with_joint(true))
+        // computes AQ masking weights so smooth gradients are not damaged.
+        let (gw, gh) = (96usize, 96usize);
+        let mut grad = Vec::with_capacity(gw * gh);
+        for y in 0..gh {
+            for x in 0..gw {
+                grad.push(rgb::RGB::new(
+                    ((x * 255) / (gw - 1)) as u8,
+                    ((y * 255) / (gh - 1)) as u8,
+                    (((x + y) * 127) / (gw + gh - 2)) as u8,
+                ));
+            }
+        }
+        for fast_joint_cfg in [
+            QuantizeConfig::new(OutputFormat::PngJoint)
+                .with_effort(Effort::Fast)
+                .with_compute_quality_metric(true),
+            QuantizeConfig::new(OutputFormat::Png)
+                .with_effort(Effort::Fast)
+                .with_optimize_for(OptimizeFor::Size)
+                .with_joint(true)
+                .with_compute_quality_metric(true),
+        ] {
+            let (res, disp) =
+                quantize_with_dispatch(&grad, gw, gh, &fast_joint_cfg, &enough::Unstoppable)
+                    .unwrap();
+            let base = quantize(&grad, gw, gh, &fast_joint_cfg.clone().with_joint(false)).unwrap();
+            assert!(disp.joint_used);
+            assert!(
+                disp.masking,
+                "joint at Effort::Fast must compute AQ masking"
+            );
+            let ss2 = res.ssimulacra2_estimate().unwrap();
+            let base_ss2 = base.ssimulacra2_estimate().unwrap();
+            assert!(
+                ss2 >= base_ss2 - 2.0,
+                "joint at Effort::Fast damaged smooth gradient: joint={ss2:.2} vs base={base_ss2:.2}"
+            );
+        }
+
+        // J3: Sub-byte (<=16 colors) PNG Size/Best keeps 1D Viterbi before joint,
+        // while 8-bit (>16 colors) skips redundant 1D Viterbi and reports joint_lambda.
+        let subbyte_cfg = QuantizeConfig::new(OutputFormat::Png)
+            .with_effort(Effort::Best)
+            .with_optimize_for(OptimizeFor::Size)
+            .with_max_colors(16);
+        let (_, subbyte_disp) =
+            quantize_with_dispatch(&grad, gw, gh, &subbyte_cfg, &enough::Unstoppable).unwrap();
+        assert!(subbyte_disp.joint_used);
+        assert_eq!(subbyte_disp.run_refinement, Some("viterbi"));
+        assert!((subbyte_disp.joint_tolerance.unwrap() - 0.035).abs() < 1e-6);
     }
 }

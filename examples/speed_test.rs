@@ -4,7 +4,7 @@
 //!   cargo run --example speed_test --release -- [image_dir] [max_images]
 
 use butteraugli::ButteraugliParams;
-use fast_ssim2::{PixelSlice, compute_ssimulacra2};
+use fast_ssim2::{PixelFormat, PixelView, compute_ssimulacra2};
 use flate2::Compression;
 use flate2::write::DeflateEncoder;
 use imgref::ImgVec;
@@ -13,7 +13,7 @@ use std::io::Write;
 use std::time::Instant;
 use zensim::{Zensim, ZensimProfile};
 
-use zenquant::{OptimizeFor, OutputFormat, Quality, QuantizeConfig};
+use zenquant::{Effort, OptimizeFor, OutputFormat, QuantizeConfig};
 
 fn codec_corpus_dir() -> std::path::PathBuf {
     let dir = std::path::PathBuf::from(
@@ -82,13 +82,13 @@ fn main() {
         (
             "zq fast",
             QuantizeConfig::new(OutputFormat::Png)
-                .with_quality(Quality::Fast)
+                .with_effort(Effort::Fast)
                 .with_compute_quality_metric(true),
         ),
         (
             "zq balanced",
             QuantizeConfig::new(OutputFormat::Png)
-                .with_quality(Quality::Balanced)
+                .with_effort(Effort::Balanced)
                 .with_compute_quality_metric(true),
         ),
         (
@@ -104,7 +104,7 @@ fn main() {
         (
             "zq quality fast",
             QuantizeConfig::new(OutputFormat::Png)
-                .with_quality(Quality::Fast)
+                .with_effort(Effort::Fast)
                 .with_optimize_for(OptimizeFor::Quality)
                 .with_compute_quality_metric(true),
         ),
@@ -167,10 +167,20 @@ fn main() {
             .map(|r| r.score)
             .unwrap_or(f64::NAN);
 
-            let reference =
-                PixelSlice::from(imgref::ImgRef::new(&ref_rgb[..], *width, *height)).erase();
-            let distorted =
-                PixelSlice::from(imgref::ImgRef::new(&test_rgb[..], *width, *height)).erase();
+            let reference = PixelView::from_bytes(
+                bytemuck::cast_slice(&ref_rgb[..]),
+                *width as u32,
+                *height as u32,
+                PixelFormat::RGB8_SRGB,
+            )
+            .unwrap();
+            let distorted = PixelView::from_bytes(
+                bytemuck::cast_slice(&test_rgb[..]),
+                *width as u32,
+                *height as u32,
+                PixelFormat::RGB8_SRGB,
+            )
+            .unwrap();
             let ss2 = compute_ssimulacra2(&reference, &distorted).unwrap_or(f64::NAN);
 
             // Zensim
@@ -275,10 +285,20 @@ fn main() {
             .map(|r| r.score)
             .unwrap_or(f64::NAN);
 
-            let reference =
-                PixelSlice::from(imgref::ImgRef::new(&ref_rgb[..], *width, *height)).erase();
-            let distorted =
-                PixelSlice::from(imgref::ImgRef::new(&test_rgb[..], *width, *height)).erase();
+            let reference = PixelView::from_bytes(
+                bytemuck::cast_slice(&ref_rgb[..]),
+                *width as u32,
+                *height as u32,
+                PixelFormat::RGB8_SRGB,
+            )
+            .unwrap();
+            let distorted = PixelView::from_bytes(
+                bytemuck::cast_slice(&test_rgb[..]),
+                *width as u32,
+                *height as u32,
+                PixelFormat::RGB8_SRGB,
+            )
+            .unwrap();
             let ss2 = compute_ssimulacra2(&reference, &distorted).unwrap_or(f64::NAN);
 
             let ref_zsim = ImgVec::new(ref_rgb.clone(), *width, *height);

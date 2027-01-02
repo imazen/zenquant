@@ -5,7 +5,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use whereat::ResultAtExt;
 
-use super::dither_map::{compute_dither_map, compute_dither_map_row};
+use super::adaptive_ordered::{apply_ordered_run_bias_3ch, apply_ordered_run_bias_rgba_alpha};
+use super::dither_map::compute_dither_map_row;
 use super::{DitherParams, RowPoll};
 use crate::blue_noise;
 use crate::metric::MpeAccumulator;
@@ -24,9 +25,73 @@ pub(super) fn dither_image_ordered_noise<
 >(
     pixels: &[P],
     params: &DitherParams<'_>,
-    mut mpe_acc: Option<&mut MpeAccumulator>,
+    mpe_acc: Option<&mut MpeAccumulator>,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
+    let owned_labs;
+    let labs = if let Some(labs) = params.precomputed_labs {
+        labs
+    } else {
+        owned_labs = crate::simd::batch_oklab_with_transform_and_stop(
+            pixels,
+            params.palette.transform(),
+            stop,
+        )
+        .at()?;
+        &owned_labs
+    };
+    let mut indices = vec![0u8; pixels.len()];
+
+    archmage::attuned!(
+        dither_image_ordered_noise_rows_tier(
+            pixels,
+            labs,
+            &mut indices,
+            params,
+            USE_IGN,
+            mpe_acc,
+            stop
+        ),
+        [_v3, _neon, _wasm128, _scalar]
+    )?;
+
+    Ok(indices)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[archmage::attune(_*_t)]
+fn dither_image_ordered_noise_rows_tier<P: Pixel3ch + crate::simd::SrgbPixel>(
+    token: Token,
+    pixels: &[P],
+    labs: &[OKLab],
+    indices: &mut [u8],
+    params: &DitherParams<'_>,
+    use_ign: bool,
+    mpe_acc: Option<&mut MpeAccumulator>,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
+    if use_ign {
+        ordered_noise_3ch_rows::<_, P, true>(token, pixels, labs, indices, params, mpe_acc, stop)
+    } else {
+        ordered_noise_3ch_rows::<_, P, false>(token, pixels, labs, indices, params, mpe_acc, stop)
+    }
+}
+
+#[allow(clippy::too_many_arguments, unused_mut)]
+#[inline(always)]
+fn ordered_noise_3ch_rows<
+    T: magetypes::simd::backends::F32x8Convert,
+    P: Pixel3ch,
+    const USE_IGN: bool,
+>(
+    token: T,
+    pixels: &[P],
+    labs: &[OKLab],
+    indices: &mut [u8],
+    params: &DitherParams<'_>,
+    mut mpe_acc: Option<&mut MpeAccumulator>,
+    stop: &dyn enough::Stop,
+) -> crate::Result<()> {
     let DitherParams {
         width,
         height,
@@ -34,28 +99,17 @@ pub(super) fn dither_image_ordered_noise<
         palette,
         run_priority,
         dither_strength,
-        precomputed_labs,
         ..
     } = *params;
-    let transparent_index = if P::HAS_BINARY_ALPHA {
-        palette.transparent_index()
-    } else {
-        None
-    };
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    let transparent_index = palette.transparent_index();
     let transparent_idx = transparent_index.unwrap_or(0);
+    let entries = palette.entries_oklab();
+    let has_cache = palette.has_nn_cache();
     let run_bias = run_priority.bias();
-
-    let owned_labs;
-    let labs = if let Some(labs) = precomputed_labs {
-        labs
-    } else {
-        owned_labs =
-            crate::simd::batch_oklab_with_transform_and_stop(pixels, palette.transform(), stop)
-                .at()?;
-        &owned_labs
-    };
-    let dither_map = compute_dither_map(labs, width, height, stop).at()?;
-    let mut indices = vec![0u8; pixels.len()];
+    let mut dither_map_row = vec![1.0f32; width];
 
     // Noise scales: L has wider perceptual range than a,b
     let noise_l = dither_strength * 0.15;
@@ -64,12 +118,14 @@ pub(super) fn dither_image_ordered_noise<
     let mut poll = RowPoll::new(width, stop);
     for y in 0..height {
         poll.check(y, stop)?;
+        compute_dither_map_row(token, labs, width, height, y, &mut dither_map_row);
+        let row_start = y * width;
         let mut prev_index: Option<u8> = None;
         let mut ign = blue_noise::IgnRow::new(y, width, true);
 
-        for x in 0..width {
+        for (x, &dither_w) in dither_map_row.iter().enumerate().take(width) {
             RowPoll::check_step(x, stop)?;
-            let idx = y * width + x;
+            let idx = row_start + x;
             let p = pixels[idx];
 
             if p.is_transparent() {
@@ -87,7 +143,7 @@ pub(super) fn dither_image_ordered_noise<
                 blue_noise::threshold(x, y)
             };
             let orig_lab = labs[idx];
-            let t = raw_t * dither_map[idx];
+            let t = raw_t * dither_w;
 
             let noisy = OKLab::new(
                 (orig_lab.l + t * noise_l).clamp(-0.05, 1.05),
@@ -95,43 +151,35 @@ pub(super) fn dither_image_ordered_noise<
                 (orig_lab.b + t * noise_ab).clamp(-0.55, 0.55),
             );
 
-            let (r, g, b) = p.rgb();
-            let seed = palette.nearest_cached(r, g, b);
-            let seed2 = palette.nearest_cached_oklab(noisy);
-            let best = palette.nearest_seeded_2(noisy, seed, seed2);
-
-            let chosen = if run_bias > 0.0 {
-                if let Some(prev) = prev_index
-                    && (!P::HAS_BINARY_ALPHA || Some(prev) != transparent_index)
-                {
-                    let best_lab = palette.entries_oklab()[best as usize];
-                    let prev_dist = noisy.distance_sq(palette.entries_oklab()[prev as usize]);
-                    let best_dist = noisy.distance_sq(best_lab);
-                    let w = weights[idx];
-                    let threshold = run_bias * best_dist * 2.0 * (1.1 - w);
-                    if prev_dist < best_dist + threshold {
-                        prev
-                    } else {
-                        best
-                    }
-                } else {
-                    best
-                }
+            let best = if has_cache {
+                let (r, g, b) = p.rgb();
+                let seed = palette.nearest_cached(r, g, b);
+                crate::simd::nearest_seeded_oklab_fallback_simd(token, palette, noisy, seed).0
             } else {
-                best
+                crate::simd::palette_nearest_with_token(token, palette.simd_layout(), noisy)
             };
+
+            let chosen = apply_ordered_run_bias_3ch(
+                noisy,
+                best,
+                prev_index,
+                transparent_index,
+                entries,
+                run_bias,
+                weights[idx],
+            );
 
             indices[idx] = chosen;
             prev_index = Some(chosen);
 
             if let Some(acc) = mpe_acc.as_deref_mut() {
-                let chosen_lab = palette.entries_oklab()[chosen as usize];
+                let chosen_lab = entries[chosen as usize];
                 acc.accumulate_xy(x, y, orig_lab, chosen_lab, weights[idx]);
             }
         }
     }
 
-    Ok(indices)
+    Ok(())
 }
 
 /// Blue noise (`USE_IGN = false`) or IGN (`USE_IGN = true`) ordered dithering
@@ -267,34 +315,17 @@ fn ordered_rgba_alpha_rows<T: magetypes::simd::backends::F32x8Convert, const USE
                 require_opaque,
             );
 
-            let chosen = if run_bias > 0.0 {
-                if let Some(prev) = prev_index
-                    && Some(prev) != transparent_index
-                {
-                    let pa_u8 = entries_rgba[prev as usize][3];
-                    if pa_u8 > 0 && (!require_opaque || pa_u8 == 255) {
-                        let noisy_laba = noisy.with_alpha(noisy_alpha);
-                        let best_a = entries_rgba[best as usize][3] as f32 / 255.0;
-                        let prev_dist = noisy_laba
-                            .distance_sq(entries[prev as usize].with_alpha(pa_u8 as f32 / 255.0));
-                        let best_dist =
-                            noisy_laba.distance_sq(entries[best as usize].with_alpha(best_a));
-                        let w = weights[idx];
-                        let threshold = run_bias * best_dist * 2.0 * (1.1 - w);
-                        if prev_dist < best_dist + threshold {
-                            prev
-                        } else {
-                            best
-                        }
-                    } else {
-                        best
-                    }
-                } else {
-                    best
-                }
-            } else {
-                best
-            };
+            let chosen = apply_ordered_run_bias_rgba_alpha(
+                noisy.with_alpha(noisy_alpha),
+                require_opaque,
+                best,
+                prev_index,
+                transparent_index,
+                entries,
+                entries_rgba,
+                run_bias,
+                weights[idx],
+            );
 
             indices[idx] = chosen;
             prev_index = Some(chosen);

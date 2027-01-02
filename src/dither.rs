@@ -87,9 +87,18 @@ pub enum DitherMode {
     /// blue noise on smooth gradients.
     OrderedIgn,
     /// Unattenuated serpentine OKLab Floyd-Steinberg with Interleaved Gradient
-    /// Noise weight perturbation (Ulichney 1987, exact `16/16` error sum) to
-    /// break worm and checkerboard limit cycles without hurting exact pixels.
+    /// Noise weight perturbation (Ulichney 1987, exact `16/16` error sum),
+    /// anisotropic OKLab chroma clamping, and floor-guarded salt suppression.
     FloydSteinbergIgn,
+    /// Stateless aperiodic void-and-cluster blue-noise adaptive ordered
+    /// dithering using 3-color triangle projection over `K = 8` precomputed
+    /// OKLab palette neighbors (luminance-sorted thresholds, zero temporal
+    /// flicker, zero IGN lattice).
+    OrderedAdaptive,
+    /// Fast stateless aperiodic void-and-cluster blue-noise adaptive ordered
+    /// dithering using 2-color exact projection over `K = 8` precomputed OKLab
+    /// palette neighbors.
+    OrderedFast,
 }
 
 /// 2-row L1-resident 3-channel error diffusion kernel (horizontal in `cur_row`,
@@ -501,11 +510,533 @@ pub struct DitherParams<'a> {
     pub precomputed_labs: Option<&'a [OKLab]>,
 }
 
-/// Apply serpentine Floyd-Steinberg error diffusion with AQ modulation.
-///
-/// `dither_strength` controls the fraction of quantization error to diffuse
 /// Incoming OKLab error-radius cap (`0.05` radius) for unattenuated Floyd-Steinberg modes.
 pub(crate) const MAX_FS_IN_ERR_SQ: f32 = 0.0025;
+
+/// Anisotropic OKLab incoming-error caps for [`DitherMode::FloydSteinbergIgn`] v2:
+/// full `0.05` luminance range and generous `0.045` chroma circle so low-color
+/// (16–32c) gradients dither smoothly while [`salt_guard_3ch`] / [`salt_guard_4ch`]
+/// block cross-hue chromatic speckles (e.g. mint-green dots on warm skin).
+pub(crate) const MAX_FS_IGN_IN_ERR_L: f32 = 0.05;
+pub(crate) const MAX_FS_IGN_IN_ERR_C: f32 = 0.045;
+pub(crate) const MAX_FS_IGN_IN_ERR_C_SQ: f32 = MAX_FS_IGN_IN_ERR_C * MAX_FS_IGN_IN_ERR_C;
+
+/// Additive floor (`0.055^2`) for [`DitherMode::FloydSteinbergIgn`] v2's
+/// Euclidean jump guard (`d_dith > max(4 * d_orig, floor_sq)`).
+pub(crate) const FS_IGN_SALT_FLOOR_SQ: f32 = 0.055 * 0.055;
+
+/// Squared perpendicular (pure hue-orthogonal) chroma error floor (`0.022^2`):
+/// blocks saturated side-hue speckles (e.g. lip-red measles or olive-green dots
+/// on warm skin where `d_perp ≈ 0.023–0.048` is 4–80× larger than nearest)
+/// while leaving same-hue 16–64c gradients (`d_perp ≈ 0`) completely untouched.
+const FS_IGN_PERP_HUE_FLOOR_SQ: f32 = 0.022 * 0.022;
+
+/// Minimum chroma jump (`0.028^2`) before checking for wide cross-hue speckles
+/// (`>= 45°`) in [`salt_guard_3ch`] / [`salt_guard_4ch`].
+const FS_IGN_CROSS_HUE_DC_SQ: f32 = 0.028 * 0.028;
+
+/// Minimum source chroma (`0.020^2`) and dithered chroma (`0.010^2`) for a hue
+/// angle comparison to be meaningful (avoids false positives around neutral gray).
+const FS_IGN_CROSS_HUE_ORIG_C_SQ: f32 = 0.020 * 0.020;
+const FS_IGN_CROSS_HUE_DITH_C_SQ: f32 = 0.010 * 0.010;
+
+/// Squared cosine threshold (`0.50`, i.e. 45° hue swing) for wide cross-hue
+/// jumps between chromatic colors (catches low-chroma opposite-hue speckles
+/// like mint-green on warm skin where `c_dith` is small but angle > 90°).
+const FS_IGN_CROSS_HUE_COS_SQ: f32 = 0.50;
+
+/// Returns true if `(orig -> dith)` is a wide cross-hue jump (`>= 45°` in
+/// OKLab `(a, b)`) between two non-neutral colors. Zero `sqrt` calls.
+#[inline(always)]
+pub(crate) fn is_cross_hue_jump(orig: OKLab, dith: OKLab, dc_dith_sq: f32) -> bool {
+    if dc_dith_sq <= FS_IGN_CROSS_HUE_DC_SQ {
+        return false;
+    }
+    let c_orig_sq = orig.a * orig.a + orig.b * orig.b;
+    let c_dith_sq = dith.a * dith.a + dith.b * dith.b;
+    if c_orig_sq <= FS_IGN_CROSS_HUE_ORIG_C_SQ || c_dith_sq <= FS_IGN_CROSS_HUE_DITH_C_SQ {
+        return false;
+    }
+    let dot = orig.a * dith.a + orig.b * dith.b;
+    dot <= 0.0 || (dot * dot) < FS_IGN_CROSS_HUE_COS_SQ * c_orig_sq * c_dith_sq
+}
+
+/// Returns true if `dith` introduces a large hue-perpendicular chroma shift
+/// (`d_perp > 0.022` OKLab) relative to a chromatic `orig`. Zero `sqrt` / div.
+#[inline(always)]
+pub(crate) fn is_perp_hue_candidate(orig: OKLab, dith: OKLab) -> bool {
+    let c_orig_sq = orig.a * orig.a + orig.b * orig.b;
+    if c_orig_sq <= FS_IGN_CROSS_HUE_ORIG_C_SQ {
+        return false;
+    }
+    let cross = orig.a * dith.b - orig.b * dith.a;
+    cross * cross > FS_IGN_PERP_HUE_FLOOR_SQ * c_orig_sq
+}
+
+/// Returns true if `dith`'s hue-perpendicular error is more than 3× (`9×` sq)
+/// worse than `orig_lab`'s while also having strictly worse chroma error.
+#[inline(always)]
+pub(crate) fn is_perp_hue_violated(
+    orig: OKLab,
+    orig_lab: OKLab,
+    dith: OKLab,
+    dc_orig: f32,
+    dc_dith: f32,
+) -> bool {
+    if dc_dith <= dc_orig {
+        return false;
+    }
+    let cross_dith = orig.a * dith.b - orig.b * dith.a;
+    let cross_orig = orig.a * orig_lab.b - orig.b * orig_lab.a;
+    cross_dith * cross_dith > 9.0 * cross_orig * cross_orig
+}
+
+/// Returns true if `dith` is a saturated color (`c_dith > 0.028`) on a nearly
+/// neutral source pixel (`c_orig < 0.012`), candidate for neutral-tint guard.
+#[inline(always)]
+pub(crate) fn is_neutral_tint_candidate(orig: OKLab, dith: OKLab) -> bool {
+    let c_orig_sq = orig.a * orig.a + orig.b * orig.b;
+    let c_dith_sq = dith.a * dith.a + dith.b * dith.b;
+    c_orig_sq < 0.012 * 0.012 && c_dith_sq > 0.028 * 0.028
+}
+
+/// Returns true if `orig_lab` is also nearly neutral (`c_orig_lab < 0.016`),
+/// confirming that mixing in a saturated `dith` creates neutral-tint salt.
+#[inline(always)]
+pub(crate) fn is_neutral_tint_violated(orig_lab: OKLab) -> bool {
+    orig_lab.a * orig_lab.a + orig_lab.b * orig_lab.b < 0.016 * 0.016
+}
+
+/// Returns true if substituting `cand` for nearest palette entry `p0` on source
+/// pixel `orig` introduces cross-hue (`>= 45°`), hue-orthogonal (`d_perp > 0.022`,
+/// `> 3×` nearest), or neutral-tint salt. Shared by `Joint` candidate pruning.
+#[cfg(feature = "joint")]
+#[inline(always)]
+pub(crate) fn is_disallowed_substitute_color(orig: OKLab, p0: OKLab, cand: OKLab) -> bool {
+    let dai = orig.a - cand.a;
+    let dbi = orig.b - cand.b;
+    let dc_cand = dai * dai + dbi * dbi;
+    let da0 = orig.a - p0.a;
+    let db0 = orig.b - p0.b;
+    let dc0 = da0 * da0 + db0 * db0;
+
+    if is_cross_hue_jump(orig, cand, dc_cand) && dc_cand > dc0 * 1.5625 {
+        return true;
+    }
+    if is_perp_hue_candidate(orig, cand) && is_perp_hue_violated(orig, p0, cand, dc0, dc_cand) {
+        return true;
+    }
+    is_neutral_tint_candidate(orig, cand) && is_neutral_tint_violated(p0)
+}
+
+/// If `row_px[x]` sits inside a horizontal flat run of identical source pixels
+/// and matches a palette entry within `< 1e-8` OKLab², returns `Some(exact_idx)`
+/// so error diffusion cannot bleed across a sharp border onto an exact solid
+/// background. Probes exact neighbors when the 5-bit LUT `seed` picks an
+/// adjacent entry in the same LUT cell (e.g. `(5,5,5)` over exact `(0,0,0)`).
+#[inline(always)]
+pub(crate) fn find_flat_exact_pixel<P: PartialEq, T: magetypes::simd::backends::F32x8Convert>(
+    token: T,
+    palette: &Palette,
+    row_px: &[P],
+    x: usize,
+    orig: OKLab,
+    seed: u8,
+    has_cache: bool,
+) -> Option<u8> {
+    let p = &row_px[x];
+    let in_run = (x > 0 && row_px[x - 1] == *p) || (x + 1 < row_px.len() && row_px[x + 1] == *p);
+    if !in_run {
+        return None;
+    }
+    let entries = palette.entries_oklab();
+    if has_cache {
+        let s = seed as usize;
+        let d_seed = orig.distance_sq(entries[s]);
+        if d_seed < 1e-8 {
+            return Some(seed);
+        }
+        // Only probe exact neighbors when another entry can possibly be closer than `seed`.
+        if d_seed >= palette.half_min_sep_sq()[s] {
+            let (exact_idx, d_exact) =
+                crate::simd::nearest_exact_seeded_with_dist_simd(token, palette, orig, seed);
+            if d_exact < 1e-8 {
+                return Some(exact_idx);
+            }
+        }
+    } else {
+        let idx = crate::simd::palette_nearest_with_token(token, palette.simd_layout(), orig);
+        if orig.distance_sq(entries[idx as usize]) < 1e-8 {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Exact-nearest + hue-orthogonal / cross-hue / neutral-tint fallback for
+/// [`DitherMode::Adaptive`] and [`DitherMode::SierraLite`] (3-channel).
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[allow(clippy::too_many_arguments)]
+fn adaptive_fallback_3ch_slow<T: magetypes::simd::backends::F32x8Convert>(
+    token: T,
+    palette: &Palette,
+    orig: OKLab,
+    current: OKLab,
+    dith_lab: OKLab,
+    seed: u8,
+    has_cache: bool,
+    dith_best: u8,
+    dith_dist: f32,
+    d_dith: f32,
+    dc_dith: f32,
+) -> (u8, f32, bool) {
+    let entries = palette.entries_oklab();
+    let (orig_idx, d_orig) = if has_cache {
+        crate::simd::nearest_exact_seeded_with_dist_simd(token, palette, orig, seed)
+    } else {
+        let b = crate::simd::palette_nearest_with_token(token, palette.simd_layout(), orig);
+        (b, orig.distance_sq(entries[b as usize]))
+    };
+    if dith_best == orig_idx {
+        return (dith_best, dith_dist, false);
+    }
+    let orig_lab = entries[orig_idx as usize];
+    let dao = orig.a - orig_lab.a;
+    let dbo = orig.b - orig_lab.b;
+    let dc_orig = dao * dao + dbo * dbo;
+    let euclid_violated = d_dith > d_orig * 4.0;
+    let check_hue = entries.len() > 16;
+    let hue_violated = (check_hue
+        && ((is_cross_hue_jump(orig, dith_lab, dc_dith) && dc_dith > dc_orig * 1.5625)
+            || (is_perp_hue_candidate(orig, dith_lab)
+                && is_perp_hue_violated(orig, orig_lab, dith_lab, dc_orig, dc_dith))))
+        || (is_neutral_tint_candidate(orig, dith_lab) && is_neutral_tint_violated(orig_lab));
+    if !euclid_violated && !hue_violated {
+        (dith_best, dith_dist, false)
+    } else {
+        (orig_idx, current.distance_sq(orig_lab), hue_violated)
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn adaptive_fallback_3ch<T: magetypes::simd::backends::F32x8Convert>(
+    token: T,
+    palette: &Palette,
+    orig: OKLab,
+    current: OKLab,
+    seed: u8,
+    has_cache: bool,
+    dith_best: u8,
+    dith_dist: f32,
+) -> (u8, f32, bool) {
+    let dith_lab = palette.entries_oklab()[dith_best as usize];
+    let dl = orig.l - dith_lab.l;
+    let da = orig.a - dith_lab.a;
+    let db = orig.b - dith_lab.b;
+    let dc_dith = da * da + db * db;
+    let d_dith = dl * dl + dc_dith;
+    if d_dith < palette.half_min_sep_sq()[dith_best as usize] {
+        return (dith_best, dith_dist, false);
+    }
+    adaptive_fallback_3ch_slow(
+        token, palette, orig, current, dith_lab, seed, has_cache, dith_best, dith_dist, d_dith,
+        dc_dith,
+    )
+}
+
+/// Exact-nearest + hue-orthogonal / cross-hue / neutral-tint fallback for
+/// [`DitherMode::Adaptive`] and [`DitherMode::SierraLite`] (full-alpha RGBA).
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn adaptive_fallback_4ch<T: magetypes::simd::backends::F32x8Convert>(
+    token: T,
+    pal_alpha: &crate::simd::PaletteSimdAlpha,
+    entries: &[OKLab],
+    entries_rgba: &[[u8; 4]],
+    half_min_sep: &[f32],
+    has_opaque_entries: bool,
+    orig: OKLab,
+    orig_alpha: f32,
+    require_opaque: bool,
+    undithered_cached: Option<u8>,
+    dith_best: u8,
+) -> (u8, bool) {
+    let dith_lab = entries[dith_best as usize];
+    if require_opaque && has_opaque_entries {
+        let d_dith = orig.distance_sq(dith_lab);
+        if d_dith < half_min_sep[dith_best as usize] {
+            return (dith_best, false);
+        }
+        let orig_idx = undithered_cached.unwrap_or_else(|| {
+            crate::simd::nearest_alpha_for_pixel_simd(token, pal_alpha, orig, 1.0, true)
+        });
+        if dith_best == orig_idx {
+            return (dith_best, false);
+        }
+        let orig_lab = entries[orig_idx as usize];
+        let d_orig = orig.distance_sq(orig_lab);
+        let da = orig.a - dith_lab.a;
+        let db = orig.b - dith_lab.b;
+        let dc_dith = da * da + db * db;
+        let dao = orig.a - orig_lab.a;
+        let dbo = orig.b - orig_lab.b;
+        let dc_orig = dao * dao + dbo * dbo;
+        let euclid_violated = d_dith > d_orig * 4.0;
+        let check_hue = entries.len() > 16;
+        let hue_violated = (check_hue
+            && ((is_cross_hue_jump(orig, dith_lab, dc_dith) && dc_dith > dc_orig * 1.5625)
+                || (is_perp_hue_candidate(orig, dith_lab)
+                    && is_perp_hue_violated(orig, orig_lab, dith_lab, dc_orig, dc_dith))))
+            || (is_neutral_tint_candidate(orig, dith_lab) && is_neutral_tint_violated(orig_lab));
+        if euclid_violated || hue_violated {
+            (orig_idx, hue_violated)
+        } else {
+            (dith_best, false)
+        }
+    } else {
+        let orig_laba = orig.with_alpha(orig_alpha);
+        let db_a = entries_rgba[dith_best as usize][3] as f32 / 255.0;
+        let d_dith = orig_laba.distance_sq(dith_lab.with_alpha(db_a));
+        let orig_idx = undithered_cached.unwrap_or_else(|| {
+            crate::simd::nearest_alpha_for_pixel_simd(
+                token,
+                pal_alpha,
+                orig,
+                orig_alpha,
+                require_opaque,
+            )
+        });
+        if dith_best == orig_idx {
+            return (dith_best, false);
+        }
+        let orig_lab = entries[orig_idx as usize];
+        let un_a = entries_rgba[orig_idx as usize][3] as f32 / 255.0;
+        let d_orig = orig_laba.distance_sq(orig_lab.with_alpha(un_a));
+        let opaque_enough = orig_alpha > 0.25 && db_a > 0.25;
+        let da = orig.a - dith_lab.a;
+        let db = orig.b - dith_lab.b;
+        let dc_dith = da * da + db * db;
+        let dao = orig.a - orig_lab.a;
+        let dbo = orig.b - orig_lab.b;
+        let dc_orig = dao * dao + dbo * dbo;
+        let euclid_violated = d_dith > d_orig * 4.0;
+        let check_hue = entries.len() > 16;
+        let hue_violated = opaque_enough
+            && ((check_hue
+                && ((is_cross_hue_jump(orig, dith_lab, dc_dith) && dc_dith > dc_orig * 1.5625)
+                    || (is_perp_hue_candidate(orig, dith_lab)
+                        && is_perp_hue_violated(orig, orig_lab, dith_lab, dc_orig, dc_dith))))
+                || (is_neutral_tint_candidate(orig, dith_lab)
+                    && is_neutral_tint_violated(orig_lab)));
+        if euclid_violated || hue_violated {
+            (orig_idx, hue_violated)
+        } else {
+            (dith_best, false)
+        }
+    }
+}
+
+/// Floor-guarded salt, hue-perpendicular, cross-hue, and neutral-tint speckle
+/// protection for [`DitherMode::FloydSteinbergIgn`] v2 (3-channel).
+///
+/// Returns `(chosen_idx, dist_to_current, salt_guarded)`. Callers must skip
+/// run-length bias when `salt_guarded` is true so a rejected salt pixel cannot
+/// be reinstated, and scale diffused error by `0.5`.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[allow(clippy::too_many_arguments)]
+fn salt_guard_3ch_slow<T: magetypes::simd::backends::F32x8Convert>(
+    token: T,
+    palette: &Palette,
+    orig: OKLab,
+    current: OKLab,
+    dith_lab: OKLab,
+    seed: u8,
+    has_cache: bool,
+    dith_best: u8,
+    dith_dist: f32,
+    d_dith: f32,
+    dc_dith: f32,
+    euclid_candidate: bool,
+    perp_candidate: bool,
+    cross_hue: bool,
+    neutral_candidate: bool,
+) -> (u8, f32, bool) {
+    let entries = palette.entries_oklab();
+    let (orig_idx, d_orig) = if has_cache {
+        crate::simd::nearest_exact_seeded_with_dist_simd(token, palette, orig, seed)
+    } else {
+        let b = crate::simd::palette_nearest_with_token(token, palette.simd_layout(), orig);
+        (b, orig.distance_sq(entries[b as usize]))
+    };
+    if dith_best == orig_idx {
+        return (dith_best, dith_dist, false);
+    }
+    let orig_lab = entries[orig_idx as usize];
+    let dao = orig.a - orig_lab.a;
+    let dbo = orig.b - orig_lab.b;
+    let dc_orig = dao * dao + dbo * dbo;
+    let allow_hue_guard = entries.len() > 16 || d_orig < 0.035 * 0.035;
+    let euclid_violated = euclid_candidate && d_dith > d_orig * 4.0;
+    let perp_violated = allow_hue_guard
+        && perp_candidate
+        && is_perp_hue_violated(orig, orig_lab, dith_lab, dc_orig, dc_dith);
+    let cross_hue_violated = allow_hue_guard && cross_hue && dc_dith > dc_orig;
+    let neutral_violated = neutral_candidate && is_neutral_tint_violated(orig_lab);
+    if !euclid_violated && !perp_violated && !cross_hue_violated && !neutral_violated {
+        (dith_best, dith_dist, false)
+    } else {
+        (orig_idx, current.distance_sq(orig_lab), true)
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn salt_guard_3ch<T: magetypes::simd::backends::F32x8Convert>(
+    token: T,
+    palette: &Palette,
+    orig: OKLab,
+    current: OKLab,
+    seed: u8,
+    has_cache: bool,
+    dith_best: u8,
+    dith_dist: f32,
+) -> (u8, f32, bool) {
+    let entries = palette.entries_oklab();
+    let dith_lab = entries[dith_best as usize];
+    let dl = orig.l - dith_lab.l;
+    let da = orig.a - dith_lab.a;
+    let db = orig.b - dith_lab.b;
+    let dc_dith = da * da + db * db;
+    let d_dith = dl * dl + dc_dith;
+    let euclid_candidate = d_dith > FS_IGN_SALT_FLOOR_SQ;
+    let perp_candidate = is_perp_hue_candidate(orig, dith_lab);
+    let cross_hue = is_cross_hue_jump(orig, dith_lab, dc_dith);
+    let neutral_candidate = is_neutral_tint_candidate(orig, dith_lab);
+    if !euclid_candidate && !perp_candidate && !cross_hue && !neutral_candidate {
+        return (dith_best, dith_dist, false);
+    }
+    salt_guard_3ch_slow(
+        token,
+        palette,
+        orig,
+        current,
+        dith_lab,
+        seed,
+        has_cache,
+        dith_best,
+        dith_dist,
+        d_dith,
+        dc_dith,
+        euclid_candidate,
+        perp_candidate,
+        cross_hue,
+        neutral_candidate,
+    )
+}
+
+/// Floor-guarded salt, hue-perpendicular, cross-hue, and neutral-tint speckle
+/// protection for [`DitherMode::FloydSteinbergIgn`] v2 (full-alpha RGBA).
+///
+/// Returns `(chosen_idx, salt_guarded)`. Callers must skip run-length bias when
+/// `salt_guarded` is true and scale diffused error by `0.5`.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn salt_guard_4ch<T: magetypes::simd::backends::F32x8Convert>(
+    token: T,
+    pal_alpha: &crate::simd::PaletteSimdAlpha,
+    entries: &[OKLab],
+    entries_rgba: &[[u8; 4]],
+    orig: OKLab,
+    orig_a: f32,
+    require_opaque: bool,
+    dith_best: u8,
+) -> (u8, bool) {
+    let q_orig = orig.with_alpha(orig_a);
+    let dith_lab = entries[dith_best as usize];
+    let da_dith = entries_rgba[dith_best as usize][3] as f32 / 255.0;
+    let d_dith = q_orig.distance_sq(dith_lab.with_alpha(da_dith));
+    let da = orig.a - dith_lab.a;
+    let db = orig.b - dith_lab.b;
+    let dc_dith = da * da + db * db;
+    let euclid_candidate = d_dith > FS_IGN_SALT_FLOOR_SQ;
+    let opaque_enough = orig_a > 0.25 && da_dith > 0.25;
+    let perp_candidate = opaque_enough && is_perp_hue_candidate(orig, dith_lab);
+    let cross_hue = opaque_enough && is_cross_hue_jump(orig, dith_lab, dc_dith);
+    let neutral_candidate = opaque_enough && is_neutral_tint_candidate(orig, dith_lab);
+    if !euclid_candidate && !perp_candidate && !cross_hue && !neutral_candidate {
+        return (dith_best, false);
+    }
+    let orig_idx =
+        crate::simd::nearest_alpha_for_pixel_simd(token, pal_alpha, orig, orig_a, require_opaque);
+    if dith_best == orig_idx {
+        return (dith_best, false);
+    }
+    let orig_lab = entries[orig_idx as usize];
+    let da_orig = entries_rgba[orig_idx as usize][3] as f32 / 255.0;
+    let d_orig = q_orig.distance_sq(orig_lab.with_alpha(da_orig));
+    let dao = orig.a - orig_lab.a;
+    let dbo = orig.b - orig_lab.b;
+    let dc_orig = dao * dao + dbo * dbo;
+    let allow_hue_guard = entries.len() > 16 || d_orig < 0.035 * 0.035;
+    let euclid_violated = euclid_candidate && d_dith > d_orig * 4.0;
+    let perp_violated = allow_hue_guard
+        && perp_candidate
+        && is_perp_hue_violated(orig, orig_lab, dith_lab, dc_orig, dc_dith);
+    let cross_hue_violated = allow_hue_guard && cross_hue && dc_dith > dc_orig;
+    let neutral_violated = neutral_candidate && is_neutral_tint_violated(orig_lab);
+    if !euclid_violated && !perp_violated && !cross_hue_violated && !neutral_violated {
+        (dith_best, false)
+    } else {
+        (orig_idx, true)
+    }
+}
+
+/// Clamp incoming 3D OKLab error anisotropically (`|L| <= 0.05`, `||(a,b)|| <= 0.025`).
+#[inline(always)]
+pub(crate) fn clamp_fs_ign_in_err_3ch(
+    orig: OKLab,
+    in_l: f32,
+    mut in_a: f32,
+    mut in_b: f32,
+) -> OKLab {
+    let clamped_l = in_l.clamp(-MAX_FS_IGN_IN_ERR_L, MAX_FS_IGN_IN_ERR_L);
+    let c2 = in_a * in_a + in_b * in_b;
+    if c2 > MAX_FS_IGN_IN_ERR_C_SQ {
+        let s = MAX_FS_IGN_IN_ERR_C / c2.sqrt();
+        in_a *= s;
+        in_b *= s;
+    }
+    OKLab::new(
+        (orig.l + clamped_l).clamp(-0.05, 1.05),
+        (orig.a + in_a).clamp(-0.55, 0.55),
+        (orig.b + in_b).clamp(-0.55, 0.55),
+    )
+}
+
+/// Clamp incoming 4D OKLabA error anisotropically (`|L| <= 0.05`, `||(a,b)|| <= 0.025`,
+/// `|alpha| <= 0.05`). Pins alpha to `1.0` when `require_opaque` is true.
+#[inline(always)]
+pub(crate) fn clamp_fs_ign_in_err_4ch(
+    orig: OKLab,
+    orig_alpha: f32,
+    in_l: f32,
+    in_a: f32,
+    in_b: f32,
+    in_al: f32,
+    require_opaque: bool,
+) -> (OKLab, f32) {
+    let lab = clamp_fs_ign_in_err_3ch(orig, in_l, in_a, in_b);
+    if require_opaque {
+        return (lab, 1.0);
+    }
+    let clamped_al = in_al.clamp(-MAX_FS_IGN_IN_ERR_L, MAX_FS_IGN_IN_ERR_L);
+    (lab, (orig_alpha + clamped_al).clamp(0.0, 1.0))
+}
 
 /// Clamp incoming 3D OKLab diffused error to radius `0.05` and apply gamut bounds.
 #[inline(always)]
@@ -566,6 +1097,7 @@ pub(crate) fn clamp_fs_in_err_4ch(
 }
 
 mod adaptive;
+mod adaptive_ordered;
 mod dither_map;
 mod floyd_steinberg;
 mod ordered;
@@ -573,6 +1105,11 @@ mod remap;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use adaptive_ordered::{
+    EdgeSpanRing, NeighborTable3ch, NeighborTableAlpha, apply_ordered_run_bias_3ch,
+    apply_ordered_run_bias_rgba_alpha, project_pixel_3ch, project_pixel_rgba_alpha,
+};
+pub(crate) use dither_map::compute_dither_map_row;
 pub(crate) use remap::{exact_remap_rgb, exact_remap_rgba};
 
 /// Apply serpentine Floyd-Steinberg error diffusion with AQ modulation.
@@ -597,7 +1134,8 @@ pub fn dither_image(
 ) -> crate::Result<Vec<u8>> {
     match params.mode {
         DitherMode::None => {
-            let indices = remap::simple_remap(pixels, params.palette, stop).at()?;
+            let indices =
+                remap::simple_remap(pixels, params.precomputed_labs, params.palette, stop).at()?;
             if let Some(acc) = mpe_acc {
                 remap::measure_remap(pixels, &indices, params, acc, stop, |pixel| {
                     Some([pixel.r, pixel.g, pixel.b])
@@ -611,6 +1149,14 @@ pub fn dither_image(
         }
         DitherMode::OrderedIgn => {
             ordered::dither_image_ordered_noise::<_, true>(pixels, params, mpe_acc, stop).at()
+        }
+        DitherMode::OrderedAdaptive => {
+            adaptive_ordered::dither_image_proj_ordered::<_, true>(pixels, params, mpe_acc, stop)
+                .at()
+        }
+        DitherMode::OrderedFast => {
+            adaptive_ordered::dither_image_proj_ordered::<_, false>(pixels, params, mpe_acc, stop)
+                .at()
         }
         DitherMode::Ordered | DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn => {
             floyd_steinberg::dither_image_ordered(
@@ -642,8 +1188,14 @@ pub fn dither_image_rgba(
 
     match params.mode {
         DitherMode::None => {
-            let indices =
-                remap::simple_remap_rgba(pixels, params.palette, transparent_idx, stop).at()?;
+            let indices = remap::simple_remap_rgba(
+                pixels,
+                params.precomputed_labs,
+                params.palette,
+                transparent_idx,
+                stop,
+            )
+            .at()?;
             if let Some(acc) = mpe_acc {
                 remap::measure_remap(pixels, &indices, params, acc, stop, |pixel| {
                     (pixel.a != 0).then_some([pixel.r, pixel.g, pixel.b])
@@ -657,6 +1209,14 @@ pub fn dither_image_rgba(
         }
         DitherMode::OrderedIgn => {
             ordered::dither_image_ordered_noise::<_, true>(pixels, params, mpe_acc, stop).at()
+        }
+        DitherMode::OrderedAdaptive => {
+            adaptive_ordered::dither_image_proj_ordered::<_, true>(pixels, params, mpe_acc, stop)
+                .at()
+        }
+        DitherMode::OrderedFast => {
+            adaptive_ordered::dither_image_proj_ordered::<_, false>(pixels, params, mpe_acc, stop)
+                .at()
         }
         DitherMode::Ordered | DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn => {
             floyd_steinberg::dither_image_rgba_ordered(
@@ -696,9 +1256,14 @@ pub fn dither_image_rgba_alpha(
 
     match params.mode {
         DitherMode::None => {
-            let indices =
-                remap::simple_remap_rgba_alpha(pixels, params.palette, transparent_idx, stop)
-                    .at()?;
+            let indices = remap::simple_remap_rgba_alpha(
+                pixels,
+                params.precomputed_labs,
+                params.palette,
+                transparent_idx,
+                stop,
+            )
+            .at()?;
             if let Some(acc) = mpe_acc {
                 remap::measure_remap(pixels, &indices, params, acc, stop, |pixel| {
                     (pixel.a != 0).then_some([pixel.r, pixel.g, pixel.b])
@@ -713,6 +1278,16 @@ pub fn dither_image_rgba_alpha(
         DitherMode::OrderedIgn => {
             ordered::dither_image_rgba_alpha_blue_noise::<true>(pixels, params, mpe_acc, stop).at()
         }
+        DitherMode::OrderedAdaptive => {
+            adaptive_ordered::dither_image_rgba_alpha_proj_ordered::<true>(
+                pixels, params, mpe_acc, stop,
+            )
+            .at()
+        }
+        DitherMode::OrderedFast => adaptive_ordered::dither_image_rgba_alpha_proj_ordered::<false>(
+            pixels, params, mpe_acc, stop,
+        )
+        .at(),
         DitherMode::Ordered | DitherMode::FloydSteinberg | DitherMode::FloydSteinbergIgn => {
             floyd_steinberg::dither_image_rgba_alpha_ordered(
                 pixels,

@@ -1,7 +1,6 @@
 //! Opt-in observation of the same values consumed by the quantizer.
-use crate::{
-    AlphaMode, OptimizeFor, OutputFormat, Quality, QuantizeConfig, QuantizeTuning, dither, remap,
-};
+#[allow(deprecated)]
+use crate::{AlphaMode, Effort, OptimizeFor, OutputFormat, Quality, ResolvedConfig, dither, remap};
 
 /// Effective settings and executed stages for one successful quantization.
 ///
@@ -13,9 +12,13 @@ use crate::{
 pub struct EffectiveDispatch {
     /// Requested output format; format defaults have already been resolved below.
     pub format: OutputFormat,
-    /// Optimization objective (`Balanced` or `Quality`).
+    /// Optimization objective (`Balanced`, `Quality`, or `Size`).
     pub optimize_for: OptimizeFor,
-    /// Quality after any target-tier override.
+    /// Compute effort after any target-tier override.
+    pub effort: Effort,
+    /// Deprecated mirror of [`Self::effort`].
+    #[deprecated(since = "0.3.0", note = "use `effort` instead")]
+    #[allow(deprecated)]
     pub quality: Quality,
     /// `Quality`, `Balanced` or `Compression`, after target-tier override.
     pub run_priority: &'static str,
@@ -23,7 +26,8 @@ pub struct EffectiveDispatch {
     /// `best-compression`, `balanced-compression`, `fast-compression`, or None.
     pub target_tier: Option<&'static str>,
     /// Resolved mode: `None`, `Adaptive`, `SierraLite`, `BlueNoise`, `Linear`,
-    /// `Ordered`, `FloydSteinberg`, `OrderedIgn`, or `FloydSteinbergIgn`.
+    /// `Ordered`, `FloydSteinberg`, `OrderedIgn`, `FloydSteinbergIgn`,
+    /// `OrderedAdaptive`, or `OrderedFast`.
     /// Fast+Adaptive resolves to Ordered.
     pub dither: &'static str,
     /// Whether the resolved dither was actually invoked (false for exact palettes).
@@ -52,7 +56,7 @@ pub struct EffectiveDispatch {
     pub joint_available: bool,
     /// Whether joint optimization was invoked for this call.
     pub joint_used: bool,
-    /// Actual joint tolerance, only when the optimizer was invoked.
+    /// Effective joint rate-distortion lambda, only when the optimizer was invoked.
     pub joint_tolerance: Option<f32>,
     /// False: the current joint predictor ignores the requested deflate effort.
     pub joint_deflate_effort_used: bool,
@@ -61,7 +65,7 @@ pub struct EffectiveDispatch {
 }
 
 pub(crate) trait Sink: Default {
-    fn resolved(&mut self, _: &QuantizeConfig, _: &QuantizeTuning) {}
+    fn resolved(&mut self, _: &ResolvedConfig) {}
     fn exact(&mut self) {}
     fn masking(&mut self, _: bool, _: usize) {}
     fn dither(&mut self, _: &dither::DitherParams<'_>) {}
@@ -78,25 +82,27 @@ impl Sink for NoopSink {}
 #[derive(Default)]
 pub(crate) struct Capture(Option<EffectiveDispatch>);
 impl Sink for Capture {
-    fn resolved(&mut self, c: &QuantizeConfig, t: &QuantizeTuning) {
-        let priority = match c.run_priority {
+    #[allow(deprecated)]
+    fn resolved(&mut self, r: &ResolvedConfig) {
+        let priority = match r.run_priority {
             remap::RunPriority::Quality => "Quality",
             remap::RunPriority::Balanced => "Balanced",
             remap::RunPriority::Compression => "Compression",
         };
         self.0 = Some(EffectiveDispatch {
-            format: c.output_format,
-            optimize_for: c.optimize_for,
-            quality: c.quality,
+            format: r.format,
+            optimize_for: r.optimize_for,
+            effort: r.effort,
+            quality: r.effort.into(),
             run_priority: priority,
-            target_tier: c.target_ssim2.map(|_| match (c.quality, c.run_priority) {
-                (Quality::Best, remap::RunPriority::Quality) => "best-quality",
-                (Quality::Best, remap::RunPriority::Balanced) => "best-balanced",
-                (Quality::Best, remap::RunPriority::Compression) => "best-compression",
-                (Quality::Balanced, _) => "balanced-compression",
-                (Quality::Fast, _) => "fast-compression",
+            target_tier: r.target_ssim2.map(|_| match (r.effort, r.run_priority) {
+                (Effort::Best, remap::RunPriority::Quality) => "best-quality",
+                (Effort::Best, remap::RunPriority::Balanced) => "best-balanced",
+                (Effort::Best, remap::RunPriority::Compression) => "best-compression",
+                (Effort::Balanced, _) => "balanced-compression",
+                (Effort::Fast, _) => "fast-compression",
             }),
-            dither: match c.resolved_dither_mode() {
+            dither: match r.dither_mode {
                 dither::DitherMode::None => "None",
                 dither::DitherMode::Adaptive => "Adaptive",
                 dither::DitherMode::SierraLite => "SierraLite",
@@ -106,29 +112,31 @@ impl Sink for Capture {
                 dither::DitherMode::FloydSteinberg => "FloydSteinberg",
                 dither::DitherMode::OrderedIgn => "OrderedIgn",
                 dither::DitherMode::FloydSteinbergIgn => "FloydSteinbergIgn",
+                dither::DitherMode::OrderedAdaptive => "OrderedAdaptive",
+                dither::DitherMode::OrderedFast => "OrderedFast",
             },
             dither_used: false,
-            dither_strength: t.dither_strength,
-            alpha: match t.alpha_mode {
+            dither_strength: r.dither_strength,
+            alpha: match r.alpha_mode {
                 AlphaMode::Full => "Full",
                 AlphaMode::Binary => "Binary",
             },
-            palette_sort: match t.sort_strategy {
+            palette_sort: match r.sort_strategy {
                 crate::palette::PaletteSortStrategy::Luminance => "Luminance",
                 crate::palette::PaletteSortStrategy::DeltaMinimize => "DeltaMinimize",
             },
-            frequency_reorder: t.gif_frequency_reorder,
+            frequency_reorder: r.gif_frequency_reorder,
             exact_palette: false,
             masking: false,
             kmeans_iterations: 0,
-            kmeans_sample_cap: c.kmeans_sample_cap,
+            kmeans_sample_cap: r.kmeans_sample_cap,
             run_lambda: 0.,
             run_refinement: None,
             joint_available: cfg!(feature = "joint"),
             joint_used: false,
             joint_tolerance: None,
             joint_deflate_effort_used: false,
-            metric: c.compute_metric,
+            metric: r.needs_metric,
         });
     }
     fn exact(&mut self) {

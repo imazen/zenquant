@@ -177,10 +177,11 @@ pub(crate) use batch::{
     remap_rgba_impl,
 };
 pub(crate) use config::{
-    AlphaMode, QuantizeTuning, check_pixel_cap, check_quality_floor, gentle_aq_weights,
-    macqueen_samples, resolve_config, validate_quality_settings,
+    AlphaMode, ResolvedConfig, check_pixel_cap, check_quality_floor, gentle_aq_weights,
+    validate_quality_settings,
 };
-pub use config::{Dither, OptimizeFor, OutputFormat, Quality, QuantizeConfig};
+#[allow(deprecated)]
+pub use config::{Dither, Effort, OptimizeFor, OutputFormat, Quality, QuantizeConfig};
 
 mod dispatch;
 pub use dispatch::{DispatchError, EffectiveDispatch};
@@ -573,10 +574,8 @@ fn quantize_impl<S: dispatch::Sink>(
         .at()
         .at_str("validate input")?;
 
-    let (effective_config, tuning, needs_metric, quality_first) = resolve_config(config);
-    let effective_quality = effective_config.quality;
-    let effective_run_priority = effective_config.run_priority;
-    report.resolved(&effective_config, &tuning);
+    let resolved = ResolvedConfig::from_config(config);
+    report.resolved(&resolved);
     let max_colors = config.max_colors as usize;
 
     // Fast path: image already has ≤max_colors unique colors
@@ -588,18 +587,18 @@ fn quantize_impl<S: dispatch::Sink>(
         let pal = palette::Palette::from_centroids_sorted_in(
             centroids,
             false,
-            tuning.sort_strategy,
+            resolved.sort_strategy,
             transform.clone(),
         );
         let mut indices = dither::exact_remap_rgb(pixels, &pal, stop)
             .at()
             .at_str("map exact RGB palette")?;
-        let pal = if tuning.gif_frequency_reorder {
+        let pal = if resolved.gif_frequency_reorder {
             palette::reorder_by_frequency(&pal, &mut indices)
         } else {
             pal
         };
-        let mpe_result = if needs_metric {
+        let mpe_result = if resolved.needs_metric {
             Some(metric::MpeResult::zero(width, height))
         } else {
             None
@@ -615,16 +614,8 @@ fn quantize_impl<S: dispatch::Sink>(
         });
     }
 
-    // Pipeline tiers based on quality:
-    //   Fast:     no masking, histogram-only k-means, no Viterbi
-    //   Balanced: masking + light pixel k-means (2 iters) + run extension
-    //   Best:     masking + full pixel k-means (8 iters) + Viterbi DP
-    let use_masking = matches!(effective_quality, Quality::Balanced | Quality::Best);
-    let kmeans_iters: usize = match effective_quality {
-        Quality::Best => 8,
-        Quality::Balanced => 2,
-        Quality::Fast => 0,
-    };
+    let use_masking = resolved.use_masking;
+    let kmeans_iters = resolved.kmeans_iters;
 
     report.masking(use_masking, kmeans_iters);
 
@@ -641,7 +632,7 @@ fn quantize_impl<S: dispatch::Sink>(
     };
 
     // 2. Build weighted histogram + palette seeding & pixel refinement
-    let pal = if quality_first {
+    let pal = if resolved.quality_first {
         let pal_weights = if use_masking {
             gentle_aq_weights(&weights)
         } else {
@@ -655,12 +646,11 @@ fn quantize_impl<S: dispatch::Sink>(
             .at()
             .at_str("split and refine palette")?;
         if kmeans_iters > 0 {
-            let samples = macqueen_samples(config, effective_quality);
             centroids = median_cut::refine_macqueen_from_labs(
                 centroids,
                 &labs,
                 &pal_weights,
-                samples,
+                resolved.macqueen_samples,
                 stop,
             )
             .at()
@@ -670,7 +660,7 @@ fn quantize_impl<S: dispatch::Sink>(
         let mut pal = palette::Palette::from_centroids_sorted_in(
             centroids,
             false,
-            tuning.sort_strategy,
+            resolved.sort_strategy,
             transform.clone(),
         );
         pal.build_nn_cache();
@@ -694,7 +684,7 @@ fn quantize_impl<S: dispatch::Sink>(
                 &labs,
                 &weights,
                 kmeans_iters,
-                config.kmeans_sample_cap,
+                resolved.kmeans_sample_cap,
                 transform,
                 stop,
             )
@@ -709,7 +699,7 @@ fn quantize_impl<S: dispatch::Sink>(
         let mut pal = palette::Palette::from_centroids_sorted_in(
             centroids,
             false,
-            tuning.sort_strategy,
+            resolved.sort_strategy,
             transform.clone(),
         );
         // Build sRGB nearest-neighbor cache — always pays for itself
@@ -719,17 +709,14 @@ fn quantize_impl<S: dispatch::Sink>(
     };
 
     // 5. Dither / remap
-    // Keep greedy run-bias during dithering even when Viterbi will run.
-    // The greedy bias shapes error diffusion favorably, and Viterbi can
-    // further optimize the index sequence post-hoc.
     let dither_params = dither::DitherParams {
         width,
         height,
         weights: &weights,
         palette: &pal,
-        mode: effective_config.resolved_dither_mode(),
-        run_priority: effective_run_priority,
-        dither_strength: tuning.dither_strength,
+        mode: resolved.dither_mode,
+        run_priority: resolved.run_priority,
+        dither_strength: resolved.dither_strength,
         prev_indices: None,
         precomputed_labs: Some(&labs),
     };
@@ -738,26 +725,14 @@ fn quantize_impl<S: dispatch::Sink>(
         .at()
         .at_str("dither RGB")?;
 
-    // 5b. Run optimization
-    //   Best:     full Viterbi DP (optimal run extension, ~26ms)
-    //   Balanced: fast run-extend post-pass (greedy bidirectional, ~1ms)
-    //   Fast:     none (dither-level greedy run-bias only)
-    let use_viterbi = matches!(effective_quality, Quality::Best);
-    let run_lambda = if use_masking {
-        config
-            .viterbi_lambda
-            .unwrap_or(match effective_run_priority {
-                remap::RunPriority::Quality => 0.0,
-                remap::RunPriority::Balanced => 0.01,
-                remap::RunPriority::Compression => 0.02,
-            })
-            * tuning.viterbi_lambda_scale
-    } else {
-        config.viterbi_lambda.unwrap_or(0.0)
-    };
-    if run_lambda > 0.0 {
-        report.refinement(run_lambda, use_viterbi);
-        if use_viterbi {
+    // 5b. Run optimization (skip 1D Viterbi on 8-bit palettes (>16 colors) when
+    // 2D joint optimization runs at Best; sub-byte palettes keep Viterbi first
+    // because sub-byte joint DP only optimizes byte-boundary pixels)
+    let skip_viterbi_for_joint =
+        cfg!(feature = "joint") && resolved.use_joint && resolved.use_viterbi && pal.len() > 16;
+    if resolved.run_lambda > 0.0 && !skip_viterbi_for_joint {
+        report.refinement(resolved.run_lambda, resolved.use_viterbi);
+        if resolved.use_viterbi {
             remap::viterbi_refine_with_labs(
                 pixels,
                 &labs,
@@ -766,7 +741,7 @@ fn quantize_impl<S: dispatch::Sink>(
                 &weights,
                 &pal,
                 &mut indices,
-                run_lambda,
+                resolved.run_lambda,
                 stop,
             )
             .at()
@@ -779,7 +754,7 @@ fn quantize_impl<S: dispatch::Sink>(
                 &weights,
                 &pal,
                 &mut indices,
-                run_lambda,
+                resolved.run_lambda,
                 stop,
             )
             .at()
@@ -791,7 +766,7 @@ fn quantize_impl<S: dispatch::Sink>(
     check_stop(stop).at_str("after RGB scanline processing")?;
 
     // 6. GIF frequency reorder (post-dither)
-    let pal = if tuning.gif_frequency_reorder {
+    let pal = if resolved.gif_frequency_reorder {
         palette::reorder_by_frequency(&pal, &mut indices)
     } else {
         pal
@@ -808,7 +783,7 @@ fn quantize_impl<S: dispatch::Sink>(
             stop,
         )
     };
-    let mpe_result = if needs_metric {
+    let mpe_result = if resolved.needs_metric {
         Some(measure(&indices).at().at_str("measure RGB quality")?)
     } else {
         None
@@ -819,11 +794,8 @@ fn quantize_impl<S: dispatch::Sink>(
 
     // 7. Joint deflate+quantization optimization
     #[cfg(feature = "joint")]
-    let (indices, mpe_result) = if matches!(
-        config.output_format,
-        OutputFormat::PngJoint | OutputFormat::PngMinSize
-    ) {
-        report.joint(config.joint_tolerance);
+    let (indices, mpe_result) = if resolved.use_joint {
+        report.joint(resolved.joint_lambda);
         let optimized = joint::optimize_rgb_with_labs(
             &labs,
             width,
@@ -832,12 +804,13 @@ fn quantize_impl<S: dispatch::Sink>(
             &pal,
             &indices,
             config.joint_deflate_effort,
-            config.joint_tolerance,
+            resolved.joint_lambda,
+            resolved.joint_min_budget_floor,
             stop,
         )
         .at()
         .at_str("optimize RGB for DEFLATE")?;
-        let mpe_result = if needs_metric && optimized != indices {
+        let mpe_result = if resolved.needs_metric && optimized != indices {
             Some(
                 measure(&optimized)
                     .at()
@@ -976,10 +949,8 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
         .at()
         .at_str("validate input")?;
 
-    let (effective_config, tuning, needs_metric, quality_first) = resolve_config(config);
-    let effective_quality = effective_config.quality;
-    let effective_run_priority = effective_config.run_priority;
-    report.resolved(&effective_config, &tuning);
+    let resolved = ResolvedConfig::from_config(config);
+    report.resolved(&resolved);
     let max_colors = config.max_colors as usize;
 
     // Fast path: image already has ≤max_colors unique colors
@@ -993,7 +964,7 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
             .map(|c| crate::packed::Rgb8::new(c.r, c.g, c.b))
             .collect();
         let centroids = simd::batch_oklab_with_transform(&rgb_colors, transform);
-        let pal = if tuning.alpha_mode == AlphaMode::Full {
+        let pal = if resolved.alpha_mode == AlphaMode::Full {
             let centroids = centroids
                 .into_iter()
                 .zip(&exact_colors)
@@ -1002,14 +973,14 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
             palette::Palette::from_centroids_alpha_in(
                 centroids,
                 has_transparent,
-                tuning.sort_strategy,
+                resolved.sort_strategy,
                 transform.clone(),
             )
         } else {
             palette::Palette::from_centroids_sorted_in(
                 centroids,
                 has_transparent,
-                tuning.sort_strategy,
+                resolved.sort_strategy,
                 transform.clone(),
             )
         };
@@ -1018,18 +989,18 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
             pixels,
             &pal,
             transparent_idx,
-            tuning.alpha_mode == AlphaMode::Full,
+            resolved.alpha_mode == AlphaMode::Full,
             stop,
         )
         .at()
         .at_str("map exact RGBA palette")?;
-        let pal = if tuning.gif_frequency_reorder {
+        let pal = if resolved.gif_frequency_reorder {
             palette::reorder_by_frequency(&pal, &mut indices)
         } else {
             pal
         };
-        let mpe_result = if needs_metric {
-            if tuning.alpha_mode == AlphaMode::Binary && exact_colors.iter().any(|c| c.a != 255) {
+        let mpe_result = if resolved.needs_metric {
+            if resolved.alpha_mode == AlphaMode::Binary && exact_colors.iter().any(|c| c.a != 255) {
                 Some(
                     metric::compute_mpe_rgba_with_transform_and_stop(
                         pixels,
@@ -1061,13 +1032,9 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
         });
     }
 
-    let use_masking = matches!(effective_quality, Quality::Balanced | Quality::Best);
-    let use_viterbi = matches!(effective_quality, Quality::Best);
-    let kmeans_iters: usize = match effective_quality {
-        Quality::Best => 8,
-        Quality::Balanced => 2,
-        Quality::Fast => 0,
-    };
+    let use_masking = resolved.use_masking;
+    let use_viterbi = resolved.use_viterbi;
+    let kmeans_iters = resolved.kmeans_iters;
 
     report.masking(use_masking, kmeans_iters);
 
@@ -1082,9 +1049,9 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
         vec![1.0f32; pixels.len()]
     };
 
-    let (pal, mut indices) = if tuning.alpha_mode == AlphaMode::Full {
+    let (pal, mut indices) = if resolved.alpha_mode == AlphaMode::Full {
         // Full alpha quantization: 4D OKLabA pipeline
-        let pal = if quality_first {
+        let pal = if resolved.quality_first {
             let pal_weights = if use_masking {
                 gentle_aq_weights(&weights)
             } else {
@@ -1103,13 +1070,12 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
                 .at()
                 .at_str("split and refine alpha palette")?;
             if kmeans_iters > 0 {
-                let samples = macqueen_samples(config, effective_quality);
                 centroids = median_cut::refine_macqueen_alpha_from_labs(
                     centroids,
                     pixels,
                     &labs,
                     &pal_weights,
-                    samples,
+                    resolved.macqueen_samples,
                     stop,
                 )
                 .at()
@@ -1119,7 +1085,7 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
             palette::Palette::from_centroids_alpha_in(
                 centroids,
                 has_transparent,
-                tuning.sort_strategy,
+                resolved.sort_strategy,
                 transform.clone(),
             )
         } else {
@@ -1143,7 +1109,7 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
                     &labs,
                     &weights,
                     kmeans_iters,
-                    config.kmeans_sample_cap,
+                    resolved.kmeans_sample_cap,
                     stop,
                 )
                 .at()
@@ -1156,31 +1122,19 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
             palette::Palette::from_centroids_alpha_in(
                 centroids,
                 has_transparent,
-                tuning.sort_strategy,
+                resolved.sort_strategy,
                 transform.clone(),
             )
         };
 
-        let viterbi_lambda = if use_masking {
-            config
-                .viterbi_lambda
-                .unwrap_or(match effective_run_priority {
-                    remap::RunPriority::Quality => 0.0,
-                    remap::RunPriority::Balanced => 0.01,
-                    remap::RunPriority::Compression => 0.02,
-                })
-                * tuning.viterbi_lambda_scale
-        } else {
-            config.viterbi_lambda.unwrap_or(0.0)
-        };
         let dither_params = dither::DitherParams {
             width,
             height,
             weights: &weights,
             palette: &pal,
-            mode: effective_config.resolved_dither_mode(),
-            run_priority: effective_run_priority,
-            dither_strength: tuning.dither_strength,
+            mode: resolved.dither_mode,
+            run_priority: resolved.run_priority,
+            dither_strength: resolved.dither_strength,
             prev_indices: None,
             precomputed_labs: Some(&labs),
         };
@@ -1189,8 +1143,10 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
             .at()
             .at_str("dither with alpha diffusion")?;
 
-        if viterbi_lambda > 0.0 {
-            report.refinement(viterbi_lambda, use_viterbi);
+        let skip_viterbi_for_joint =
+            cfg!(feature = "joint") && resolved.use_joint && use_viterbi && pal.len() > 16;
+        if resolved.run_lambda > 0.0 && !skip_viterbi_for_joint {
+            report.refinement(resolved.run_lambda, use_viterbi);
             if use_viterbi {
                 remap::viterbi_refine_rgba_with_labs(
                     pixels,
@@ -1200,7 +1156,7 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
                     &weights,
                     &pal,
                     &mut indices,
-                    viterbi_lambda,
+                    resolved.run_lambda,
                     stop,
                 )
                 .at()
@@ -1214,7 +1170,7 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
                     &weights,
                     &pal,
                     &mut indices,
-                    viterbi_lambda,
+                    resolved.run_lambda,
                     stop,
                 )
                 .at()
@@ -1225,7 +1181,7 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
         (pal, indices)
     } else {
         // Binary transparency: opaque pipeline with transparent index
-        let pal = if quality_first {
+        let pal = if resolved.quality_first {
             let pal_weights = if use_masking {
                 gentle_aq_weights(&weights)
             } else {
@@ -1248,13 +1204,12 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
                 .at()
                 .at_str("split and refine RGBA palette")?;
             if kmeans_iters > 0 {
-                let samples = macqueen_samples(config, effective_quality);
                 centroids = median_cut::refine_macqueen_rgba_from_labs(
                     centroids,
                     pixels,
                     &labs,
                     &pal_weights,
-                    samples,
+                    resolved.macqueen_samples,
                     stop,
                 )
                 .at()
@@ -1264,7 +1219,7 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
             let mut pal = palette::Palette::from_centroids_sorted_in(
                 centroids,
                 has_transparent,
-                tuning.sort_strategy,
+                resolved.sort_strategy,
                 transform.clone(),
             );
             pal.build_nn_cache();
@@ -1290,7 +1245,7 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
                     &labs,
                     &weights,
                     kmeans_iters,
-                    config.kmeans_sample_cap,
+                    resolved.kmeans_sample_cap,
                     transform,
                     stop,
                 )
@@ -1304,33 +1259,21 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
             let mut pal = palette::Palette::from_centroids_sorted_in(
                 centroids,
                 has_transparent,
-                tuning.sort_strategy,
+                resolved.sort_strategy,
                 transform.clone(),
             );
             pal.build_nn_cache();
             pal
         };
 
-        let viterbi_lambda = if use_masking {
-            config
-                .viterbi_lambda
-                .unwrap_or(match effective_run_priority {
-                    remap::RunPriority::Quality => 0.0,
-                    remap::RunPriority::Balanced => 0.01,
-                    remap::RunPriority::Compression => 0.02,
-                })
-                * tuning.viterbi_lambda_scale
-        } else {
-            config.viterbi_lambda.unwrap_or(0.0)
-        };
         let dither_params = dither::DitherParams {
             width,
             height,
             weights: &weights,
             palette: &pal,
-            mode: effective_config.resolved_dither_mode(),
-            run_priority: effective_run_priority,
-            dither_strength: tuning.dither_strength,
+            mode: resolved.dither_mode,
+            run_priority: resolved.run_priority,
+            dither_strength: resolved.dither_strength,
             prev_indices: None,
             precomputed_labs: Some(&labs),
         };
@@ -1339,8 +1282,10 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
             .at()
             .at_str("dither RGBA")?;
 
-        if viterbi_lambda > 0.0 {
-            report.refinement(viterbi_lambda, use_viterbi);
+        let skip_viterbi_for_joint =
+            cfg!(feature = "joint") && resolved.use_joint && use_viterbi && pal.len() > 16;
+        if resolved.run_lambda > 0.0 && !skip_viterbi_for_joint {
+            report.refinement(resolved.run_lambda, use_viterbi);
             if use_viterbi {
                 remap::viterbi_refine_rgba_with_labs(
                     pixels,
@@ -1350,7 +1295,7 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
                     &weights,
                     &pal,
                     &mut indices,
-                    viterbi_lambda,
+                    resolved.run_lambda,
                     stop,
                 )
                 .at()
@@ -1364,7 +1309,7 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
                     &weights,
                     &pal,
                     &mut indices,
-                    viterbi_lambda,
+                    resolved.run_lambda,
                     stop,
                 )
                 .at()
@@ -1376,7 +1321,7 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
     };
 
     // GIF frequency reorder (post-dither)
-    let pal = if tuning.gif_frequency_reorder {
+    let pal = if resolved.gif_frequency_reorder {
         palette::reorder_by_frequency(&pal, &mut indices)
     } else {
         pal
@@ -1394,7 +1339,7 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
             stop,
         )
     };
-    let mpe_result = if needs_metric {
+    let mpe_result = if resolved.needs_metric {
         Some(measure(&indices).at().at_str("measure RGBA quality")?)
     } else {
         None
@@ -1407,11 +1352,8 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
 
     // Joint deflate+quantization optimization
     #[cfg(feature = "joint")]
-    let (indices, mpe_result) = if matches!(
-        config.output_format,
-        OutputFormat::PngJoint | OutputFormat::PngMinSize
-    ) {
-        report.joint(config.joint_tolerance);
+    let (indices, mpe_result) = if resolved.use_joint {
+        report.joint(resolved.joint_lambda);
         let optimized = joint::optimize_rgba_with_labs(
             pixels,
             &labs,
@@ -1421,12 +1363,13 @@ fn quantize_rgba_impl<S: dispatch::Sink>(
             &pal,
             &indices,
             config.joint_deflate_effort,
-            config.joint_tolerance,
+            resolved.joint_lambda,
+            resolved.joint_min_budget_floor,
             stop,
         )
         .at()
         .at_str("optimize RGBA for DEFLATE")?;
-        let mpe_result = if needs_metric && optimized != indices {
+        let mpe_result = if resolved.needs_metric && optimized != indices {
             Some(
                 measure(&optimized)
                     .at()

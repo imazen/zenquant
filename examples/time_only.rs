@@ -4,7 +4,7 @@
 //!   cargo run --example time_only --release -- [image_dir] [max_images]
 
 use std::time::Instant;
-use zenquant::{OutputFormat, Quality, QuantizeConfig};
+use zenquant::{Effort, OutputFormat, QuantizeConfig};
 
 fn codec_corpus_dir() -> std::path::PathBuf {
     let dir = std::path::PathBuf::from(
@@ -64,11 +64,11 @@ fn main() {
     let configs = [
         (
             "fast",
-            QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Fast),
+            QuantizeConfig::new(OutputFormat::Png).with_effort(Effort::Fast),
         ),
         (
             "balanced",
-            QuantizeConfig::new(OutputFormat::Png).with_quality(Quality::Balanced),
+            QuantizeConfig::new(OutputFormat::Png).with_effort(Effort::Balanced),
         ),
         ("best", QuantizeConfig::new(OutputFormat::Png)),
     ];

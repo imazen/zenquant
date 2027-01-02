@@ -4,7 +4,7 @@
 //! [`QuantizeError::Cancelled`] at a phase boundary, while
 //! [`enough::Unstoppable`] must let the quantization run to completion.
 
-use zenquant::{OutputFormat, Quality, QuantizeConfig, QuantizeError};
+use zenquant::{Effort, OutputFormat, QuantizeConfig, QuantizeError};
 
 /// Build a many-color RGBA gradient so the quantizer can't take the
 /// "image already fits in the palette" fast path (which would short-circuit
@@ -30,7 +30,7 @@ fn cancelled_stop_returns_cancelled_error() {
     // phase-boundary `stop.check()` is reached. max_colors well below the
     // gradient's unique-color count avoids the exact-palette fast path.
     let config = QuantizeConfig::new(OutputFormat::Png)
-        .with_quality(Quality::Best)
+        .with_effort(Effort::Best)
         .with_max_colors(16);
 
     let stop = almost_enough::Stopper::cancelled();
@@ -47,7 +47,7 @@ fn unstoppable_completes_ok() {
     let (width, height) = (32, 32);
     let pixels = gradient_rgba(width, height);
     let config = QuantizeConfig::new(OutputFormat::Png)
-        .with_quality(Quality::Best)
+        .with_effort(Effort::Best)
         .with_max_colors(16);
 
     let result =

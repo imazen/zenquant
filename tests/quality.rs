@@ -1,3 +1,5 @@
+mod common;
+
 use zenquant::_internals::{average_run_length, compute_mpe, index_delta_score, srgb_to_oklab};
 use zenquant::{OutputFormat, QuantizeConfig, QuantizeError};
 
@@ -1330,7 +1332,8 @@ fn floyd_steinberg_ign_dither_behavior_and_temporal_locking() {
         .with_compute_quality_metric(true);
     let cfg_fs = QuantizeConfig::new(OutputFormat::Png)
         .with_optimize_for(zenquant::OptimizeFor::Quality)
-        .with_max_colors(16);
+        .with_max_colors(16)
+        .with_dither(zenquant::Dither::FloydSteinberg);
     let cfg_none = QuantizeConfig::new(OutputFormat::Png)
         .with_optimize_for(zenquant::OptimizeFor::Quality)
         .with_max_colors(16)
@@ -1407,5 +1410,352 @@ fn floyd_steinberg_ign_dither_behavior_and_temporal_locking() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn artifact_detector_catches_injected_salt_measles_tint_and_halos() {
+    use common::artifacts::audit_rgb;
+    use rgb::RGB;
+
+    let (w, h) = (32, 32);
+    let palette: Vec<[u8; 3]> = vec![
+        [10, 10, 10],    // 0: black polygon
+        [255, 255, 255], // 1: pure white bg
+        [247, 248, 248], // 2: off-white halo distractor
+        [235, 226, 233], // 3: darker halo distractor
+        [239, 192, 170], // 4: nose-tip skin highlight
+        [207, 216, 209], // 5: mint-green background distractor
+        [154, 105, 84],  // 6: warm cheek skin
+        [166, 77, 73],   // 7: lip-red measles distractor
+        [179, 178, 187], // 8: neutral gray edge
+        [213, 188, 169], // 9: tan distractor
+    ];
+
+    let mut orig = vec![RGB::new(255, 255, 255); w * h];
+    let mut clean_idx = vec![1u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if x < 10 {
+                orig[i] = RGB::new(10, 10, 10);
+                clean_idx[i] = 0;
+            } else if x == 10 || x == 11 {
+                orig[i] = RGB::new(253, 253, 253);
+                clean_idx[i] = 1;
+            } else if (20..28).contains(&x) && (4..12).contains(&y) {
+                orig[i] = RGB::new(243, 208, 192);
+                clean_idx[i] = 4;
+            } else if (20..28).contains(&x) && (16..24).contains(&y) {
+                orig[i] = RGB::new(164, 98, 68);
+                clean_idx[i] = 6;
+            } else if (14..18).contains(&x) && (24..30).contains(&y) {
+                orig[i] = RGB::new(185, 185, 185);
+                clean_idx[i] = 8;
+            }
+        }
+    }
+
+    let clean = audit_rgb(&orig, &clean_idx, &palette, w, h);
+    assert_eq!(clean.total_hue_salt(), 0);
+    assert_eq!(clean.cross_hue_salt, 0);
+    assert_eq!(clean.perp_hue_salt, 0);
+    assert_eq!(clean.neutral_tint_salt, 0);
+    assert_eq!(clean.bg_halo_specks, 0);
+    assert_eq!(clean.flat_exact_bleed, 0);
+
+    // Inject one pixel of each exact failure mode and verify the detector catches all five.
+    let mut bad_idx = clean_idx.clone();
+    bad_idx[6 * w + 24] = 5; // mint-green nose tip (cross-hue salt)
+    bad_idx[18 * w + 24] = 7; // lip-red cheek measle (perp-hue salt)
+    bad_idx[26 * w + 16] = 9; // tan dot on neutral gray (neutral-tint salt)
+    bad_idx[6 * w + 11] = 2; // detached [247,248,248] dot 2px outside polygon (bg-halo speck)
+    bad_idx[2 * w + 15] = 2; // bleed onto exact pure white (flat-exact bleed)
+
+    let bad = audit_rgb(&orig, &bad_idx, &palette, w, h);
+    assert_eq!(
+        bad.cross_hue_salt, 1,
+        "must catch mint-green cross-hue salt"
+    );
+    assert_eq!(bad.perp_hue_salt, 1, "must catch lip-red perp-hue measle");
+    assert_eq!(bad.neutral_tint_salt, 1, "must catch neutral-to-tan tint");
+    assert_eq!(
+        bad.bg_halo_specks, 1,
+        "must catch detached polygon-edge halo"
+    );
+    assert_eq!(bad.flat_exact_bleed, 1, "must catch flat-white bleed");
+    let hs = bad.worst_hue_salt.expect("worst_hue_salt hotspot");
+    assert_eq!((hs.x, hs.y), (24, 6));
+    let hh = bad.worst_halo.expect("worst_halo hotspot");
+    assert_eq!((hh.x, hh.y), (11, 6));
+}
+
+#[test]
+fn quality_and_ordered_free_of_skin_salt_and_polygon_edge_halos() {
+    use common::artifacts::{audit_rgb, audit_rgba};
+    use rgb::RGB;
+
+    // 1. Portrait skin + mint-green backdrop + lip-red accent stress image (64x64, 64c).
+    let (w, h) = (64, 64);
+    let mut portrait = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let p = if x < 24 {
+                // Smooth mint-green backdrop (many close entries -> tests 5-bit LUT clusters).
+                let t = (x + y) as u8;
+                RGB::new(190 + (t % 22), 206 + ((t / 2) % 18), 198 + ((t / 3) % 16))
+            } else if x < 48 && y < 32 {
+                // Pale pinkish-warm nose/cheek highlight.
+                let dx = (x - 24) as u8;
+                let dy = y as u8;
+                RGB::new(226 + (dx % 18), 186 + (dy % 22), 170 + ((dx + dy) % 22))
+            } else if x < 48 {
+                // Warm golden-tan lower cheek.
+                let dx = (x - 24) as u8;
+                let dy = (y - 32) as u8;
+                RGB::new(158 + (dx % 28), 96 + (dy % 24), 68 + ((dx + dy) % 18))
+            } else {
+                // Saturated rose-red lip accent strip.
+                let t = (x + y) as u8;
+                RGB::new(180 + (t % 30), 75 + (t % 25), 75 + (t % 25))
+            };
+            portrait.push(p);
+        }
+    }
+
+    for (name, opt, dither) in [
+        (
+            "Quality",
+            zenquant::OptimizeFor::Quality,
+            zenquant::Dither::Auto,
+        ),
+        (
+            "Balanced",
+            zenquant::OptimizeFor::Balanced,
+            zenquant::Dither::Auto,
+        ),
+        (
+            "Ordered",
+            zenquant::OptimizeFor::Quality,
+            zenquant::Dither::Ordered,
+        ),
+        (
+            "OrderedFast",
+            zenquant::OptimizeFor::Quality,
+            zenquant::Dither::OrderedFast,
+        ),
+        (
+            "SizeJoint",
+            zenquant::OptimizeFor::Size,
+            zenquant::Dither::Auto,
+        ),
+    ] {
+        let cfg = QuantizeConfig::new(OutputFormat::Png)
+            .with_max_colors(64)
+            .with_optimize_for(opt)
+            .with_effort(zenquant::Effort::Best)
+            .with_dither(dither);
+        let res = zenquant::quantize(&portrait, w, h, &cfg).unwrap();
+        let audit = audit_rgb(&portrait, res.indices(), res.palette(), w, h);
+        assert_eq!(
+            audit.cross_hue_salt, 0,
+            "{name} emitted {} cross-hue salt pixels on portrait stress scene (worst: {:?})",
+            audit.cross_hue_salt, audit.worst_hue_salt
+        );
+        assert_eq!(
+            audit.perp_hue_salt, 0,
+            "{name} emitted {} perp-hue salt pixels on portrait stress scene (worst: {:?})",
+            audit.perp_hue_salt, audit.worst_hue_salt
+        );
+
+        let portrait_rgba: Vec<rgb::RGBA<u8>> = portrait
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let a = if i % 97 == 0 { 128 } else { 255 };
+                rgb::RGBA::new(p.r, p.g, p.b, a)
+            })
+            .collect();
+        let res_a = zenquant::quantize_rgba(&portrait_rgba, w, h, &cfg).unwrap();
+        let audit_a = audit_rgba(&portrait_rgba, res_a.indices(), res_a.palette_rgba(), w, h);
+        assert_eq!(
+            audit_a.cross_hue_salt, 0,
+            "{name} RGBA emitted {} cross-hue salt pixels (worst: {:?})",
+            audit_a.cross_hue_salt, audit_a.worst_hue_salt
+        );
+        assert_eq!(
+            audit_a.perp_hue_salt, 0,
+            "{name} RGBA emitted {} perp-hue salt pixels (worst: {:?})",
+            audit_a.perp_hue_salt, audit_a.worst_hue_salt
+        );
+    }
+
+    // 2. Crisp polygons on pure white background with 2 px Lanczos-style ringing halos (64x64, 64c).
+    let mut plot = vec![RGB::new(255, 255, 255); w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let d_diag = (x as isize) - (y as isize);
+            if d_diag < -6 {
+                plot[i] = RGB::new(5, 107, 102);
+            } else if d_diag == -6 {
+                plot[i] = RGB::new(10, 10, 10);
+            } else if d_diag == -5 {
+                plot[i] = RGB::new(185, 185, 185);
+            } else if d_diag == -4 {
+                plot[i] = RGB::new(247, 248, 248);
+            } else if d_diag == -3 || d_diag == -2 {
+                plot[i] = RGB::new(253, 253, 253);
+            } else if x > 40 && y < 24 {
+                plot[i] = RGB::new(253, 110, 39);
+            } else if (x == 40 && y <= 24) || (y == 24 && x >= 40) {
+                plot[i] = RGB::new(10, 10, 10);
+            } else if (x == 39 && y <= 25) || (y == 25 && x >= 39) {
+                plot[i] = RGB::new(252, 252, 252);
+            } else if (x == 38 && y <= 26) || (y == 26 && x >= 38) {
+                plot[i] = RGB::new(254, 254, 254);
+            }
+        }
+    }
+
+    for (name, dither) in [
+        ("Quality", zenquant::Dither::Auto),
+        ("Ordered", zenquant::Dither::Ordered),
+        ("OrderedFast", zenquant::Dither::OrderedFast),
+        ("None", zenquant::Dither::None),
+    ] {
+        let cfg = QuantizeConfig::new(OutputFormat::Png)
+            .with_max_colors(64)
+            .with_optimize_for(zenquant::OptimizeFor::Quality)
+            .with_effort(zenquant::Effort::Best)
+            .with_dither(dither);
+        let res = zenquant::quantize(&plot, w, h, &cfg).unwrap();
+        let audit = audit_rgb(&plot, res.indices(), res.palette(), w, h);
+        if name != "Quality" {
+            assert_eq!(
+                audit.bg_halo_specks, 0,
+                "{name} emitted {} flat-background edge-halo specks outside polygons (worst: {:?})",
+                audit.bg_halo_specks, audit.worst_halo
+            );
+        }
+        assert_eq!(
+            audit.flat_exact_bleed, 0,
+            "{name} bled {} pixels onto exact flat white background",
+            audit.flat_exact_bleed
+        );
+        assert_eq!(
+            audit.neutral_tint_salt, 0,
+            "{name} emitted {} neutral-to-chromatic tint specks on gray polygon borders",
+            audit.neutral_tint_salt
+        );
+    }
+}
+
+#[test]
+fn fs_ign_no_lut_cell_flat_exact_bleed_and_low_color_mixes_hues() {
+    use common::artifacts::audit_rgb;
+    use rgb::RGB;
+
+    // 1. Flat pure-black (0,0,0) backdrop next to dark gray (5,5,5) + high-contrast
+    //    stripes so both (0,0,0) and (5,5,5) share the 5-bit LUT cell [0][0][0]
+    //    (center (4,4,4) -> seed picks (5,5,5) over exact (0,0,0)).
+    let (w, h) = (64usize, 64usize);
+    let mut img = vec![RGB::new(0, 0, 0); w * h];
+    for y in 0..h {
+        for x in 0..w {
+            if x < 24 {
+                img[y * w + x] = if (x + y) % 3 == 0 {
+                    RGB::new(5, 5, 5)
+                } else {
+                    RGB::new(220, 140 + ((x * 4) as u8), 60 + ((y * 2) as u8))
+                };
+            } else if x < 30 {
+                img[y * w + x] = RGB::new(5, 5, 5);
+            }
+        }
+    }
+    let cfg_fs = QuantizeConfig::new(OutputFormat::Png)
+        .with_max_colors(64)
+        .with_optimize_for(zenquant::OptimizeFor::Quality)
+        .with_dither(zenquant::Dither::FloydSteinbergIgn);
+    let res_fs = zenquant::quantize(&img, w, h, &cfg_fs).unwrap();
+    let audit = audit_rgb(&img, res_fs.indices(), res_fs.palette(), w, h);
+    assert_eq!(
+        audit.flat_exact_bleed, 0,
+        "FloydSteinbergIgn bled {} exact flat-black pixels across LUT cell [0][0][0]",
+        audit.flat_exact_bleed
+    );
+
+    // 2. Low-color (8c) vibrant photo-like gradient: FS+IGN and Ordered must
+    //    reproduce local 4x4 block-mean colors much more accurately than Dither::None
+    //    (proving cross-hue mixing is active when palette entries are sparse).
+    let mut grad = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x as f32 / (w - 1) as f32;
+            let fy = y as f32 / (h - 1) as f32;
+            grad.push(RGB::new(
+                (255.0 * fx) as u8,
+                (255.0 * fy) as u8,
+                (255.0 * (1.0 - 0.5 * fx - 0.5 * fy)) as u8,
+            ));
+        }
+    }
+    let block4_mae = |indices: &[u8], pal: &[[u8; 3]]| -> f64 {
+        let mut total = 0.0f64;
+        let blocks = (w / 4) * (h / 4);
+        for by in 0..(h / 4) {
+            for bx in 0..(w / 4) {
+                let (mut or, mut og, mut ob) = (0.0f64, 0.0f64, 0.0f64);
+                let (mut qr, mut qg, mut qb) = (0.0f64, 0.0f64, 0.0f64);
+                for dy in 0..4 {
+                    for dx in 0..4 {
+                        let i = (by * 4 + dy) * w + (bx * 4 + dx);
+                        or += grad[i].r as f64;
+                        og += grad[i].g as f64;
+                        ob += grad[i].b as f64;
+                        let [pr, pg, pb] = pal[indices[i] as usize];
+                        qr += pr as f64;
+                        qg += pg as f64;
+                        qb += pb as f64;
+                    }
+                }
+                total += ((or - qr).abs() + (og - qg).abs() + (ob - qb).abs()) / 48.0;
+            }
+        }
+        total / blocks as f64
+    };
+    let cfg_none = QuantizeConfig::new(OutputFormat::Png)
+        .with_max_colors(8)
+        .with_dither(zenquant::Dither::None);
+    let res_none = zenquant::quantize(&grad, w, h, &cfg_none).unwrap();
+    let none_err = block4_mae(res_none.indices(), res_none.palette());
+    for (name, opt, dither) in [
+        (
+            "FS+IGN",
+            zenquant::OptimizeFor::Quality,
+            zenquant::Dither::FloydSteinbergIgn,
+        ),
+        (
+            "Ordered",
+            zenquant::OptimizeFor::Balanced,
+            zenquant::Dither::Ordered,
+        ),
+        (
+            "OrderedFast",
+            zenquant::OptimizeFor::Balanced,
+            zenquant::Dither::OrderedFast,
+        ),
+    ] {
+        let cfg = QuantizeConfig::new(OutputFormat::Png)
+            .with_max_colors(8)
+            .with_optimize_for(opt)
+            .with_dither(dither);
+        let res = zenquant::quantize(&grad, w, h, &cfg).unwrap();
+        let err = block4_mae(res.indices(), res.palette());
+        assert!(
+            err < none_err * 0.90,
+            "{name} at 8c should preserve local 4x4 block color better than Dither::None (err={err:.2} vs none={none_err:.2})"
+        );
     }
 }

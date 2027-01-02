@@ -6,26 +6,26 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenquant.txt 207 lines (supported surface) | zenquant.features.txt 3 added (features: color-spaces,imgref-interop,joint,rgb-interop,std) | zenquant.internal.txt 252 lines (160 hidden + 274 excluded-feature)
+# files: zenquant.txt 218 lines (supported surface) | zenquant.features.txt 3 added (features: color-spaces,imgref-interop,joint,rgb-interop,std) | zenquant.internal.txt 259 lines (165 hidden + 276 excluded-feature)
 
 ## summary
 #
 #   pub modules                                 2
-#   pub types (struct/enum/trait/alias)        14
+#   pub types (struct/enum/trait/alias)        15
 #   free functions                             20
-#   inherent methods                           47
-#   struct fields                              60
-#   enum variants                              44
+#   inherent methods                           49
+#   struct fields                              61
+#   enum variants                              50
 #   re-exports                                  5
-#   trait roster entries (type × trait)        66
-#   auto-trait-complete types                   6
+#   trait roster entries (type × trait)        77
+#   auto-trait-complete types                   7
 #   auto-trait exceptions                       5
 #
 # per-module pub lines:
-#   (root)                          158
+#   (root)                          168
 #   error                            34
 
-## items (190 lines)
+## items (200 lines)
 
 pub mod zenquant
 pub use Img
@@ -72,10 +72,17 @@ pub Dither::BlueNoise
 pub Dither::FloydSteinberg
 pub Dither::FloydSteinbergIgn
 pub Dither::None
+pub Dither::Ordered
+pub Dither::OrderedFast
 pub Dither::OrderedIgn
+#[non_exhaustive] pub enum Effort
+pub Effort::Balanced
+pub Effort::Best
+pub Effort::Fast
 #[non_exhaustive] pub enum OptimizeFor
 pub OptimizeFor::Balanced
 pub OptimizeFor::Quality
+pub OptimizeFor::Size
 #[non_exhaustive] pub enum OutputFormat
 pub OutputFormat::Gif
 pub OutputFormat::Png
@@ -127,6 +134,7 @@ pub EffectiveDispatch::alpha: &'static str
 pub EffectiveDispatch::dither: &'static str
 pub EffectiveDispatch::dither_strength: f32
 pub EffectiveDispatch::dither_used: bool
+pub EffectiveDispatch::effort: Effort
 pub EffectiveDispatch::exact_palette: bool
 pub EffectiveDispatch::format: OutputFormat
 pub EffectiveDispatch::frequency_reorder: bool
@@ -150,6 +158,8 @@ pub fn QuantizeConfig::new(OutputFormat) -> Self
 pub fn QuantizeConfig::validate_input(&self, usize, usize, usize) -> error::Result<()>
 pub fn QuantizeConfig::with_compute_quality_metric(self, bool) -> Self
 pub fn QuantizeConfig::with_dither(self, Dither) -> Self
+pub fn QuantizeConfig::with_effort(self, Effort) -> Self
+pub fn QuantizeConfig::with_joint(self, bool) -> Self
 pub fn QuantizeConfig::with_kmeans_sample_cap(self, usize) -> Self
 pub fn QuantizeConfig::with_max_colors(self, u32) -> Self
 pub fn QuantizeConfig::with_max_pixels(self, core::option::Option<usize>) -> Self
@@ -218,14 +228,15 @@ pub fn quantize_with_dispatch(&[rgb::formats::rgb::Rgb<u8>], usize, usize, &Quan
 pub fn quantize_with_stop(&[rgb::formats::rgb::Rgb<u8>], usize, usize, &QuantizeConfig, &dyn enough::Stop) -> error::Result<QuantizeResult>
 pub type Result<T> = core::result::Result<T, whereat::at::At<error::QuantizeError>> [also: error]
 
-## trait impls (11 types)
+## trait impls (12 types)
 
 DispatchError: Debug, Display, Error, Forget, Move
 Dither: Clone, Copy, Debug, Default, Eq, Forget, Hash, Move, PartialEq
 EffectiveDispatch: Clone, Debug, Forget, Move
+Effort: Clone, Copy, Debug, Default, Eq, Forget, From<Quality>, Hash, Move, PartialEq
 OptimizeFor: Clone, Copy, Debug, Default, Eq, Forget, Hash, Move, PartialEq
 OutputFormat: Clone, Copy, Debug, Eq, Forget, Hash, Move, PartialEq
-Quality: Clone, Copy, Debug, Default, Eq, Forget, Hash, Move, PartialEq
+Quality: Clone, Copy, Debug, Default, Eq, Forget, From<Effort>, Hash, Move, PartialEq
 QuantizeConfig: Clone, Debug, Forget, Move
 QuantizeResult: Debug, Forget, Move
 SceneDetector: Clone, Debug, Default, Forget, Move
@@ -234,7 +245,7 @@ error::QuantizeError: Clone, Debug, Display, Error, Forget, Move
 
 ## auto traits
 
-6 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+7 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
 DispatchError: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe
 EffectiveDispatch: !Freeze !Send !Unpin !UnwindSafe
 QuantizeResult: !Freeze !RefUnwindSafe !Send !Sync !Unpin !UnwindSafe

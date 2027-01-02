@@ -1,13 +1,15 @@
+#[cfg(test)]
 extern crate alloc;
+#[cfg(test)]
 use alloc::vec::Vec;
 
+#[cfg(test)]
 use super::{POLL_PIXELS, RowPoll};
 use crate::oklab::OKLab;
 
-///
-/// Pixels near edges (high contrast to neighbors) get reduced dither strength
-/// to prevent error diffusion from bleeding across color boundaries. Smooth
-/// areas keep full dither strength for clean gradient rendering.
+/// Reference full-image edge-aware dither map (used by unit tests to verify
+/// parity against the streaming L1-resident SIMD [`compute_dither_map_row`]).
+#[cfg(test)]
 pub(super) fn compute_dither_map(
     lab_buf: &[OKLab],
     width: usize,
@@ -117,8 +119,9 @@ pub(super) fn compute_dither_map(
 
 /// Compute one row of the edge-aware dither map directly from `&[OKLab]` into
 /// an L1-resident scratch buffer using hoisted `f32x8` SIMD on interior pixels.
-#[inline(always)]
-pub(super) fn compute_dither_map_row<T: magetypes::simd::backends::F32x8Convert>(
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+pub(crate) fn compute_dither_map_row<T: magetypes::simd::backends::F32x8Convert>(
     token: T,
     labs: &[OKLab],
     width: usize,
@@ -157,96 +160,103 @@ pub(super) fn compute_dither_map_row<T: magetypes::simd::backends::F32x8Convert>
             .max(c0.distance_sq(next_row[0]));
         out_row[0] = edge_weight(d0);
 
-        let v_low = f32x8::splat_t(token, EDGE_LOW);
-        let v_inv = f32x8::splat_t(token, INV_RANGE);
-        let v_atten = f32x8::splat_t(token, ATTEN);
-        let v_zero = f32x8::splat_t(token, 0.0);
-        let v_one = f32x8::splat_t(token, 1.0);
-
+        // Interior (1..width - 1): 8-wide SIMD with overlapping tail (zero scalar tail loop).
         let simd_end = width - 1;
-        let mut x = 1usize;
-        while x + 8 <= simd_end {
-            let mut cl = [0.0f32; 8];
-            let mut ca = [0.0f32; 8];
-            let mut cb = [0.0f32; 8];
-            let mut ll = [0.0f32; 8];
-            let mut la = [0.0f32; 8];
-            let mut lb = [0.0f32; 8];
-            let mut rl = [0.0f32; 8];
-            let mut ra = [0.0f32; 8];
-            let mut rb = [0.0f32; 8];
-            let mut ul = [0.0f32; 8];
-            let mut ua = [0.0f32; 8];
-            let mut ub = [0.0f32; 8];
-            let mut dl = [0.0f32; 8];
-            let mut da = [0.0f32; 8];
-            let mut db = [0.0f32; 8];
-            for i in 0..8 {
-                let xi = x + i;
-                let c = cur_row[xi];
-                let l = cur_row[xi - 1];
-                let r = cur_row[xi + 1];
-                let u = prev_row[xi];
-                let d = next_row[xi];
-                cl[i] = c.l;
-                ca[i] = c.a;
-                cb[i] = c.b;
-                ll[i] = l.l;
-                la[i] = l.a;
-                lb[i] = l.b;
-                rl[i] = r.l;
-                ra[i] = r.a;
-                rb[i] = r.b;
-                ul[i] = u.l;
-                ua[i] = u.a;
-                ub[i] = u.b;
-                dl[i] = d.l;
-                da[i] = d.a;
-                db[i] = d.b;
-            }
-            let vcl = f32x8::from_array_t(token, cl);
-            let vca = f32x8::from_array_t(token, ca);
-            let vcb = f32x8::from_array_t(token, cb);
+        if simd_end >= 9 {
+            let v_low = f32x8::splat_t(token, EDGE_LOW);
+            let v_inv = f32x8::splat_t(token, INV_RANGE);
+            let v_atten = f32x8::splat_t(token, ATTEN);
+            let v_zero = f32x8::splat_t(token, 0.0);
+            let v_one = f32x8::splat_t(token, 1.0);
 
-            let d_left = {
-                let x0 = vcl - f32x8::from_array_t(token, ll);
-                let x1 = vca - f32x8::from_array_t(token, la);
-                let x2 = vcb - f32x8::from_array_t(token, lb);
-                x0 * x0 + x1 * x1 + x2 * x2
-            };
-            let d_right = {
-                let x0 = vcl - f32x8::from_array_t(token, rl);
-                let x1 = vca - f32x8::from_array_t(token, ra);
-                let x2 = vcb - f32x8::from_array_t(token, rb);
-                x0 * x0 + x1 * x1 + x2 * x2
-            };
-            let d_up = {
-                let x0 = vcl - f32x8::from_array_t(token, ul);
-                let x1 = vca - f32x8::from_array_t(token, ua);
-                let x2 = vcb - f32x8::from_array_t(token, ub);
-                x0 * x0 + x1 * x1 + x2 * x2
-            };
-            let d_down = {
-                let x0 = vcl - f32x8::from_array_t(token, dl);
-                let x1 = vca - f32x8::from_array_t(token, da);
-                let x2 = vcb - f32x8::from_array_t(token, db);
-                x0 * x0 + x1 * x1 + x2 * x2
-            };
-            let max_d = d_left.max(d_right).max(d_up).max(d_down);
-            let t = ((max_d - v_low) * v_inv).max(v_zero).min(v_one);
-            let w = v_one - t * v_atten;
-            out_row[x..x + 8].copy_from_slice(&w.to_array());
-            x += 8;
-        }
-        while x < simd_end {
-            let c = cur_row[x];
-            let d = c
-                .distance_sq(cur_row[x - 1])
-                .max(c.distance_sq(cur_row[x + 1]))
-                .max(c.distance_sq(prev_row[x]))
-                .max(c.distance_sq(next_row[x]));
-            out_row[x] = edge_weight(d);
-            x += 1;
+            let mut x = 1usize;
+            loop {
+                let ix = x.min(simd_end - 8);
+                let mut cl = [0.0f32; 8];
+                let mut ca = [0.0f32; 8];
+                let mut cb = [0.0f32; 8];
+                let mut ll = [0.0f32; 8];
+                let mut la = [0.0f32; 8];
+                let mut lb = [0.0f32; 8];
+                let mut rl = [0.0f32; 8];
+                let mut ra = [0.0f32; 8];
+                let mut rb = [0.0f32; 8];
+                let mut ul = [0.0f32; 8];
+                let mut ua = [0.0f32; 8];
+                let mut ub = [0.0f32; 8];
+                let mut dl = [0.0f32; 8];
+                let mut da = [0.0f32; 8];
+                let mut db = [0.0f32; 8];
+                for i in 0..8 {
+                    let xi = ix + i;
+                    let c = cur_row[xi];
+                    let l = cur_row[xi - 1];
+                    let r = cur_row[xi + 1];
+                    let u = prev_row[xi];
+                    let d = next_row[xi];
+                    cl[i] = c.l;
+                    ca[i] = c.a;
+                    cb[i] = c.b;
+                    ll[i] = l.l;
+                    la[i] = l.a;
+                    lb[i] = l.b;
+                    rl[i] = r.l;
+                    ra[i] = r.a;
+                    rb[i] = r.b;
+                    ul[i] = u.l;
+                    ua[i] = u.a;
+                    ub[i] = u.b;
+                    dl[i] = d.l;
+                    da[i] = d.a;
+                    db[i] = d.b;
+                }
+                let vcl = f32x8::from_array_t(token, cl);
+                let vca = f32x8::from_array_t(token, ca);
+                let vcb = f32x8::from_array_t(token, cb);
+
+                let d_left = {
+                    let x0 = vcl - f32x8::from_array_t(token, ll);
+                    let x1 = vca - f32x8::from_array_t(token, la);
+                    let x2 = vcb - f32x8::from_array_t(token, lb);
+                    x0 * x0 + x1 * x1 + x2 * x2
+                };
+                let d_right = {
+                    let x0 = vcl - f32x8::from_array_t(token, rl);
+                    let x1 = vca - f32x8::from_array_t(token, ra);
+                    let x2 = vcb - f32x8::from_array_t(token, rb);
+                    x0 * x0 + x1 * x1 + x2 * x2
+                };
+                let d_up = {
+                    let x0 = vcl - f32x8::from_array_t(token, ul);
+                    let x1 = vca - f32x8::from_array_t(token, ua);
+                    let x2 = vcb - f32x8::from_array_t(token, ub);
+                    x0 * x0 + x1 * x1 + x2 * x2
+                };
+                let d_down = {
+                    let x0 = vcl - f32x8::from_array_t(token, dl);
+                    let x1 = vca - f32x8::from_array_t(token, da);
+                    let x2 = vcb - f32x8::from_array_t(token, db);
+                    x0 * x0 + x1 * x1 + x2 * x2
+                };
+                let max_d = d_left.max(d_right).max(d_up).max(d_down);
+                let t = ((max_d - v_low) * v_inv).max(v_zero).min(v_one);
+                let w = v_one - t * v_atten;
+                out_row[ix..ix + 8].copy_from_slice(&w.to_array());
+                if ix + 8 == simd_end {
+                    break;
+                }
+                x += 8;
+            }
+        } else {
+            for x in 1..simd_end {
+                let c = cur_row[x];
+                let d = c
+                    .distance_sq(cur_row[x - 1])
+                    .max(c.distance_sq(cur_row[x + 1]))
+                    .max(c.distance_sq(prev_row[x]))
+                    .max(c.distance_sq(next_row[x]));
+                out_row[x] = edge_weight(d);
+            }
         }
 
         let last = width - 1;

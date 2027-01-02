@@ -356,6 +356,7 @@ pub(crate) fn wu_quantize_with_stop(
     // Each box: (start, end, variance) — contiguous range in `indices`
     let mut boxes: Vec<(usize, usize, f64)> = vec![(0, n, initial_var)];
     let mut buf: Vec<usize> = Vec::with_capacity(n);
+    let mut sort_buf: Vec<(f32, u32)> = Vec::with_capacity(n);
     let mut best_sorted: Vec<usize> = Vec::with_capacity(n);
 
     while boxes.len() < max_colors {
@@ -400,11 +401,11 @@ pub(crate) fn wu_quantize_with_stop(
         let mut best_split = 1usize;
 
         for axis in 0..3u8 {
-            buf.sort_unstable_by(|&a, &b| {
-                get_axis_3d(&histogram[a].0, axis)
-                    .partial_cmp(&get_axis_3d(&histogram[b].0, axis))
-                    .unwrap_or(core::cmp::Ordering::Equal)
-            });
+            sort_buf.clear();
+            for &i in &buf {
+                sort_buf.push((get_axis_3d(&histogram[i].0, axis), i as u32));
+            }
+            crate::simd::sort_f32_u32(&mut sort_buf);
 
             // Running left accumulation
             let mut lw = 0.0f64;
@@ -416,7 +417,7 @@ pub(crate) fn wu_quantize_with_stop(
             let mut lb2 = 0.0f64;
 
             for pos in 0..m - 1 {
-                let i = buf[pos];
+                let i = sort_buf[pos].1 as usize;
                 let (lab, w) = &histogram[i];
                 let w64 = *w as f64;
                 lw += w64;
@@ -449,7 +450,7 @@ pub(crate) fn wu_quantize_with_stop(
                     best_var = total;
                     best_split = pos + 1;
                     best_sorted.clear();
-                    best_sorted.extend_from_slice(&buf);
+                    best_sorted.extend(sort_buf.iter().map(|&(_, idx)| idx as usize));
                 }
             }
         }
@@ -724,6 +725,7 @@ pub fn wu_quantize_alpha(
 
     let mut boxes: Vec<(usize, usize, f64)> = vec![(0, n, initial_var)];
     let mut buf: Vec<usize> = Vec::with_capacity(n);
+    let mut sort_buf: Vec<(f32, u32)> = Vec::with_capacity(n);
     let mut best_sorted: Vec<usize> = Vec::with_capacity(n);
 
     while boxes.len() < max_colors {
@@ -776,11 +778,11 @@ pub fn wu_quantize_alpha(
         let mut best_split = 1usize;
 
         for axis in 0..4u8 {
-            buf.sort_unstable_by(|&a, &b| {
-                get_axis_4d(&histogram[a].0, axis)
-                    .partial_cmp(&get_axis_4d(&histogram[b].0, axis))
-                    .unwrap_or(core::cmp::Ordering::Equal)
-            });
+            sort_buf.clear();
+            for &i in &buf {
+                sort_buf.push((get_axis_4d(&histogram[i].0, axis), i as u32));
+            }
+            crate::simd::sort_f32_u32(&mut sort_buf);
 
             let mut lw = 0.0f64;
             let mut ll = 0.0f64;
@@ -793,7 +795,7 @@ pub fn wu_quantize_alpha(
             let mut lal2 = 0.0f64;
 
             for pos in 0..m - 1 {
-                let i = buf[pos];
+                let i = sort_buf[pos].1 as usize;
                 let (laba, w) = &histogram[i];
                 let w64 = *w as f64;
                 lw += w64;
@@ -835,7 +837,7 @@ pub fn wu_quantize_alpha(
                     best_var = total;
                     best_split = pos + 1;
                     best_sorted.clear();
-                    best_sorted.extend_from_slice(&buf);
+                    best_sorted.extend(sort_buf.iter().map(|&(_, idx)| idx as usize));
                 }
             }
         }
@@ -1016,8 +1018,9 @@ fn fill_centroid_nbr_blocks(
             b0: [f32::INFINITY; 8],
             idx0: [0u8; 8],
             quarter_sep_8,
+            quarter_sep_16: 0.0,
             count: count as u8,
-            _pad0: [0u8; 19],
+            _pad0: [0u8; 15],
             l1: [f32::INFINITY; 8],
             a1: [f32::INFINITY; 8],
             b1: [f32::INFINITY; 8],
@@ -1350,7 +1353,7 @@ fn refine_rgba_assign_tier(
 
 /// Pixel-level k-means refinement using pre-computed OKLab values.
 ///
-/// Same as [`refine_against_pixels`] but skips the sRGB→OKLab batch conversion.
+/// Skips the sRGB→OKLab batch conversion by accepting pre-converted `labs`.
 /// The `pixels` parameter is still needed for the sRGB NN cache lookup.
 #[cfg(any(test, feature = "_dev"))]
 pub fn refine_against_pixels_from_labs(
@@ -1739,8 +1742,9 @@ fn macqueen_3d_tier(
                     .bitmask();
                 if m < $best_d {
                     $best_d = m;
-                    let mut winner_orig = u8::MAX;
-                    let mut winner_lane = 0usize;
+                    let mut winner_lane = mask.trailing_zeros() as usize;
+                    let mut winner_orig = c.orig_idx[winner_lane];
+                    mask &= mask - 1;
                     while mask != 0 {
                         let lane = mask.trailing_zeros() as usize;
                         mask &= mask - 1;
@@ -1910,13 +1914,13 @@ fn refine_macqueen_3d(
     crate::error::check_stop(stop)?;
 
     // Sort centroids by initial L so each 8-wide chunk covers a tight L slab.
-    let mut order: Vec<usize> = (0..k).collect();
-    order.sort_unstable_by(|&a, &b| {
-        centroids[a]
-            .l
-            .total_cmp(&centroids[b].l)
-            .then_with(|| a.cmp(&b))
-    });
+    let mut order_keys: Vec<(f32, u32)> = centroids
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.l, i as u32))
+        .collect();
+    crate::simd::sort_f32_u32(&mut order_keys);
+    let order: Vec<usize> = order_keys.iter().map(|&(_, i)| i as usize).collect();
 
     let num_chunks = k.div_ceil(8);
     let mut chunks = vec![
@@ -2246,26 +2250,20 @@ fn build_centroid_neighbors(centroids: &[OKLab]) -> Vec<[u8; 16]> {
 fn rebuild_neighbors_for(i: usize, centroids: &[OKLab], out: &mut [u8; 16]) {
     const K: usize = 16;
 
-    let mut dists = [(0u8, 0.0f32); 256];
+    let mut dists = [(0.0f32, 0u32); 256];
     let mut len = 0usize;
     let ci = centroids[i];
     for (j, &cj) in centroids.iter().enumerate() {
         if j != i {
-            dists[len] = (j as u8, ci.distance_sq(cj));
+            dists[len] = (ci.distance_sq(cj), j as u32);
             len += 1;
         }
     }
     let slice = &mut dists[..len];
     let count = len.min(K);
-    if len > count {
-        slice.select_nth_unstable_by(count, |a, b| {
-            a.1.partial_cmp(&b.1).unwrap_or(core::cmp::Ordering::Equal)
-        });
-    }
-    slice[..count]
-        .sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(core::cmp::Ordering::Equal));
+    crate::simd::sort_f32_u32(slice);
     for k in 0..count {
-        out[k] = slice[k].0;
+        out[k] = slice[k].1 as u8;
     }
 }
 
@@ -3144,5 +3142,97 @@ mod interrupted_refinement_tests {
         let err = wu_quantize_with_stop(hist, 16, true, &StopAfter(AtomicUsize::new(3)))
             .expect_err("wu must cancel");
         assert!(matches!(err.error(), crate::QuantizeError::Cancelled(_)));
+    }
+
+    #[test]
+    fn macqueen_3d_256_centroids_hits_index_255_and_matches_scalar_bruteforce() {
+        // 256 centroids with index 255 at bright white (L=0.99, a=0.05, b=-0.05)
+        // so samples near index 255 MUST update centroid 255 (not lane 0).
+        let seeds: Vec<OKLab> = (0..256)
+            .map(|i| {
+                let l = i as f32 / 260.0;
+                let a = ((i % 16) as f32 - 7.5) * 0.01;
+                let b = ((i / 16) as f32 - 7.5) * 0.01;
+                OKLab::new(l, a, b)
+            })
+            .collect();
+        // Put half of the samples right next to centroid 255 (shifted slightly) and
+        // half spread across the palette.
+        let labs: Vec<OKLab> = (0..2048)
+            .map(|i| {
+                if i % 2 == 0 {
+                    let c = seeds[255];
+                    OKLab::new(c.l + 0.012, c.a + 0.008, c.b - 0.006)
+                } else {
+                    let c = seeds[i % 256];
+                    OKLab::new(c.l + 0.001, c.a - 0.001, c.b + 0.001)
+                }
+            })
+            .collect();
+        let weights = vec![1.0f32; labs.len()];
+        let samples = 4096usize;
+
+        let got = refine_macqueen_from_labs(
+            seeds.clone(),
+            &labs,
+            &weights,
+            samples,
+            &enough::Unstoppable,
+        )
+        .unwrap();
+
+        // Scalar brute-force reference matching the exact LCG + update equations.
+        let mut expected = seeds.clone();
+        let mut counts = vec![0.0f32; 256];
+        let mut state = MACQUEEN_SEED;
+        let run_samples = labs.len().min(samples);
+        for _ in 0..run_samples {
+            let idx = macqueen_next_idx(&mut state, labs.len());
+            let lab = labs[idx];
+            let w = weights[idx];
+            let mut best = 0usize;
+            let mut best_d = f32::INFINITY;
+            for (ci, c) in expected.iter().enumerate() {
+                let d = lab.distance_sq(*c);
+                if d < best_d {
+                    best_d = d;
+                    best = ci;
+                }
+            }
+            counts[best] += w;
+            let rate = if counts[best] > 0.0 {
+                (w / counts[best].sqrt()).min(1.0)
+            } else {
+                0.0
+            };
+            expected[best].l += rate * (lab.l - expected[best].l);
+            expected[best].a += rate * (lab.a - expected[best].a);
+            expected[best].b += rate * (lab.b - expected[best].b);
+        }
+
+        // Centroid 255 must have moved toward the shifted samples!
+        assert!(
+            (got[255].l - seeds[255].l).abs() > 0.005,
+            "centroid 255 did not move: seed={:?} got={:?}",
+            seeds[255],
+            got[255]
+        );
+        for i in 0..256 {
+            assert_eq!(
+                got[i].l.to_bits(),
+                expected[i].l.to_bits(),
+                "L mismatch at centroid {i}"
+            );
+            assert_eq!(
+                got[i].a.to_bits(),
+                expected[i].a.to_bits(),
+                "a mismatch at centroid {i}"
+            );
+            assert_eq!(
+                got[i].b.to_bits(),
+                expected[i].b.to_bits(),
+                "b mismatch at centroid {i}"
+            );
+        }
     }
 }

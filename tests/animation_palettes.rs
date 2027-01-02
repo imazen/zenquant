@@ -96,11 +96,11 @@ fn transparent_only_palette_rejects_visible_pixels_without_panicking() {
         OutputFormat::WebpLossless,
     ] {
         for quality in [
-            zenquant::Quality::Fast,
-            zenquant::Quality::Balanced,
-            zenquant::Quality::Best,
+            zenquant::Effort::Fast,
+            zenquant::Effort::Balanced,
+            zenquant::Effort::Best,
         ] {
-            let config = QuantizeConfig::new(format).with_quality(quality);
+            let config = QuantizeConfig::new(format).with_effort(quality);
             let shared =
                 zenquant::build_palette_rgba(&[ImgRef::new(&clear, 7, 5)], &config).unwrap();
             // An opaque caller cannot be mapped to the transparent entry.

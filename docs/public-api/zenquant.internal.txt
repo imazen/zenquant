@@ -15,17 +15,17 @@
 #   free functions                             75
 #   inherent methods                           65
 #   struct fields                              56
-#   enum variants                              40
+#   enum variants                              46
 #   re-exports                                  2
-#   trait roster entries (type × trait)        60
+#   trait roster entries (type × trait)        61
 #   auto-trait-complete types                   6
 #   auto-trait exceptions                       5
 #
 # per-module pub lines:
 #   (root)                           29
-#   _dev                             96
-#   _internals                       27
-#   dither                           28
+#   _dev                             98
+#   _internals                       29
+#   dither                           30
 #   histogram                        15
 #   masking                           6
 #   median_cut                        8
@@ -34,7 +34,7 @@
 #   palette                          27
 #   remap                            14
 
-## items (231 lines)
+## items (237 lines)
 
 pub const fn oklab::OKLab::new(f32, f32, f32) -> Self
 pub const fn oklab::OKLab::with_alpha(self, f32) -> oklab::OKLabA
@@ -178,6 +178,8 @@ pub _dev::dither::DitherMode::FloydSteinbergIgn
 pub _dev::dither::DitherMode::Linear
 pub _dev::dither::DitherMode::None
 pub _dev::dither::DitherMode::Ordered
+pub _dev::dither::DitherMode::OrderedAdaptive
+pub _dev::dither::DitherMode::OrderedFast
 pub _dev::dither::DitherMode::OrderedIgn
 pub _dev::dither::DitherMode::SierraLite
 pub _dev::dither::DitherParams::dither_strength: f32
@@ -217,6 +219,8 @@ pub _internals::DitherMode::FloydSteinbergIgn
 pub _internals::DitherMode::Linear
 pub _internals::DitherMode::None
 pub _internals::DitherMode::Ordered
+pub _internals::DitherMode::OrderedAdaptive
+pub _internals::DitherMode::OrderedFast
 pub _internals::DitherMode::OrderedIgn
 pub _internals::DitherMode::SierraLite
 pub _internals::MpeResult::block_cols: usize
@@ -235,6 +239,8 @@ pub dither::DitherMode::FloydSteinbergIgn
 pub dither::DitherMode::Linear
 pub dither::DitherMode::None
 pub dither::DitherMode::Ordered
+pub dither::DitherMode::OrderedAdaptive
+pub dither::DitherMode::OrderedFast
 pub dither::DitherMode::OrderedIgn
 pub dither::DitherMode::SierraLite
 pub dither::DitherParams::dither_strength: f32
@@ -268,9 +274,10 @@ pub remap::RunPriority::Balanced
 pub remap::RunPriority::Compression
 pub remap::RunPriority::Quality
 
-## trait impls (15 types)
+## trait impls (16 types)
 
 Dither: TrivialClone
+Effort: TrivialClone
 OptimizeFor: TrivialClone
 OutputFormat: TrivialClone
 Quality: TrivialClone

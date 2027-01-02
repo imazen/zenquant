@@ -13,14 +13,14 @@
 
 use butteraugli::ButteraugliParams;
 use enough::Unstoppable;
-use fast_ssim2::{PixelSlice, compute_ssimulacra2};
+use fast_ssim2::{PixelFormat, PixelView, compute_ssimulacra2};
 use imgref::ImgVec;
 use rgb::{RGB, RGB8};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use zenpng::EncodeConfig;
-use zenquant::{OptimizeFor, OutputFormat, Quality, QuantizeConfig};
+use zenquant::{Effort, OptimizeFor, OutputFormat, QuantizeConfig};
 
 // ---------------------------------------------------------------------------
 // Types
@@ -441,14 +441,14 @@ fn run_quantizer(
     match name {
         "zq-fast" => {
             let cfg = QuantizeConfig::new(OutputFormat::Png)
-                .with_quality(Quality::Fast)
+                .with_effort(Effort::Fast)
                 .with_max_colors(256);
             let r = zenquant::quantize(pixels, width, height, &cfg).unwrap();
             Some((r.palette().to_vec(), r.indices().to_vec(), ""))
         }
         "zq-balanced" => {
             let cfg = QuantizeConfig::new(OutputFormat::Png)
-                .with_quality(Quality::Balanced)
+                .with_effort(Effort::Balanced)
                 .with_max_colors(256);
             let r = zenquant::quantize(pixels, width, height, &cfg).unwrap();
             Some((r.palette().to_vec(), r.indices().to_vec(), ""))
@@ -633,8 +633,20 @@ fn compute_metrics(
     .unwrap_or(f64::NAN);
 
     // SSIMULACRA2
-    let ref_img_ss = PixelSlice::from(imgref::ImgRef::new(ref_rgb, width, height)).erase();
-    let test_img_ss = PixelSlice::from(imgref::ImgRef::new(&test_rgb[..], width, height)).erase();
+    let ref_img_ss = PixelView::from_bytes(
+        bytemuck::cast_slice(ref_rgb),
+        width as u32,
+        height as u32,
+        PixelFormat::RGB8_SRGB,
+    )
+    .unwrap();
+    let test_img_ss = PixelView::from_bytes(
+        bytemuck::cast_slice(&test_rgb[..]),
+        width as u32,
+        height as u32,
+        PixelFormat::RGB8_SRGB,
+    )
+    .unwrap();
     let ss2 = compute_ssimulacra2(&ref_img_ss, &test_img_ss).unwrap_or(f64::NAN);
 
     // DSSIM
