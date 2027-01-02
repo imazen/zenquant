@@ -1650,3 +1650,112 @@ fn quality_and_ordered_free_of_skin_salt_and_polygon_edge_halos() {
         );
     }
 }
+
+#[test]
+fn fs_ign_no_lut_cell_flat_exact_bleed_and_low_color_mixes_hues() {
+    use common::artifacts::audit_rgb;
+    use rgb::RGB;
+
+    // 1. Flat pure-black (0,0,0) backdrop next to dark gray (5,5,5) + high-contrast
+    //    stripes so both (0,0,0) and (5,5,5) share the 5-bit LUT cell [0][0][0]
+    //    (center (4,4,4) -> seed picks (5,5,5) over exact (0,0,0)).
+    let (w, h) = (64usize, 64usize);
+    let mut img = vec![RGB::new(0, 0, 0); w * h];
+    for y in 0..h {
+        for x in 0..w {
+            if x < 24 {
+                img[y * w + x] = if (x + y) % 3 == 0 {
+                    RGB::new(5, 5, 5)
+                } else {
+                    RGB::new(220, 140 + ((x * 4) as u8), 60 + ((y * 2) as u8))
+                };
+            } else if x < 30 {
+                img[y * w + x] = RGB::new(5, 5, 5);
+            }
+        }
+    }
+    let cfg_fs = QuantizeConfig::new(OutputFormat::Png)
+        .with_max_colors(64)
+        .with_optimize_for(zenquant::OptimizeFor::Quality)
+        .with_dither(zenquant::Dither::FloydSteinbergIgn);
+    let res_fs = zenquant::quantize(&img, w, h, &cfg_fs).unwrap();
+    let audit = audit_rgb(&img, res_fs.indices(), res_fs.palette(), w, h);
+    assert_eq!(
+        audit.flat_exact_bleed, 0,
+        "FloydSteinbergIgn bled {} exact flat-black pixels across LUT cell [0][0][0]",
+        audit.flat_exact_bleed
+    );
+
+    // 2. Low-color (8c) vibrant photo-like gradient: FS+IGN and Ordered must
+    //    reproduce local 4x4 block-mean colors much more accurately than Dither::None
+    //    (proving cross-hue mixing is active when palette entries are sparse).
+    let mut grad = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x as f32 / (w - 1) as f32;
+            let fy = y as f32 / (h - 1) as f32;
+            grad.push(RGB::new(
+                (255.0 * fx) as u8,
+                (255.0 * fy) as u8,
+                (255.0 * (1.0 - 0.5 * fx - 0.5 * fy)) as u8,
+            ));
+        }
+    }
+    let block4_mae = |indices: &[u8], pal: &[[u8; 3]]| -> f64 {
+        let mut total = 0.0f64;
+        let blocks = (w / 4) * (h / 4);
+        for by in 0..(h / 4) {
+            for bx in 0..(w / 4) {
+                let (mut or, mut og, mut ob) = (0.0f64, 0.0f64, 0.0f64);
+                let (mut qr, mut qg, mut qb) = (0.0f64, 0.0f64, 0.0f64);
+                for dy in 0..4 {
+                    for dx in 0..4 {
+                        let i = (by * 4 + dy) * w + (bx * 4 + dx);
+                        or += grad[i].r as f64;
+                        og += grad[i].g as f64;
+                        ob += grad[i].b as f64;
+                        let [pr, pg, pb] = pal[indices[i] as usize];
+                        qr += pr as f64;
+                        qg += pg as f64;
+                        qb += pb as f64;
+                    }
+                }
+                total += ((or - qr).abs() + (og - qg).abs() + (ob - qb).abs()) / 48.0;
+            }
+        }
+        total / blocks as f64
+    };
+    let cfg_none = QuantizeConfig::new(OutputFormat::Png)
+        .with_max_colors(8)
+        .with_dither(zenquant::Dither::None);
+    let res_none = zenquant::quantize(&grad, w, h, &cfg_none).unwrap();
+    let none_err = block4_mae(res_none.indices(), res_none.palette());
+    for (name, opt, dither) in [
+        (
+            "FS+IGN",
+            zenquant::OptimizeFor::Quality,
+            zenquant::Dither::FloydSteinbergIgn,
+        ),
+        (
+            "Ordered",
+            zenquant::OptimizeFor::Balanced,
+            zenquant::Dither::Ordered,
+        ),
+        (
+            "OrderedFast",
+            zenquant::OptimizeFor::Balanced,
+            zenquant::Dither::OrderedFast,
+        ),
+    ] {
+        let cfg = QuantizeConfig::new(OutputFormat::Png)
+            .with_max_colors(8)
+            .with_optimize_for(opt)
+            .with_dither(dither);
+        let res = zenquant::quantize(&grad, w, h, &cfg).unwrap();
+        let err = block4_mae(res.indices(), res.palette());
+        assert!(
+            err < none_err * 0.90,
+            "{name} at 8c should preserve local 4x4 block color better than Dither::None (err={err:.2} vs none={none_err:.2})"
+        );
+    }
+}

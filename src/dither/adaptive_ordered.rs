@@ -49,27 +49,40 @@ const INV_EDGE_SPAN_RANGE: f32 = 1.0 / (EDGE_SPAN_HI_SQ - EDGE_SPAN_LO_SQ);
 /// saturated color (e.g. gray border → tan), or drop a clearly saturated pixel
 /// to neutral gray while `p0` already preserves chroma. Zero `sqrt` calls.
 #[inline(always)]
-fn is_disallowed_partner_color(orig: OKLab, p0: OKLab, pi: OKLab) -> bool {
-    let dai = orig.a - pi.a;
-    let dbi = orig.b - pi.b;
-    let dc_pi = dai * dai + dbi * dbi;
-    let da0 = orig.a - p0.a;
-    let db0 = orig.b - p0.b;
-    let dc0 = da0 * da0 + db0 * db0;
-
-    if is_cross_hue_jump(orig, pi, dc_pi) && dc_pi > dc0 * 2.25 {
-        return true;
-    }
-    if is_perp_hue_candidate(orig, pi) && is_perp_hue_violated(orig, p0, pi, dc0, dc_pi) {
-        return true;
-    }
-
+fn is_disallowed_partner_color(
+    orig: OKLab,
+    p0: OKLab,
+    pi: OKLab,
+    d0: f32,
+    large_palette: bool,
+) -> bool {
     let c_orig_sq = orig.a * orig.a + orig.b * orig.b;
     let c_p0_sq = p0.a * p0.a + p0.b * p0.b;
     let c_pi_sq = pi.a * pi.a + pi.b * pi.b;
 
     // Neutral source & neutral nearest entry: do not mix in a saturated color.
     if c_orig_sq < 0.012 * 0.012 && c_p0_sq < 0.016 * 0.016 && c_pi_sq > 0.028 * 0.028 {
+        return true;
+    }
+
+    // On tiny (<= 16c) palettes, allow cross-hue mixing whenever the nearest
+    // palette entry is far from `orig` so missing hues can be dithered cleanly.
+    if !large_palette && d0 >= 0.035 * 0.035 {
+        return false;
+    }
+
+    let da0 = orig.a - p0.a;
+    let db0 = orig.b - p0.b;
+    let dc0 = da0 * da0 + db0 * db0;
+
+    let dai = orig.a - pi.a;
+    let dbi = orig.b - pi.b;
+    let dc_pi = dai * dai + dbi * dbi;
+
+    if is_cross_hue_jump(orig, pi, dc_pi) && dc_pi > dc0 * 2.25 {
+        return true;
+    }
+    if is_perp_hue_candidate(orig, pi) && is_perp_hue_violated(orig, p0, pi, dc0, dc_pi) {
         return true;
     }
 
@@ -565,10 +578,12 @@ fn select_best_partner_simd<T: F32x8Convert>(
     let mut best_t = 0.0f32;
     let mut best_k = usize::MAX;
 
+    let large_palette = entries.len() > 16;
     while cand_mask != 0 {
         let k = cand_mask.trailing_zeros() as usize;
         cand_mask &= cand_mask - 1;
-        if costs[k] < best_cost && !is_disallowed_partner_color(orig, p0, entries[idxs[k] as usize])
+        if costs[k] < best_cost
+            && !is_disallowed_partner_color(orig, p0, entries[idxs[k] as usize], d0, large_palette)
         {
             best_cost = costs[k];
             best_c1 = idxs[k];
@@ -703,12 +718,19 @@ pub(crate) fn project_pixel_3ch<T: F32x8Convert, const THREE_COL: bool>(
             let ts2 = t2.to_array();
             let n_idx = nbrs.idx[ci];
             let mut best_cost2 = r2;
+            let large_palette = entries.len() > 16;
             while cand_mask != 0 {
                 let k = cand_mask.trailing_zeros() as usize;
                 cand_mask &= cand_mask - 1;
                 let c2_idx = n_idx[k];
                 if costs2[k] < best_cost2
-                    && !is_disallowed_partner_color(orig, p0, entries[c2_idx as usize])
+                    && !is_disallowed_partner_color(
+                        orig,
+                        p0,
+                        entries[c2_idx as usize],
+                        d0,
+                        large_palette,
+                    )
                 {
                     best_cost2 = costs2[k];
                     best_c2 = c2_idx;
@@ -1032,7 +1054,7 @@ pub(crate) fn select_best_partner_alpha(
             orig.b - pi.b,
             orig_a - ai,
         );
-        if d1 > max_d1 || is_disallowed_partner_color(orig, p0, pi) {
+        if d1 > max_d1 || is_disallowed_partner_color(orig, p0, pi, d0, entries.len() > 16) {
             continue;
         }
         let vl = pi.l - p0.l;
@@ -1173,7 +1195,7 @@ pub(crate) fn project_pixel_rgba_alpha<const THREE_COL: bool>(
                 orig.b - p2.b,
                 orig_a - a2,
             );
-            if d2 > max_d1 || is_disallowed_partner_color(orig, p0, p2) {
+            if d2 > max_d1 || is_disallowed_partner_color(orig, p0, p2, d0, entries.len() > 16) {
                 continue;
             }
             let ul = p2.l - ml;

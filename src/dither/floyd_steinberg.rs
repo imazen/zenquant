@@ -5,7 +5,7 @@ use whereat::ResultAtExt;
 
 use super::{
     DitherParams, RowPoll, clamp_fs_ign_in_err_3ch, clamp_fs_ign_in_err_4ch, clamp_fs_in_err_3ch,
-    clamp_fs_in_err_4ch, diffuse_err_3ch, diffuse_err_4ch, is_flat_exact_pixel, load_oklab_row,
+    clamp_fs_in_err_4ch, diffuse_err_3ch, diffuse_err_4ch, find_flat_exact_pixel, load_oklab_row,
     load_oklaba_row, salt_guard_3ch, salt_guard_4ch,
 };
 use crate::blue_noise;
@@ -128,15 +128,18 @@ fn dither_ordered_fast_rows<
 
                 let p = row_px[x];
                 let seed = palette.nearest_cached(p.r, p.g, p.b);
-                let flat_exact = IGN_JITTER
-                    && !ADAPTIVE
-                    && is_flat_exact_pixel(row_px, x, lab, entries[seed as usize]);
+                let flat_exact_idx = if IGN_JITTER && !ADAPTIVE {
+                    find_flat_exact_pixel(token, palette, row_px, x, lab, seed, true)
+                } else {
+                    None
+                };
+                let flat_exact = flat_exact_idx.is_some();
 
-                let (chosen, salt_guarded) = if flat_exact {
+                let (chosen, salt_guarded) = if let Some(exact_idx) = flat_exact_idx {
                     if RUN_BIAS {
-                        prev_index = Some(seed);
+                        prev_index = Some(exact_idx);
                     }
-                    (seed, false)
+                    (exact_idx, false)
                 } else {
                     let (dith_best, dith_dist) = crate::simd::nearest_seeded_oklab_fallback_simd(
                         token, palette, current, seed,
@@ -473,17 +476,18 @@ fn dither_ordered_fallback_rows<
             // Temporal clamping
             let locked = prev_indices.is_some_and(|pi| seed == pi[idx]);
             let row_px = &pixels[row_start..row_start + width];
-            let flat_exact = !locked
-                && IGN_JITTER
-                && !adaptive
-                && has_cache
-                && is_flat_exact_pixel(row_px, x, orig_lab, entries[seed as usize]);
+            let flat_exact_idx = if !locked && IGN_JITTER && !adaptive {
+                find_flat_exact_pixel(token, palette, row_px, x, orig_lab, seed, has_cache)
+            } else {
+                None
+            };
+            let flat_exact = flat_exact_idx.is_some();
 
             let mut salt_guarded = false;
             let chosen = if locked {
                 prev_indices.unwrap()[idx]
-            } else if flat_exact {
-                seed
+            } else if let Some(exact_idx) = flat_exact_idx {
+                exact_idx
             } else {
                 let (dith_best, dith_dist) = if has_cache {
                     crate::simd::nearest_seeded_oklab_fallback_simd(token, palette, current, seed)
@@ -722,17 +726,18 @@ fn dither_rgba_ordered_rows<T: magetypes::simd::backends::F32x8Convert, const IG
 
             let locked = prev_indices.is_some_and(|pi| seed == pi[idx]);
             let row_px = &pixels[row_start..row_start + width];
-            let flat_exact = !locked
-                && IGN_JITTER
-                && !adaptive
-                && has_cache
-                && is_flat_exact_pixel(row_px, x, orig_lab, entries[seed as usize]);
+            let flat_exact_idx = if !locked && IGN_JITTER && !adaptive {
+                find_flat_exact_pixel(token, palette, row_px, x, orig_lab, seed, has_cache)
+            } else {
+                None
+            };
+            let flat_exact = flat_exact_idx.is_some();
 
             let mut salt_guarded = false;
             let chosen = if locked {
                 prev_indices.unwrap()[idx]
-            } else if flat_exact {
-                seed
+            } else if let Some(exact_idx) = flat_exact_idx {
+                exact_idx
             } else {
                 let (dith_best, dith_dist) = if has_cache {
                     crate::simd::nearest_seeded_oklab_fallback_simd(token, palette, current, seed)

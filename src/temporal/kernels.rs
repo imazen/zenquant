@@ -10,7 +10,7 @@ use crate::dither::{
     DitherMode, EdgeSpanRing, NeighborTable3ch, NeighborTableAlpha, adaptive_fallback_3ch,
     apply_ordered_run_bias_3ch, apply_ordered_run_bias_rgba_alpha, clamp_fs_ign_in_err_3ch,
     clamp_fs_ign_in_err_4ch, clamp_fs_in_err_3ch, clamp_fs_in_err_4ch, compute_dither_map_row,
-    is_flat_exact_pixel, project_pixel_3ch, project_pixel_rgba_alpha, salt_guard_3ch,
+    find_flat_exact_pixel, project_pixel_3ch, project_pixel_rgba_alpha, salt_guard_3ch,
     salt_guard_4ch,
 };
 use crate::error::{Result, check_stop};
@@ -622,11 +622,14 @@ fn temporal_diffuse_3ch<
                     let (r, g, b) = p.rgb();
                     let seed = palette.nearest_cached(r, g, b);
                     let row_px = &pixels[row_start..row_start + width];
-                    let flat_exact = IGN_JITTER
-                        && is_fs_quality
-                        && is_flat_exact_pixel(row_px, x, orig, entries[seed as usize]);
-                    let (best, best_dist, salt_guarded) = if flat_exact {
-                        (seed, 0.0, false)
+                    let flat_exact_idx = if IGN_JITTER && is_fs_quality {
+                        find_flat_exact_pixel(token, palette, row_px, x, orig, seed, true)
+                    } else {
+                        None
+                    };
+                    let flat_exact = flat_exact_idx.is_some();
+                    let (best, best_dist, salt_guarded) = if let Some(exact_idx) = flat_exact_idx {
+                        (exact_idx, 0.0, false)
                     } else {
                         let (dithered_best, dithered_dist) =
                             simd::nearest_seeded_oklab_fallback_simd(token, palette, current, seed);

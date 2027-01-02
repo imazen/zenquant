@@ -629,21 +629,48 @@ pub(crate) fn is_disallowed_substitute_color(orig: OKLab, p0: OKLab, cand: OKLab
     is_neutral_tint_candidate(orig, cand) && is_neutral_tint_violated(p0)
 }
 
-/// Returns true if `orig` is an exact match for `entry` inside a horizontal
-/// flat run of identical source pixels, preventing error diffusion from
-/// bleeding across a sharp border onto an exact solid background.
+/// If `row_px[x]` sits inside a horizontal flat run of identical source pixels
+/// and matches a palette entry within `< 1e-8` OKLab², returns `Some(exact_idx)`
+/// so error diffusion cannot bleed across a sharp border onto an exact solid
+/// background. Probes exact neighbors when the 5-bit LUT `seed` picks an
+/// adjacent entry in the same LUT cell (e.g. `(5,5,5)` over exact `(0,0,0)`).
 #[inline(always)]
-pub(crate) fn is_flat_exact_pixel<P: PartialEq>(
+pub(crate) fn find_flat_exact_pixel<P: PartialEq, T: magetypes::simd::backends::F32x8Convert>(
+    token: T,
+    palette: &Palette,
     row_px: &[P],
     x: usize,
     orig: OKLab,
-    entry: OKLab,
-) -> bool {
-    if orig.distance_sq(entry) >= 1e-8 {
-        return false;
-    }
+    seed: u8,
+    has_cache: bool,
+) -> Option<u8> {
     let p = &row_px[x];
-    (x > 0 && row_px[x - 1] == *p) || (x + 1 < row_px.len() && row_px[x + 1] == *p)
+    let in_run = (x > 0 && row_px[x - 1] == *p) || (x + 1 < row_px.len() && row_px[x + 1] == *p);
+    if !in_run {
+        return None;
+    }
+    let entries = palette.entries_oklab();
+    if has_cache {
+        let s = seed as usize;
+        let d_seed = orig.distance_sq(entries[s]);
+        if d_seed < 1e-8 {
+            return Some(seed);
+        }
+        // Only probe exact neighbors when another entry can possibly be closer than `seed`.
+        if d_seed >= palette.half_min_sep_sq()[s] {
+            let (exact_idx, d_exact) =
+                crate::simd::nearest_exact_seeded_with_dist_simd(token, palette, orig, seed);
+            if d_exact < 1e-8 {
+                return Some(exact_idx);
+            }
+        }
+    } else {
+        let idx = crate::simd::palette_nearest_with_token(token, palette.simd_layout(), orig);
+        if orig.distance_sq(entries[idx as usize]) < 1e-8 {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 /// Exact-nearest + hue-orthogonal / cross-hue / neutral-tint fallback for
@@ -852,10 +879,12 @@ fn salt_guard_3ch_slow<T: magetypes::simd::backends::F32x8Convert>(
     let dao = orig.a - orig_lab.a;
     let dbo = orig.b - orig_lab.b;
     let dc_orig = dao * dao + dbo * dbo;
+    let allow_hue_guard = entries.len() > 16 || d_orig < 0.035 * 0.035;
     let euclid_violated = euclid_candidate && d_dith > d_orig * 4.0;
-    let perp_violated =
-        perp_candidate && is_perp_hue_violated(orig, orig_lab, dith_lab, dc_orig, dc_dith);
-    let cross_hue_violated = cross_hue && dc_dith > dc_orig;
+    let perp_violated = allow_hue_guard
+        && perp_candidate
+        && is_perp_hue_violated(orig, orig_lab, dith_lab, dc_orig, dc_dith);
+    let cross_hue_violated = allow_hue_guard && cross_hue && dc_dith > dc_orig;
     let neutral_violated = neutral_candidate && is_neutral_tint_violated(orig_lab);
     if !euclid_violated && !perp_violated && !cross_hue_violated && !neutral_violated {
         (dith_best, dith_dist, false)
@@ -876,7 +905,8 @@ pub(crate) fn salt_guard_3ch<T: magetypes::simd::backends::F32x8Convert>(
     dith_best: u8,
     dith_dist: f32,
 ) -> (u8, f32, bool) {
-    let dith_lab = palette.entries_oklab()[dith_best as usize];
+    let entries = palette.entries_oklab();
+    let dith_lab = entries[dith_best as usize];
     let dl = orig.l - dith_lab.l;
     let da = orig.a - dith_lab.a;
     let db = orig.b - dith_lab.b;
@@ -952,10 +982,12 @@ pub(crate) fn salt_guard_4ch<T: magetypes::simd::backends::F32x8Convert>(
     let dao = orig.a - orig_lab.a;
     let dbo = orig.b - orig_lab.b;
     let dc_orig = dao * dao + dbo * dbo;
+    let allow_hue_guard = entries.len() > 16 || d_orig < 0.035 * 0.035;
     let euclid_violated = euclid_candidate && d_dith > d_orig * 4.0;
-    let perp_violated =
-        perp_candidate && is_perp_hue_violated(orig, orig_lab, dith_lab, dc_orig, dc_dith);
-    let cross_hue_violated = cross_hue && dc_dith > dc_orig;
+    let perp_violated = allow_hue_guard
+        && perp_candidate
+        && is_perp_hue_violated(orig, orig_lab, dith_lab, dc_orig, dc_dith);
+    let cross_hue_violated = allow_hue_guard && cross_hue && dc_dith > dc_orig;
     let neutral_violated = neutral_candidate && is_neutral_tint_violated(orig_lab);
     if !euclid_violated && !perp_violated && !cross_hue_violated && !neutral_violated {
         (dith_best, false)
