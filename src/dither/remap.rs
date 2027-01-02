@@ -228,53 +228,114 @@ fn simple_remap_rgba_alpha_tier(
 /// Simple nearest-color remap for alpha-aware palettes.
 pub(crate) fn simple_remap_rgba_alpha(
     pixels: &[crate::packed::Rgba8],
+    precomputed_labs: Option<&[OKLab]>,
     palette: &Palette,
     transparent_idx: u8,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
-    let labs =
-        crate::simd::batch_oklab_with_transform_and_stop(pixels, palette.transform(), stop).at()?;
+    let owned_labs;
+    let labs: &[OKLab] = if let Some(labs) = precomputed_labs {
+        labs
+    } else {
+        owned_labs =
+            crate::simd::batch_oklab_with_transform_and_stop(pixels, palette.transform(), stop)
+                .at()?;
+        &owned_labs
+    };
     let pal_alpha = crate::simd::PaletteSimdAlpha::from_palette(palette);
     archmage::attuned!(
-        simple_remap_rgba_alpha_tier(pixels, &labs, &pal_alpha, transparent_idx, stop),
+        simple_remap_rgba_alpha_tier(pixels, labs, &pal_alpha, transparent_idx, stop),
         [_v3, _neon, _wasm128, _scalar]
     )
     .at()
 }
 
-/// Simple nearest-color remap without dithering.
-pub(crate) fn simple_remap(
-    pixels: &[crate::packed::Rgb8],
-    palette: &Palette,
-    stop: &dyn enough::Stop,
-) -> crate::Result<Vec<u8>> {
-    if palette.has_nn_cache() {
-        map_indices(pixels, stop, |p| palette.nearest_cached(p.r, p.g, p.b)).at()
-    } else {
-        let transform = palette.transform();
-        map_indices(pixels, stop, |p| {
-            let lab = transform.rgb8_to_oklab(p.r, p.g, p.b);
-            palette.nearest(lab)
-        })
-        .at()
-    }
-}
-
-pub(crate) fn simple_remap_rgba(
-    pixels: &[crate::packed::Rgba8],
+#[archmage::attune(_*_t)]
+fn simple_remap_3ch_tier<P: crate::packed::Pixel3ch>(
+    token: Token,
+    pixels: &[P],
+    labs: &[OKLab],
     palette: &Palette,
     transparent_idx: u8,
     stop: &dyn enough::Stop,
 ) -> crate::Result<Vec<u8>> {
-    let transform = palette.transform();
-    map_indices(pixels, stop, |p| {
-        if p.a == 0 {
-            transparent_idx
-        } else {
-            let lab = transform.rgb8_to_oklab(p.r, p.g, p.b);
-            palette.nearest(lab)
+    let mut indices = Vec::with_capacity(pixels.len());
+    let has_cache = palette.has_nn_cache();
+    let may_stop = stop.may_stop();
+    for (pchunk, lchunk) in pixels.chunks(POLL_PIXELS).zip(labs.chunks(POLL_PIXELS)) {
+        if may_stop {
+            crate::error::check_stop(stop)?;
         }
-    })
+        if has_cache {
+            for (p, &lab) in pchunk.iter().zip(lchunk) {
+                if p.is_transparent() {
+                    indices.push(transparent_idx);
+                } else {
+                    let (r, g, b) = p.rgb();
+                    let seed = palette.nearest_cached(r, g, b);
+                    indices.push(crate::simd::nearest_exact_seeded_simd(
+                        token, palette, lab, seed,
+                    ));
+                }
+            }
+        } else {
+            let layout = palette.simd_layout();
+            for (p, &lab) in pchunk.iter().zip(lchunk) {
+                if p.is_transparent() {
+                    indices.push(transparent_idx);
+                } else {
+                    indices.push(crate::simd::palette_nearest_with_token(token, layout, lab));
+                }
+            }
+        }
+    }
+    Ok(indices)
+}
+
+/// Simple exact nearest-color remap without dithering (RGB).
+pub(crate) fn simple_remap(
+    pixels: &[crate::packed::Rgb8],
+    precomputed_labs: Option<&[OKLab]>,
+    palette: &Palette,
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<u8>> {
+    let owned_labs;
+    let labs: &[OKLab] = if let Some(labs) = precomputed_labs {
+        labs
+    } else {
+        owned_labs =
+            crate::simd::batch_oklab_with_transform_and_stop(pixels, palette.transform(), stop)
+                .at()?;
+        &owned_labs
+    };
+    archmage::attuned!(
+        simple_remap_3ch_tier(pixels, labs, palette, 0, stop),
+        [_v3, _neon, _wasm128, _scalar]
+    )
+    .at()
+}
+
+/// Simple exact nearest-color remap without dithering (binary-alpha RGBA).
+pub(crate) fn simple_remap_rgba(
+    pixels: &[crate::packed::Rgba8],
+    precomputed_labs: Option<&[OKLab]>,
+    palette: &Palette,
+    transparent_idx: u8,
+    stop: &dyn enough::Stop,
+) -> crate::Result<Vec<u8>> {
+    let owned_labs;
+    let labs: &[OKLab] = if let Some(labs) = precomputed_labs {
+        labs
+    } else {
+        owned_labs =
+            crate::simd::batch_oklab_with_transform_and_stop(pixels, palette.transform(), stop)
+                .at()?;
+        &owned_labs
+    };
+    archmage::attuned!(
+        simple_remap_3ch_tier(pixels, labs, palette, transparent_idx, stop),
+        [_v3, _neon, _wasm128, _scalar]
+    )
     .at()
 }
 

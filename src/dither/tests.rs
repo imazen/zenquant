@@ -482,3 +482,150 @@ fn fs_incoming_error_clamp_caps_3d_and_4d_radius_and_pins_opaque_alpha() {
     assert!((d4 - 0.05).abs() < 1e-5, "4D radius {d4}");
     assert!((0.0..=1.0).contains(&a4_semi));
 }
+
+#[test]
+fn dither_none_matches_bruteforce_nearest_for_rgb_binary_rgba_and_full_alpha() {
+    use crate::palette::PaletteSortStrategy;
+
+    let mut centroids = Vec::new();
+    for r in (0..=255).step_by(51) {
+        for g in (0..=255).step_by(85) {
+            for b in (0..=255).step_by(85) {
+                centroids.push(srgb_to_oklab(r, g, b));
+            }
+        }
+    }
+    let mut pal_rgb =
+        Palette::from_centroids_sorted(centroids.clone(), false, PaletteSortStrategy::Luminance);
+    pal_rgb.build_nn_cache();
+
+    let mut pal_bin =
+        Palette::from_centroids_sorted(centroids.clone(), true, PaletteSortStrategy::Luminance);
+    pal_bin.build_nn_cache();
+
+    let alpha_centroids: Vec<crate::oklab::OKLabA> = centroids
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            let a = if i % 3 == 0 {
+                1.0
+            } else {
+                ((i % 5) as f32 + 1.0) * 0.18
+            };
+            c.with_alpha(a)
+        })
+        .collect();
+    let pal_alpha =
+        Palette::from_centroids_alpha(alpha_centroids, true, PaletteSortStrategy::Luminance);
+
+    let (w, h) = (32, 16);
+    let mut state = 0x1234_5678u32;
+    let rgb: Vec<crate::packed::Rgb8> = (0..w * h)
+        .map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            crate::packed::Rgb8::new((state >> 24) as u8, (state >> 16) as u8, (state >> 8) as u8)
+        })
+        .collect();
+    let rgba: Vec<crate::packed::Rgba8> = rgb
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let a = match i % 7 {
+                0 => 0,
+                1 | 2 => 255,
+                k => (k as u8) * 38,
+            };
+            crate::packed::Rgba8::new(p.r, p.g, p.b, a)
+        })
+        .collect();
+    let weights = vec![1.0f32; w * h];
+    let stop = &enough::Unstoppable;
+
+    // 1. RGB with nn_cache built must match exact brute-force OKLab nearest.
+    let params_rgb = DitherParams {
+        width: w,
+        height: h,
+        weights: &weights,
+        palette: &pal_rgb,
+        mode: DitherMode::None,
+        run_priority: RunPriority::Quality,
+        dither_strength: 0.0,
+        prev_indices: None,
+        precomputed_labs: None,
+    };
+    let got_rgb = dither_image(&rgb, &params_rgb, None, stop).unwrap();
+    for (i, (&p, &idx)) in rgb.iter().zip(&got_rgb).enumerate() {
+        let lab = srgb_to_oklab(p.r, p.g, p.b);
+        let best = pal_rgb.nearest(lab);
+        let d_got = lab.distance_sq(pal_rgb.entries_oklab()[idx as usize]);
+        let d_best = lab.distance_sq(pal_rgb.entries_oklab()[best as usize]);
+        assert!(
+            d_got <= d_best + 1e-7,
+            "RGB pixel {i} non-nearest: got={idx} ({d_got}) best={best} ({d_best})"
+        );
+    }
+
+    // 2. Binary RGBA with nn_cache built.
+    let params_bin = DitherParams {
+        palette: &pal_bin,
+        ..params_rgb.clone()
+    };
+    let got_bin = dither_image_rgba(&rgba, &params_bin, None, stop).unwrap();
+    let bin_t = pal_bin.transparent_index().unwrap();
+    for (i, (&p, &idx)) in rgba.iter().zip(&got_bin).enumerate() {
+        if p.a == 0 {
+            assert_eq!(idx, bin_t);
+        } else {
+            let lab = srgb_to_oklab(p.r, p.g, p.b);
+            let best = pal_bin.nearest(lab);
+            let d_got = lab.distance_sq(pal_bin.entries_oklab()[idx as usize]);
+            let d_best = lab.distance_sq(pal_bin.entries_oklab()[best as usize]);
+            assert!(
+                d_got <= d_best + 1e-7,
+                "binary RGBA pixel {i} non-nearest: got={idx} ({d_got}) best={best} ({d_best})"
+            );
+        }
+    }
+
+    // 3. Full-alpha RGBA.
+    let params_alpha = DitherParams {
+        palette: &pal_alpha,
+        ..params_rgb
+    };
+    let got_alpha = dither_image_rgba_alpha(&rgba, &params_alpha, None, stop).unwrap();
+    let alpha_t = pal_alpha.transparent_index().unwrap();
+    for (i, (&p, &idx)) in rgba.iter().zip(&got_alpha).enumerate() {
+        if p.a == 0 {
+            assert_eq!(idx, alpha_t);
+        } else {
+            let q = srgb_to_oklab(p.r, p.g, p.b).with_alpha(p.a as f32 / 255.0);
+            let req_opaque = p.a == 255;
+            let mut best_d = f32::INFINITY;
+            for (ci, (&el, &er)) in pal_alpha
+                .entries_oklab()
+                .iter()
+                .zip(pal_alpha.entries_rgba())
+                .enumerate()
+            {
+                if ci as u8 == alpha_t || (req_opaque && er[3] != 255) {
+                    continue;
+                }
+                let d = q.distance_sq(el.with_alpha(er[3] as f32 / 255.0));
+                if d < best_d {
+                    best_d = d;
+                }
+            }
+            let er = pal_alpha.entries_rgba()[idx as usize];
+            if req_opaque {
+                assert_eq!(er[3], 255);
+            }
+            let d_got = q.distance_sq(
+                pal_alpha.entries_oklab()[idx as usize].with_alpha(er[3] as f32 / 255.0),
+            );
+            assert!(
+                d_got <= best_d + 1e-7,
+                "full-alpha pixel {i} non-nearest: got={idx} ({d_got}) best={best_d}"
+            );
+        }
+    }
+}

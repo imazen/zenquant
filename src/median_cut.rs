@@ -1016,8 +1016,9 @@ fn fill_centroid_nbr_blocks(
             b0: [f32::INFINITY; 8],
             idx0: [0u8; 8],
             quarter_sep_8,
+            quarter_sep_16: 0.0,
             count: count as u8,
-            _pad0: [0u8; 19],
+            _pad0: [0u8; 15],
             l1: [f32::INFINITY; 8],
             a1: [f32::INFINITY; 8],
             b1: [f32::INFINITY; 8],
@@ -1739,8 +1740,9 @@ fn macqueen_3d_tier(
                     .bitmask();
                 if m < $best_d {
                     $best_d = m;
-                    let mut winner_orig = u8::MAX;
-                    let mut winner_lane = 0usize;
+                    let mut winner_lane = mask.trailing_zeros() as usize;
+                    let mut winner_orig = c.orig_idx[winner_lane];
+                    mask &= mask - 1;
                     while mask != 0 {
                         let lane = mask.trailing_zeros() as usize;
                         mask &= mask - 1;
@@ -3144,5 +3146,97 @@ mod interrupted_refinement_tests {
         let err = wu_quantize_with_stop(hist, 16, true, &StopAfter(AtomicUsize::new(3)))
             .expect_err("wu must cancel");
         assert!(matches!(err.error(), crate::QuantizeError::Cancelled(_)));
+    }
+
+    #[test]
+    fn macqueen_3d_256_centroids_hits_index_255_and_matches_scalar_bruteforce() {
+        // 256 centroids with index 255 at bright white (L=0.99, a=0.05, b=-0.05)
+        // so samples near index 255 MUST update centroid 255 (not lane 0).
+        let seeds: Vec<OKLab> = (0..256)
+            .map(|i| {
+                let l = i as f32 / 260.0;
+                let a = ((i % 16) as f32 - 7.5) * 0.01;
+                let b = ((i / 16) as f32 - 7.5) * 0.01;
+                OKLab::new(l, a, b)
+            })
+            .collect();
+        // Put half of the samples right next to centroid 255 (shifted slightly) and
+        // half spread across the palette.
+        let labs: Vec<OKLab> = (0..2048)
+            .map(|i| {
+                if i % 2 == 0 {
+                    let c = seeds[255];
+                    OKLab::new(c.l + 0.012, c.a + 0.008, c.b - 0.006)
+                } else {
+                    let c = seeds[i % 256];
+                    OKLab::new(c.l + 0.001, c.a - 0.001, c.b + 0.001)
+                }
+            })
+            .collect();
+        let weights = vec![1.0f32; labs.len()];
+        let samples = 4096usize;
+
+        let got = refine_macqueen_from_labs(
+            seeds.clone(),
+            &labs,
+            &weights,
+            samples,
+            &enough::Unstoppable,
+        )
+        .unwrap();
+
+        // Scalar brute-force reference matching the exact LCG + update equations.
+        let mut expected = seeds.clone();
+        let mut counts = vec![0.0f32; 256];
+        let mut state = MACQUEEN_SEED;
+        let run_samples = labs.len().min(samples);
+        for _ in 0..run_samples {
+            let idx = macqueen_next_idx(&mut state, labs.len());
+            let lab = labs[idx];
+            let w = weights[idx];
+            let mut best = 0usize;
+            let mut best_d = f32::INFINITY;
+            for (ci, c) in expected.iter().enumerate() {
+                let d = lab.distance_sq(*c);
+                if d < best_d {
+                    best_d = d;
+                    best = ci;
+                }
+            }
+            counts[best] += w;
+            let rate = if counts[best] > 0.0 {
+                (w / counts[best].sqrt()).min(1.0)
+            } else {
+                0.0
+            };
+            expected[best].l += rate * (lab.l - expected[best].l);
+            expected[best].a += rate * (lab.a - expected[best].a);
+            expected[best].b += rate * (lab.b - expected[best].b);
+        }
+
+        // Centroid 255 must have moved toward the shifted samples!
+        assert!(
+            (got[255].l - seeds[255].l).abs() > 0.005,
+            "centroid 255 did not move: seed={:?} got={:?}",
+            seeds[255],
+            got[255]
+        );
+        for i in 0..256 {
+            assert_eq!(
+                got[i].l.to_bits(),
+                expected[i].l.to_bits(),
+                "L mismatch at centroid {i}"
+            );
+            assert_eq!(
+                got[i].a.to_bits(),
+                expected[i].a.to_bits(),
+                "a mismatch at centroid {i}"
+            );
+            assert_eq!(
+                got[i].b.to_bits(),
+                expected[i].b.to_bits(),
+                "b mismatch at centroid {i}"
+            );
+        }
     }
 }

@@ -1297,6 +1297,36 @@ pub(crate) fn nearest_seeded_simd<T: F32x8Convert>(
     )
 }
 
+/// Exact SIMD seeded nearest-neighbor search for `Dither::None` remap.
+///
+/// Uses Voronoi ball (`half_min_sep_sq`) and triangle-inequality neighbor
+/// bounds (`quarter_sep_8`, `quarter_sep_16`) to return the mathematically
+/// exact nearest entry in 1–2 cache lines on almost all pixels, falling back
+/// to a full SIMD palette scan only when `seed`'s 16 neighbors cannot provably
+/// contain the global optimum.
+#[inline(always)]
+pub(crate) fn nearest_exact_seeded_simd<T: F32x8Convert>(
+    token: T,
+    palette: &crate::palette::Palette,
+    color: OKLab,
+    seed: u8,
+) -> u8 {
+    let entries = palette.entries_oklab();
+    let s = seed as usize;
+    let d_seed = color.distance_sq(entries[s]);
+    if d_seed < palette.half_min_sep_sq()[s] {
+        return seed;
+    }
+    let blk = &palette.nbr_blocks()[s];
+    if d_seed < blk.quarter_sep_16 {
+        let mut best_idx = seed;
+        let mut best_dist = d_seed;
+        update_best_from_block(token, blk, color, d_seed, &mut best_idx, &mut best_dist);
+        return best_idx;
+    }
+    palette_nearest_with_token(token, palette.simd_layout(), color)
+}
+
 /// SIMD two-seed nearest-neighbor search returning `(best_idx, best_dist_sq)`.
 ///
 /// Checks the exact Voronoi ball on `seed1` BEFORE computing the secondary

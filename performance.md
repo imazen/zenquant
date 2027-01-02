@@ -32,7 +32,7 @@ output parity (`palette_rgba()` and `indices()`) on every workload.
 2. **Custom color-space SIMD inlining (`src/simd.rs`):**
    - Replaced closures inside `#[archmage::arcane]` `batch_custom_to_oklab_generic` with `#[inline(always)] fn custom_to_oklab_8x` and hoisted matrix splats; LLVM had refused to inline AVX2 intrinsics into closures (~35% of `p3_best`). Display P3 now runs within 1% of sRGB.
 3. **3D MacQueen k-means (`src/median_cut.rs`):**
-   - Sorted initial centroids by `L` into AoSoA chunks with contiguous `[f32; 32]` `min_l`/`max_l` bounds and 4×`f32x8` SIMD active-chunk bitmask pruning (~85–90% of chunks skipped, 100% bit-exact including ties).
+   - Sorted initial centroids by `L` into AoSoA chunks with contiguous `[f32; 32]` `min_l`/`max_l` bounds and 4×`f32x8` SIMD active-chunk bitmask pruning (~85–90% of chunks skipped). Note: PR #39 initially had an index-255 tie-init bug (`winner_orig = u8::MAX` with strict `<`), fixed in follow-up commit to restore exact scalar bit-identity at 256 colors.
 4. **NN grid caching, `NbrBlock` layout, and k-means refinement (`src/simd.rs`, `src/palette.rs`, `src/median_cut.rs`):**
    - Cached the constant 4096-entry sRGB→OKLab and OKLab NN grids in `OnceLock` under `std`.
    - 2-query-at-a-time `PaletteSimd::nearest_batch` (halving L1d palette loads).

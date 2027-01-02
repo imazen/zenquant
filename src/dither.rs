@@ -597,7 +597,8 @@ pub fn dither_image(
 ) -> crate::Result<Vec<u8>> {
     match params.mode {
         DitherMode::None => {
-            let indices = remap::simple_remap(pixels, params.palette, stop).at()?;
+            let indices =
+                remap::simple_remap(pixels, params.precomputed_labs, params.palette, stop).at()?;
             if let Some(acc) = mpe_acc {
                 remap::measure_remap(pixels, &indices, params, acc, stop, |pixel| {
                     Some([pixel.r, pixel.g, pixel.b])
@@ -642,8 +643,14 @@ pub fn dither_image_rgba(
 
     match params.mode {
         DitherMode::None => {
-            let indices =
-                remap::simple_remap_rgba(pixels, params.palette, transparent_idx, stop).at()?;
+            let indices = remap::simple_remap_rgba(
+                pixels,
+                params.precomputed_labs,
+                params.palette,
+                transparent_idx,
+                stop,
+            )
+            .at()?;
             if let Some(acc) = mpe_acc {
                 remap::measure_remap(pixels, &indices, params, acc, stop, |pixel| {
                     (pixel.a != 0).then_some([pixel.r, pixel.g, pixel.b])
@@ -696,9 +703,14 @@ pub fn dither_image_rgba_alpha(
 
     match params.mode {
         DitherMode::None => {
-            let indices =
-                remap::simple_remap_rgba_alpha(pixels, params.palette, transparent_idx, stop)
-                    .at()?;
+            let indices = remap::simple_remap_rgba_alpha(
+                pixels,
+                params.precomputed_labs,
+                params.palette,
+                transparent_idx,
+                stop,
+            )
+            .at()?;
             if let Some(acc) = mpe_acc {
                 remap::measure_remap(pixels, &indices, params, acc, stop, |pixel| {
                     (pixel.a != 0).then_some([pixel.r, pixel.g, pixel.b])

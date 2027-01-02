@@ -36,14 +36,17 @@ pub(crate) struct NbrBlock {
     pub(crate) b0: [f32; 8],
     pub(crate) idx0: [u8; 8],
     pub(crate) quarter_sep_8: f32,
+    pub(crate) quarter_sep_16: f32,
     pub(crate) count: u8,
-    pub(crate) _pad0: [u8; 19],
+    pub(crate) _pad0: [u8; 15],
     pub(crate) l1: [f32; 8],
     pub(crate) a1: [f32; 8],
     pub(crate) b1: [f32; 8],
     pub(crate) idx1: [u8; 8],
     pub(crate) _pad1: [u8; 24],
 }
+
+const _: () = assert!(core::mem::size_of::<NbrBlock>() == 256);
 
 /// A quantized color palette with OKLab-space acceleration.
 #[derive(Debug, Clone)]
@@ -455,14 +458,20 @@ impl Palette {
             } else {
                 f32::INFINITY
             };
+            let quarter_sep_16 = if len > K {
+                slice[K].1 * 0.249
+            } else {
+                f32::INFINITY
+            };
             let mut blk = NbrBlock {
                 l0: [f32::INFINITY; 8],
                 a0: [f32::INFINITY; 8],
                 b0: [f32::INFINITY; 8],
                 idx0: [0u8; 8],
                 quarter_sep_8,
+                quarter_sep_16,
                 count: count as u8,
-                _pad0: [0u8; 19],
+                _pad0: [0u8; 15],
                 l1: [f32::INFINITY; 8],
                 a1: [f32::INFINITY; 8],
                 b1: [f32::INFINITY; 8],

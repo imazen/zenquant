@@ -146,7 +146,7 @@ fn temporal_dither_3ch<T: magetypes::simd::backends::F32x8Convert, P: Pixel3ch>(
                 }
                 let (r, g, b) = p.rgb();
                 let seed = palette.nearest_cached(r, g, b);
-                let (chosen, _) = simd::nearest_seeded_simd(token, palette, orig, seed);
+                let chosen = simd::nearest_exact_seeded_simd(token, palette, orig, seed);
                 indices[i] = chosen;
                 ref_lab[i] = orig;
                 locked_mask[i] = 0;

@@ -10,6 +10,8 @@
 
 ### Fixed
 
+- **3D MacQueen k-means index-255 bug (#39 regression)**: initialize `winner_lane`/`winner_orig` from `mask.trailing_zeros()` instead of `u8::MAX` with strict `<`, restoring bit-exact updates when centroid `255` is nearest at 256 colors.
+- **`Dither::None` (`_with_no_dither`) exact nearest RGB remap**: refine the 16×16×16 `nn_cache` seed with exact Voronoi/triangle-inequality SIMD search (`nearest_exact_seeded_simd`, falling back to full SIMD scan outside `quarter_sep_16`) instead of returning the coarse grid seed directly (fixing 74% non-nearest RGB pixels and raising `Dither::None` SSIMULACRA2 on photos from ~53 to ~84). Note: `_with_no_dither` output changes to match true nearest OKLab.
 - Apply the `0.05` OKLab(A) incoming error-radius clamp consistently to binary-alpha and full-alpha RGBA `FloydSteinberg` / `FloydSteinbergIgn` paths (matching RGB and preventing error runaway across sparse alpha ramps while keeping `a == 255` opaque pixels pinned to `alpha = 1.0`).
 - Quantize sRGB RGB8 and straight RGBA8 zenpixels views, build shared palettes, remap frames (`remap_view` / `remap_rgba_view`) and detect scene cuts with one optional pulse. Packed views borrow the caller's pixels.
 - Opt-in `color-spaces` feature (backed by `zenpixels-convert`) for non-sRGB SDR parametric RGB views (Display P3, BT.2020, AdobeRGB, Linear RGB, and custom PNG `gAMA`/`cHRM`), quantizing in accurate OKLab while preserving native palette byte encoding and reporting `color_space()` on `QuantizeResult` and `TemporalRemapper`.
